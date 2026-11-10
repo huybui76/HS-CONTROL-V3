@@ -1,0 +1,27 @@
+|AXWindow|t=• Chưa đặt tên — 404TimeCode|v=|d= @389,44 1667x1000 c=1222,544
+/0|AXGroup|t=|v=|d= @389,44 1667x1000 c=1222,544
+/0/0|AXGroup|t=|v=|d= @389,44 1667x1000 c=1222,544
+/0/0/0|AXScrollArea|t=|v=|d= @389,72 1667x972 c=1222,558
+/0/0/0/0|AXWebArea|t=|v=|d=• Chưa đặt tên — 404TimeCode @389,72 1667x972 c=1222,558
+/0/0/0/0/0|AXValueIndicator|t=|v=589.9703|d= @1586,142 17x16 c=1594,150
+/0/0/0/0/1|AXValueIndicator|t=|v=64|d= @1683,142 17x16 c=1691,150
+/0/0/0/0/2|AXIncrementor|t=|v=0|d= @1895,401 15x22 c=1902,412
+/0/0/0/0/2/0|AXIncrementorArrow|t=|v=|d= @1895,401 15x11 c=1902,406
+/0/0/0/0/2/1|AXIncrementorArrow|t=|v=|d= @1895,412 15x11 c=1902,417
+/0/0/0/0/3|AXGroup|t=|v=|d= @389,72 1667x972 c=1222,558
+/0/0/0/0/3/0|AXGroup|t=|v=|d= @993,452 459x34 c=1222,469
+/0/0/0/0/3/0/0|AXStaticText|t=|v=Dự án chưa lưu|d= @1170,460 105x17 c=1222,468
+/0/0/0/0/3/1|AXGroup|t=|v=|d= @1073,507 355x77 c=1250,545
+/0/0/0/0/3/1/0|AXStaticText|t=|v=Dự án "Chưa đặt tên" có thay đổi CHƯA LƯU.
+
+Nếu mở file khác mà không lưu, các thay đổi đó sẽ bị mất.|d= @1073,508 348x74 c=1247,545
+/0/0/0/0/3/2|AXButton|t=Không lưu|v=|d= @1017,607 109x35 c=1071,624
+/0/0/0/0/3/3|AXGroup|t=|v=|d= @389,72 0x0 c=389,72
+/0/0/0/0/3/4|AXButton|t=Hủy|v=|d= @1214,607 66x35 c=1247,624
+/0/0/0/0/3/5|AXButton|t=Lưu và tiếp tục|v=|d= @1289,607 139x35 c=1358,624
+/1|AXButton|t=|v=|d= @395,50 16x16 c=403,58
+/2|AXButton|t=|v=|d= @435,50 16x16 c=443,58
+/2/0|AXGroup|t=|v=|d= @436,50 14x16 c=443,58
+/2/0/0|AXGroup|t=|v=|d= @436,50 14x16 c=443,58
+/3|AXButton|t=|v=|d= @415,50 16x16 c=423,58
+/4|AXStaticText|t=|v=• Chưa đặt tên — 404TimeCode|d= @1119,49 207x16 c=1222,57

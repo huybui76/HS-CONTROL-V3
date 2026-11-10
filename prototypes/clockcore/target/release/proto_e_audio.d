@@ -1,0 +1,1 @@
+/Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/target/release/proto_e_audio: /Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/src/bin/proto_e_audio.rs /Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/src/lib.rs

@@ -1,0 +1,9 @@
+=== Audio prototype: cpal output stream, callback timing ===
+device: MacBook Pro Speakers
+default config: F32 48000 Hz, 2 ch
+callbacks=288 frames=147456 (3.072s of audio) wall=3.072s
+effective sample rate = 48002.4 Hz (nominal 48000)
+audio/wall ratio = 1.00005
+callback size ≈ 512.0 frames (10.667 ms)
+stalled windows (no new frames in a 200ms poll): 0
+RESULT: device output stream runs; drift vs wall = 51 ppm

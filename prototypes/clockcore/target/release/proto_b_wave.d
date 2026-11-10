@@ -1,0 +1,1 @@
+/Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/target/release/proto_b_wave: /Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/src/bin/proto_b_wave.rs /Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/src/lib.rs

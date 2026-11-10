@@ -1,0 +1,15 @@
+=== Phase 3 E2E: engine -> UDP OSC ===
+SAFE mode: engine forwarded=0 dropped=2 wire_messages=0
+    tick frame=0 emitted [("c1", Trigger)]
+    tick frame=6 emitted [("c2", HoldStart)]
+    tick frame=12 emitted [("c3", Trigger)]
+    tick frame=14 emitted [("c2", HoldEnd)]
+LIVE: frame=27 state=Playing forwarded=4 dropped=0 holds=0 sink_sends=4 wire_messages=4
+
+-- messages received on the wire (t_ms, address, args) --
+     362.1 ms  /composition/layers/1/clips/1/connect         [Int(1)]
+     562.7 ms  /composition/layers/1/video/opacity           [Float(0.5)]
+     765.4 ms  /composition/columns/2/connect                [Int(1)]
+     831.9 ms  /composition/layers/1/video/opacity           [Float(0.5)]
+
+RESULT: SAFE silent, LIVE delivers real OSC datagrams. PASS

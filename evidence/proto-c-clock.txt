@@ -1,0 +1,13 @@
+=== Prototype C: master clock drift/jitter (tick sampled at 1 kHz) ===
+30fps      dur=   60s fps=30.00000 samples=45341    intervals=1798     wall=60.001s frames=1800 expected=1800.0 drift=+0.000 fr (+0.00000%) tick mean=33.332ms sd=1.730ms p50=33.368ms p99=38.570ms p99.9=41.877ms max=48.678ms nominal=33.333ms
+29.97df    dur=   60s fps=29.97003 samples=48534    intervals=1797     wall=60.001s frames=1798 expected=1798.2 drift=-0.202 fr (-0.01122%) tick mean=33.367ms sd=0.523ms p50=33.356ms p99=34.478ms p99.9=34.667ms max=34.681ms nominal=33.367ms
+25fps      dur=   60s fps=25.00000 samples=41256    intervals=1498     wall=60.000s frames=1500 expected=1500.0 drift=+0.000 fr (+0.00000%) tick mean=40.000ms sd=0.808ms p50=39.997ms p99=42.209ms p99.9=45.930ms max=46.108ms nominal=40.000ms
+23.976     dur=   60s fps=23.97602 samples=40461    intervals=1437     wall=60.001s frames=1438 expected=1438.6 drift=-0.561 fr (-0.03903%) tick mean=41.708ms sd=0.961ms p50=41.684ms p99=44.766ms p99.9=47.819ms max=48.706ms nominal=41.708ms
+--- 30fps @ 1 min ---
+30fps      dur=   60s fps=30.00000 samples=37154    intervals=1798     wall=60.002s frames=1800 expected=1800.0 drift=+0.000 fr (+0.00000%) tick mean=33.333ms sd=1.510ms p50=33.347ms p99=37.477ms p99.9=38.646ms max=39.320ms nominal=33.333ms
+--- 30fps @ 5 min ---
+30fps      dur=  300s fps=30.00000 samples=187417   intervals=8998     wall=300.004s frames=9000 expected=9000.0 drift=+0.000 fr (+0.00000%) tick mean=33.333ms sd=1.145ms p50=33.332ms p99=36.798ms p99.9=39.938ms max=46.109ms nominal=33.333ms
+--- 30fps @ 30 min ---
+30fps      dur= 1800s fps=30.00000 samples=1246446  intervals=53998    wall=1800.001s frames=54000 expected=54000.0 drift=+0.000 fr (+0.00000%) tick mean=33.333ms sd=1.081ms p50=33.399ms p99=36.887ms p99.9=40.118ms max=46.733ms nominal=33.333ms
+--- 30fps @ 60 min ---
+30fps      dur= 3600s fps=30.00000 samples=2325978  intervals=107998   wall=3600.001s frames=108000 expected=108000.0 drift=+0.000 fr (+0.00000%) tick mean=33.333ms sd=1.368ms p50=33.367ms p99=37.691ms p99.9=41.727ms max=53.050ms nominal=33.333ms

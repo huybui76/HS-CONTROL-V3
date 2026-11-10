@@ -1,0 +1,25 @@
+[package]
+name = "showcore"
+version = "0.1.0"
+edition = "2021"
+description = "OS-agnostic core engine for a show-control application"
+
+[lib]
+name = "showcore"
+path = "src/lib.rs"
+
+[[bin]]
+name = "e2e_osc"
+path = "src/bin/e2e_osc.rs"
+
+[[bin]]
+name = "core_demo"
+path = "src/bin/core_demo.rs"
+
+[dependencies]
+rosc = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+
+[dev-dependencies]

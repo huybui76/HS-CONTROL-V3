@@ -1,0 +1,30 @@
+=== showcore Phase 3 behaviour demo ===
+
+-- timecode at frame 1800 --
+  30         -> 00:01:00:00
+  25         -> 00:01:12:00
+  24         -> 00:01:15:00
+  23.976     -> 00:01:15:00
+  29.97 NDF  -> 00:01:00:00
+  29.97 DF   -> 00:01:00;02
+
+-- 29.97 DF: one hour of frames --
+  01:00:00;00 == 107892 frames (expected 107892)
+  frame 107892 -> 01:00:00;00
+
+-- clock: play 500ms, pause 500ms, resume 500ms --
+  after 500ms play   : frame 15 (15.0 expected)
+  at pause           : frame 15
+  after 500ms paused : frame 15  (drift 0 frames)
+  after 500ms resume : frame 30  (added 15 frames, ~15 expected)
+
+-- epoch invalidation --
+  epoch 0 -> 1 after seek(1000); frame now 1000
+
+-- output router --
+  mode=Safe  route=DroppedSafe (must drop)
+  mode=Live  route=Forward (must forward)
+  stats=RouterStats { forwarded: 1, dropped_safe: 1, dropped_disabled: 0 }
+
+-- 10s steady-state drift --
+  wall=10.0039s expected=300.1 got=300 drift=-0 frames

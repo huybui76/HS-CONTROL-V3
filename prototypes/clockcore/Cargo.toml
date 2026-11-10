@@ -1,0 +1,33 @@
+[package]
+name = "clockcore"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "proto_c_clock"
+path = "src/bin/proto_c_clock.rs"
+
+[[bin]]
+name = "proto_d_osc"
+path = "src/bin/proto_d_osc.rs"
+
+[[bin]]
+name = "proto_b_wave"
+path = "src/bin/proto_b_wave.rs"
+
+[[bin]]
+name = "proto_f_sync"
+path = "src/bin/proto_f_sync.rs"
+
+[[bin]]
+name = "proto_e_midi"
+path = "src/bin/proto_e_midi.rs"
+
+[[bin]]
+name = "proto_e_audio"
+path = "src/bin/proto_e_audio.rs"
+
+[dependencies]
+rosc = "0.10"
+symphonia = { version = "0.5", features = ["mp3", "wav", "flac", "aac", "isomp4"] }
+cpal = "0.15"

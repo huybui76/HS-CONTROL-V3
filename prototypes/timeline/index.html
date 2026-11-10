@@ -1,0 +1,27 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Proto A — Timeline</title>
+<style>
+  html,body{margin:0;height:100%;background:#0d1117;color:#c9d1d9;font:12px -apple-system,sans-serif;overflow:hidden}
+  #wrap{display:flex;flex-direction:column;height:100%}
+  #hud{padding:6px 10px;background:#161b22;border-bottom:1px solid #30363d;display:flex;gap:14px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+  #hud b{color:#58a6ff;font-weight:600}
+  #hud .warn{color:#f0883e}
+  #cv{flex:1;display:block;width:100%;height:100%}
+  #overlay{position:absolute;right:12px;bottom:12px;background:#161b22cc;padding:6px 9px;border:1px solid #30363d;border-radius:4px;line-height:1.5}
+</style></head>
+<body><div id="wrap">
+  <div id="hud">
+    <span>cues <b id="h_cues">0</b></span>
+    <span>fps <b id="h_fps">–</b></span>
+    <span>frame <b id="h_frame">0</b></span>
+    <span>redraw <b id="h_draw">–</b></span>
+    <span>zoom <b id="h_zoom">–</b></span>
+    <span>sel <b id="h_sel">0</b></span>
+    <span id="h_msg"></span>
+  </div>
+  <canvas id="cv"></canvas>
+</div>
+<div id="overlay">drag: move · shift+drag: box-select · wheel: scroll · cmd+wheel: zoom · r-drag: resize</div>
+<script src="main.js"></script>
+<script src="wave.js"></script>
+</body></html>

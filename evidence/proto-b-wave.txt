@@ -1,0 +1,6 @@
+=== Prototype B: waveform decode + pyramid ===
+file=testmedia/tone-10min.wav samples=26460000 sr=44100 dur=600.00s decode=87ms  audio_mem=105.84MB
+pyramid build=38.3ms levels=[4096, 2048, 1024, 512, 256, 128, 64, 32, 16] peak_mem=0.07MB
+query n=400 p50=0.005ms p95=0.010ms p99=0.018ms max=0.035ms (checksum 0.0)
+framework under test: symphonia (pure-Rust decode) + in-memory pyramid; re-decodes on zoom: 0
+full-width 1920px query = 0.006ms

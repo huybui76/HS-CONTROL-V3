@@ -1,0 +1,1 @@
+/Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/target/release/proto_c_clock: /Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/src/bin/proto_c_clock.rs /Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/src/lib.rs

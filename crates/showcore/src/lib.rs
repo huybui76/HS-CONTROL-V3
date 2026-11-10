@@ -1,0 +1,24 @@
+//! showcore — the OS-agnostic engine for the show-control application.
+//!
+//! Layer contract:
+//!   * nothing in this crate may depend on a UI toolkit, a windowing system,
+//!     or a platform API;
+//!   * time is owned exclusively by [`clock`]; every other subsystem *reads* it;
+//!   * all external output passes through [`router`] so SAFE/LIVE is enforced
+//!     in exactly one place.
+
+pub mod clock;
+pub mod engine;
+pub mod model;
+pub mod persist;
+pub mod router;
+pub mod scheduler;
+pub mod time;
+
+pub use clock::{ShowClock, TransportState};
+pub use engine::{Emission, EmissionKind, PlaybackEngine, Sink};
+pub use model::{Cue, CueMode, Project};
+pub use router::{OutputMode, OutputRouter};
+pub use scheduler::{CueScheduler, SchedAction};
+pub use persist::{load_package, save_package};
+pub use time::{FramePos, Rate, Timecode};

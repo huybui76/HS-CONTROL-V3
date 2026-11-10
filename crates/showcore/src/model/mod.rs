@@ -1,0 +1,11 @@
+//! Domain model. Deliberately mirrors the *behaviour* verified in Phase 0 while
+//! removing the parts that were structural limitations (base64 audio in the
+//! project document, blob URLs, per-folder duplicated track lists).
+
+pub mod cue;
+pub mod project;
+pub mod timeline;
+
+pub use cue::{Cue, CueArgs, CueId, CueMode, Protocol, OscArg};
+pub use project::{Project, SCHEMA_VERSION};
+pub use timeline::{Clip, ClipId, Folder, FolderId, Track, TrackId, TrackKind};

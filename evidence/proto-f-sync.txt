@@ -1,0 +1,8 @@
+=== Prototype F: one master clock -> audio + timeline + OSC + MIDI ===
+frames scheduled=300 osc_received=true
+scheduler lateness vs frame boundary: mean=31.1us max=308708us
+UI playhead sequence monotonic: true
+OSC fired at same clock frames as UI: true
+audio position minus clock: mean=-0.99 frames, max|d|=1 frames
+MIDI: ABSENT — no MIDI device attached to this host (not tested, not faked)
+total span=299 frames (9.967s @30fps)

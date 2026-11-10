@@ -1,0 +1,4 @@
+samples=1606 frameChanges=1601
+interval mean=37.4468 ms  sd=2.467 ms  min=33.539  max=75.919
+jitter p95=40.128 ms
+wall=59.987s  frames=1800  observedFPS=30.0065

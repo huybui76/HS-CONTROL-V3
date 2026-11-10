@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>404TimeCode</title>
+    <script>
+      // support / performance checks only (localStorage "404tc.rdt" = "1"): count
+      // which components re-render on each change — off for everyone else
+      (function () {
+        try {
+          if (localStorage.getItem("404tc.rdt") !== "1") return;
+          var stats = window.__rdt = { commits: 0, by: {}, last: {} };
+          function name(f) { var t = f.type; if (!t) return null; if (typeof t === "string") return null; return t.displayName || t.name || (t.type && (t.type.displayName || t.type.name)) || (t.render && (t.render.displayName || t.render.name)) || null; }
+          window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+            supportsFiber: true, renderers: new Map(), inject: function () { return 1; },
+            onScheduleFiberRoot: function () {}, onCommitFiberUnmount: function () {}, onPostCommitFiberRoot: function () {},
+            checkDCE: function () {},
+            onCommitFiberRoot: function (id, root) {
+              stats.commits++;
+              var stack = [root.current], n = 0, cur = {};
+              while (stack.length) {
+                var f = stack.pop(); n++;
+                var a = f.alternate;
+                var rendered = (f.flags & 1) && (!a || f.memoizedProps !== a.memoizedProps || f.memoizedState !== a.memoizedState);
+                if (rendered) { var nm = name(f); if (nm) { cur[nm] = (cur[nm] || 0) + 1; stats.by[nm] = (stats.by[nm] || 0) + 1; } }
+                if (f.sibling) stack.push(f.sibling);
+                // a subtree React reused as it was (bail-out) was not rendered
+                if (f.child && !(a && a.child === f.child)) stack.push(f.child);
+              }
+              stats.last = cur; stats.fibers = n;
+            }
+          };
+        } catch (e) {}
+      })();
+    </script>
+    <script>
+      // The app uses the DARK glass skin (the time-based light skin was retired):
+      // set it before first paint so a daytime launch never flashes light.
+      document.documentElement.setAttribute("data-mode", "dark");
+    </script>
+    <script>
+      // Apply the saved interface accent color before the first paint so the
+      // UI never flashes the default red when another color is selected.
+      (function () {
+        try {
+          var raw = localStorage.getItem("404tc.theme");
+          var P = {
+            red:{b:"#ff2e2e",h:"#ff6a5e",l:"#e01818",d:"#a30f0f"},
+            blue:{b:"#4d8bff",h:"#7eb0ff",l:"#2f6fe0",d:"#1a4fb8"},
+            orange:{b:"#ff7a1a",h:"#ffa94d",l:"#e85d0c",d:"#b8470a"},
+            green:{b:"#27e36a",h:"#74ff9f",l:"#11b84c",d:"#0a7d33"},
+            purple:{b:"#9b5cff",h:"#c39bff",l:"#7a32e0",d:"#561ba3"},
+            pink:{b:"#ff4d9d",h:"#ff8cbf",l:"#e01874",d:"#a30f51"},
+            cyan:{b:"#2ad4ff",h:"#7ee6ff",l:"#11a8e0",d:"#0a73a3"}
+          };
+          function hx(c){var n=parseInt(c.slice(1),16);return [(n>>16)&255,(n>>8)&255,n&255];}
+          function sh(c,a){var p=hx(c),f=a<0?0:255,k=Math.abs(a);
+            return "#"+p.map(function(v){return Math.round((f-v)*k+v).toString(16).padStart(2,"0");}).join("");}
+          var v = raw ? JSON.parse(raw) : { id: "blue" };
+          var p;
+          if (v.id === "custom" && v.custom) {
+            p = { b:v.custom, h:sh(v.custom,0.35), l:sh(v.custom,-0.18), d:sh(v.custom,-0.4) };
+          } else { p = P[v.id] || P.blue; }
+          if (!p) return;
+          var rgb = hx(p.b), s = document.documentElement.style;
+          s.setProperty("--orange", p.b);
+          s.setProperty("--orange-hi", p.h);
+          s.setProperty("--orange-lo", p.l);
+          s.setProperty("--orange-deep", p.d);
+          s.setProperty("--orange-glow", "rgba(" + rgb.join(",") + ",0.55)");
+          s.setProperty("--accent-rgb", rgb.join(","));
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/main-CdzID8Os.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/pointerShim-hSuoMz6_.js">
+    <link rel="stylesheet" crossorigin href="/assets/main-Dzs-of13.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

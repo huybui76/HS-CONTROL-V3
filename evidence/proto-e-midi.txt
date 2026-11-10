@@ -1,0 +1,6 @@
+=== Prototype E: MIDI device probe ===
+probe took 0.0ms
+MIDI_INPUT_DEVICES: see `system_profiler SPMIDIDataType` — result recorded below
+SPMIDIDataType: manufacturer_entries=0 (0 => no MIDI hardware)
+RESULT: MIDI MIDI_DEVICES=0 -> input/output latency CANNOT be measured on this host
+RESULT: MIDI prototype = NOT MEASURED (honest absence, not a pass)

@@ -1,0 +1,27 @@
+|AXWindow|t=Chưa đặt tên — 404TimeCode|v=|d= @228,102 1600x1000 c=1028,602
+/0|AXGroup|t=|v=|d= @228,102 1600x1000 c=1028,602
+/0/0|AXGroup|t=|v=|d= @228,102 1600x1000 c=1028,602
+/0/0/0|AXScrollArea|t=|v=|d= @228,130 1600x972 c=1028,616
+/0/0/0/0|AXWebArea|t=|v=|d=Chưa đặt tên — 404TimeCode @228,130 1600x972 c=1028,616
+/0/0/0/0/0|AXValueIndicator|t=|v=593.9509|d= @1300,200 17x16 c=1308,208
+/0/0/0/0/1|AXValueIndicator|t=|v=64|d= @1386,200 17x16 c=1394,208
+/0/0/0/0/2|AXIncrementor|t=|v=0|d= @1667,456 15x22 c=1674,467
+/0/0/0/0/2/0|AXIncrementorArrow|t=|v=|d= @1667,456 15x11 c=1674,461
+/0/0/0/0/2/1|AXIncrementorArrow|t=|v=|d= @1667,467 15x11 c=1674,472
+/0/0/0/0/3|AXIncrementor|t=|v=0|d= @1700,614 14x19 c=1707,623
+/0/0/0/0/3/0|AXIncrementorArrow|t=|v=|d= @1700,614 14x10 c=1707,619
+/0/0/0/0/3/1|AXIncrementorArrow|t=|v=|d= @1700,624 14x9 c=1707,628
+/0/0/0/0/4|AXGroup|t=|v=|d= @228,130 1600x972 c=1028,616
+/0/0/0/0/4/0|AXGroup|t=|v=|d= @799,472 458x34 c=1028,489
+/0/0/0/0/4/0/0|AXStaticText|t=|v=Không mở được port OSC IN|d= @931,480 194x17 c=1028,488
+/0/0/0/0/4/1|AXGroup|t=|v=|d= @879,527 354x153 c=1056,603
+/0/0/0/0/4/1/0|AXStaticText|t=|v=UDP 7000: cannot listen on UDP port 7000: Address already in use (os error 48)
+
+Port này đang bị ứng dụng khác sử dụng (thường là chính Resolume khi input và output của nó dùng cùng một port). Hãy đổi port OSC IN trong Chỉnh sửa ▸ Cài đặt LTC / SMPTE… và đặt Resolume ▸ Preferences ▸ OSC ▸ Outgoing Port cho khớp.|d= @879,528 357x150 c=1057,603
+/0/0/0/0/4/2|AXGroup|t=|v=|d= @228,130 0x0 c=228,130
+/0/0/0/0/4/3|AXButton|t=OK|v=|d= @1174,703 60x35 c=1204,720
+/1|AXButton|t=|v=|d= @234,108 16x16 c=242,116
+/2|AXButton|t=|v=|d= @274,108 16x16 c=282,116
+/2/0|AXGroup|t=|v=|d= @275,108 14x16 c=282,116
+/3|AXButton|t=|v=|d= @254,108 16x16 c=262,116
+/4|AXStaticText|t=|v=Chưa đặt tên — 404TimeCode|d= @929,107 197x16 c=1027,115

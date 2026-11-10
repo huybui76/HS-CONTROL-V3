@@ -1,0 +1,31 @@
+# host: Apple M1 Max | cores=10
+# cut: 2026-11-11T01:05:30+07:00
+===== RUN 1  load_before:  5.60 6.15 6.42    5.60 6.15 6.42
+=== Prototype D: OSC scheduling accuracy (loopback UDP) ===
+(deliver_late = receive time minus intended frame time; first event includes thread warm-up)
+100 ev, 1 frame apart      n=100    spacing=1.00   fr burst=false dropped=0   sched_late_mean=  6570.3us  deliver_late mean=   6.69ms p50=  6.21 p99= 12.05 p99.9= 12.05 max=  12.05 ms
+1000 ev, 1 frame apart     n=1000   spacing=1.00   fr burst=false dropped=0   sched_late_mean=  6400.3us  deliver_late mean=   6.56ms p50=  6.73 p99= 11.09 p99.9= 11.86 max=  11.86 ms
+5000 ev, 1 frame apart     n=5000   spacing=1.00   fr burst=false dropped=0   sched_late_mean=  7051.0us  deliver_late mean=   7.26ms p50=  8.52 p99= 15.43 p99.9= 17.70 max=  19.04 ms
+1000 ev, burst (same frame) n=1000   spacing=0.00   fr burst=true  dropped=0   sched_late_mean=  1906.8us  deliver_late mean=   2.78ms p50=  2.75 p99=  4.82 p99.9=  4.83 max=   4.83 ms
+5000 ev, burst (same frame) n=5000   spacing=0.00   fr burst=true  dropped=0   sched_late_mean=  9434.8us  deliver_late mean=  14.14ms p50= 14.76 p99= 24.46 p99.9= 24.50 max=  24.50 ms
+1000 ev, 1ms apart (0.03fr) n=1000   spacing=0.03   fr burst=false dropped=0   sched_late_mean=   154.4us  deliver_late mean=   0.22ms p50=  0.19 p99=  1.66 p99.9=  4.74 max=   4.74 ms
+5000 ev, 2ms apart (0.06fr) n=5000   spacing=0.06   fr burst=false dropped=0   sched_late_mean=   600.0us  deliver_late mean=   0.70ms p50=  0.53 p99=  5.21 p99.9=  8.84 max=  12.34 ms
+5000 ev, 5ms apart (0.15fr) n=5000   spacing=0.15   fr burst=false dropped=0   sched_late_mean=  1335.6us  deliver_late mean=   1.46ms p50=  1.34 p99=  6.49 p99.9=  9.91 max=  11.35 ms
+----- load_after:  7.35 6.47 6.46
+===== RUN 2  load_before:  7.35 6.47 6.46    7.35 6.47 6.46
+=== Prototype D: OSC scheduling accuracy (loopback UDP) ===
+(deliver_late = receive time minus intended frame time; first event includes thread warm-up)
+100 ev, 1 frame apart      n=100    spacing=1.00   fr burst=false dropped=0   sched_late_mean=  6471.8us  deliver_late mean=   6.59ms p50=  8.30 p99= 15.52 p99.9= 15.52 max=  15.52 ms
+1000 ev, 1 frame apart     n=1000   spacing=1.00   fr burst=false dropped=0   sched_late_mean=  7508.4us  deliver_late mean=   7.67ms p50=  8.28 p99= 14.02 p99.9= 17.01 max=  17.01 ms
+5000 ev, 1 frame apart     n=5000   spacing=1.00   fr burst=false dropped=0   sched_late_mean=  5799.9us  deliver_late mean=   5.95ms p50=  5.66 p99= 11.97 p99.9= 14.33 max=  16.14 ms
+1000 ev, burst (same frame) n=1000   spacing=0.00   fr burst=true  dropped=0   sched_late_mean=  1734.1us  deliver_late mean=   3.02ms p50=  3.03 p99=  5.16 p99.9=  5.18 max=   5.18 ms
+5000 ev, burst (same frame) n=5000   spacing=0.00   fr burst=true  dropped=0   sched_late_mean= 10276.1us  deliver_late mean=  12.75ms p50= 13.25 p99= 23.43 p99.9= 23.48 max=  23.48 ms
+1000 ev, 1ms apart (0.03fr) n=1000   spacing=0.03   fr burst=false dropped=0   sched_late_mean=     8.5us  deliver_late mean=   0.07ms p50=  0.06 p99=  0.28 p99.9=  1.02 max=   1.02 ms
+5000 ev, 2ms apart (0.06fr) n=5000   spacing=0.06   fr burst=false dropped=0   sched_late_mean=   234.7us  deliver_late mean=   0.32ms p50=  0.27 p99=  3.02 p99.9=  6.27 max=   8.12 ms
+5000 ev, 5ms apart (0.15fr) n=5000   spacing=0.15   fr burst=false dropped=0   sched_late_mean=   711.1us  deliver_late mean=   0.82ms p50=  0.86 p99=  4.25 p99.9=  6.82 max=   8.04 ms
+----- load_after:  9.95 8.11 7.15
+===== RUN 3  load_before:  9.95 8.11 7.15    9.95 8.11 7.15
+=== Prototype D: OSC scheduling accuracy (loopback UDP) ===
+(deliver_late = receive time minus intended frame time; first event includes thread warm-up)
+100 ev, 1 frame apart      n=100    spacing=1.00   fr burst=false dropped=0   sched_late_mean=  4058.1us  deliver_late mean=   4.20ms p50=  4.15 p99= 12.09 p99.9= 12.09 max=  12.09 ms
+1000 ev, 1 frame apart     n=1000   spacing=1.00   fr burst=false dropped=0   sched_late_mean=  3056.0us  deliver_late mean=   3.19ms p50=  3.52 p99=  8.90 p99.9= 11.37 max=  11.37 ms

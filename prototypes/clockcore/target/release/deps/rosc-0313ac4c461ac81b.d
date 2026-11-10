@@ -1,0 +1,12 @@
+/Users/huy/Documents/HS CONTROL V3/prototypes/clockcore/target/release/deps/rosc-0313ac4c461ac81b.d: /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/lib.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/errors.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/types.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/address.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/decoder.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/encoder.rs
+
+/Users/huy/Documents/HS CONTROL V3/prototypes/clockcore/target/release/deps/librosc-0313ac4c461ac81b.rlib: /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/lib.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/errors.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/types.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/address.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/decoder.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/encoder.rs
+
+/Users/huy/Documents/HS CONTROL V3/prototypes/clockcore/target/release/deps/librosc-0313ac4c461ac81b.rmeta: /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/lib.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/errors.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/types.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/address.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/decoder.rs /Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/encoder.rs
+
+/Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/lib.rs:
+/Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/errors.rs:
+/Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/types.rs:
+/Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/address.rs:
+/Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/decoder.rs:
+/Users/huy/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rosc-0.10.1/src/encoder.rs:

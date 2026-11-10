@@ -1,0 +1,429 @@
+|AXWindow|t=• Chưa đặt tên — 404TimeCode|v=|d= @389,44 1667x1000 c=1222,544
+/0|AXGroup|t=|v=|d= @389,44 1667x1000 c=1222,544
+/0/0|AXGroup|t=|v=|d= @389,44 1667x1000 c=1222,544
+/0/0/0|AXScrollArea|t=|v=|d= @389,72 1667x972 c=1222,558
+/0/0/0/0|AXWebArea|t=|v=|d=• Chưa đặt tên — 404TimeCode @389,72 1667x972 c=1222,558
+/0/0/0/0/0|AXStaticText|t=|v=404|d= @423,79 47x28 c=446,93
+/0/0/0/0/1|AXStaticText|t=|v=Time|d= @469,79 60x28 c=499,93
+/0/0/0/0/2|AXStaticText|t=|v=Code|d= @528,79 62x28 c=559,93
+/0/0/0/0/3|AXStaticText|t=|v=404NOTFOUNDTEAM|d= @434,104 145x14 c=506,111
+/0/0/0/0/4|AXGroup|t=|v=|d= @623,84 55x31 c=650,99
+/0/0/0/0/4/0|AXButton|t=File|v=|d= @623,84 55x31 c=650,99
+/0/0/0/0/5|AXGroup|t=|v=|d= @679,84 101x31 c=729,99
+/0/0/0/0/5/0|AXButton|t=Chỉnh sửa|v=|d= @679,84 101x31 c=729,99
+/0/0/0/0/6|AXGroup|t=|v=|d= @781,84 61x31 c=811,99
+/0/0/0/0/6/0|AXButton|t=Xem|v=|d= @781,84 61x31 c=811,99
+/0/0/0/0/7|AXGroup|t=|v=|d= @844,84 77x31 c=882,99
+/0/0/0/0/7/0|AXButton|t=Cửa sổ|v=|d= @844,84 77x31 c=882,99
+/0/0/0/0/8|AXGroup|t=|v=|d= @922,84 89x31 c=966,99
+/0/0/0/0/8/0|AXButton|t=Trợ giúp|v=|d= @922,84 89x31 c=966,99
+/0/0/0/0/9|AXGroup|t=|v=|d= @1012,84 102x31 c=1063,99
+/0/0/0/0/9/0|AXButton|t=Ngôn ngữ|v=|d= @1012,84 102x31 c=1063,99
+/0/0/0/0/10|AXGroup|t=|v=|d= @389,72 0x0 c=389,72
+/0/0/0/0/11|AXGroup|t=|v=|d= @1270,86 124x27 c=1332,99
+/0/0/0/0/11/0|AXStaticText|t=|v=Chưa đặt tên|d= @1295,92 79x15 c=1334,99
+/0/0/0/0/11/1|AXStaticText|t=|v= *|d= @1373,92 9x15 c=1377,99
+/0/0/0/0/12|AXGroup|t=|v=|d= @1411,86 69x27 c=1445,99
+/0/0/0/0/12/0|AXStaticText|t=|v=30|d= @1423,92 18x15 c=1432,99
+/0/0/0/0/12/1|AXStaticText|t=|v= FPS|d= @1440,92 28x15 c=1454,99
+/0/0/0/0/13|AXGroup|t=|v=|d= @1497,86 100x27 c=1547,99
+/0/0/0/0/13/0|AXStaticText|t=|v=00:00:00:18|d= @1509,92 76x15 c=1547,99
+/0/0/0/0/14|AXGroup|t=|v=|d= @1614,86 86x27 c=1657,99
+/0/0/0/0/14/0|AXStaticText|t=|v=RES |d= @1639,92 28x15 c=1653,99
+/0/0/0/0/14/1|AXStaticText|t=|v=0|d= @1666,92 9x15 c=1670,99
+/0/0/0/0/14/2|AXStaticText|t=|v=/|d= @1674,92 5x15 c=1676,99
+/0/0/0/0/14/3|AXStaticText|t=|v=1|d= @1678,92 10x15 c=1683,99
+/0/0/0/0/15|AXButton|t=TRIAL|v=|d= @1717,86 73x27 c=1753,99
+/0/0/0/0/16|AXGroup|t=|v=|d= @1807,86 132x27 c=1873,99
+/0/0/0/0/16/0|AXStaticText|t=|v=BACKUP |d= @1832,92 56x15 c=1860,99
+/0/0/0/0/16/1|AXStaticText|t=|v=1 MÁY|d= @1887,92 40x15 c=1907,99
+/0/0/0/0/17|AXGroup|t=|v=|d= @1956,86 82x27 c=1997,99
+/0/0/0/0/17/0|AXStaticText|t=|v=NATIVE|d= @1981,92 45x15 c=2003,99
+/0/0/0/0/18|AXButton|t=|v=|d=Cue trước @405,132 40x36 c=425,150
+/0/0/0/0/19|AXButton|t=|v=|d=Phát từ thanh đỏ (Space) @451,132 40x36 c=471,150
+/0/0/0/0/20|AXButton|t=|v=|d=Tạm dừng @497,132 40x36 c=517,150
+/0/0/0/0/21|AXButton|t=|v=|d=Dừng (về đầu) @543,132 40x36 c=563,150
+/0/0/0/0/22|AXButton|t=|v=|d=Cue tiếp theo @589,132 40x36 c=609,150
+/0/0/0/0/23|AXGroup|t=|v=|d= @643,141 1x18 c=643,150
+/0/0/0/0/24|AXButton|t=AUTO TRIGGER BẬT|v=|d= @658,136 167x28 c=741,150
+/0/0/0/0/25|AXButton|t=○ LTC TẮT|v=|d= @834,133 92x34 c=880,150
+/0/0/0/0/26|AXImage|t=|v=|d=Tín hiệu ở ngõ vào LTC (trực tiếp, cả khi LTC đang OFF)
+MacBook Pro Microphone · mức 1% · KHÔNG TÍN HIỆU @932,137 97x26 c=980,150
+/0/0/0/0/27|AXGroup|t=|v=|d= @1042,141 2x18 c=1043,150
+/0/0/0/0/28|AXGroup|t=|v=|d= @1057,132 87x36 c=1100,150
+/0/0/0/0/28/0|AXButton|t=|v=|d=Con trỏ thường (V) @1057,132 41x36 c=1077,150
+/0/0/0/0/28/1|AXButton|t=|v=|d=Kéo: click vào clip cue để cắt — phần phía sau vết cắt sẽ bị xóa (C) @1103,132 41x36 c=1123,150
+/0/0/0/0/29|AXGroup|t=|v=|d= @1157,141 2x18 c=1158,150
+/0/0/0/0/30|AXStaticText|t=|v=OFFSET|d= @1172,143 51x14 c=1197,150
+/0/0/0/0/31|AXTextField|t=|v=00:00:00:00|d=Offset bắt đầu hh:mm:ss:ff — khi phát, transport bắt đầu từ đây @1228,133 119x34 c=1287,150
+/0/0/0/0/31/0|AXGroup|t=|v=|d= @1237,142 101x16 c=1287,150
+/0/0/0/0/32|AXStaticText|t=|v=FPS|d= @1356,143 26x14 c=1369,150
+/0/0/0/0/33|AXPopUpButton|t=|v=30|d=Tốc độ khung hình của dự án @1387,133 97x34 c=1435,150
+/0/0/0/0/34|AXGroup|t=|v=|d= @1497,141 2x18 c=1498,150
+/0/0/0/0/35|AXButton|t=|v=|d= @1512,136 29x28 c=1526,150
+/0/0/0/0/36|AXSlider|t=|v=589.9703|d=Zoom ngang timeline (độ rộng lane / px mỗi frame) — kéo hoặc CMD/Ctrl+cuộn để phóng mượt @1546,141 85x18 c=1588,150
+/0/0/0/0/36/0|AXValueIndicator|t=|v=589.9703|d= @1586,142 17x16 c=1594,150
+/0/0/0/0/37|AXButton|t=|v=|d= @1636,136 29x28 c=1650,150
+/0/0/0/0/38|AXSlider|t=|v=64|d=Chiều cao lane của track — kéo hoặc CMD/Ctrl+cuộn để đổi kích thước mượt @1674,141 65x18 c=1706,150
+/0/0/0/0/38/0|AXValueIndicator|t=|v=64|d= @1683,142 17x16 c=1691,150
+/0/0/0/0/39|AXGroup|t=|v=|d= @389,72 0x0 c=389,72
+/0/0/0/0/40|AXButton|t=MINI|v=|d= @1790,136 76x28 c=1828,150
+/0/0/0/0/41|AXGroup|t=|v=|d= @1876,136 164x28 c=1958,150
+/0/0/0/0/41/0|AXButton|t=|v=|d=Giám sát OSC @1876,136 28x28 c=1890,150
+/0/0/0/0/41/1|AXButton|t=|v=|d=Dạng sóng LTC @1910,136 28x28 c=1924,150
+/0/0/0/0/41/2|AXButton|t=|v=|d=Resolume @1944,136 28x28 c=1958,150
+/0/0/0/0/41/3|AXButton|t=|v=|d=Web Remote @1978,136 28x28 c=1992,150
+/0/0/0/0/41/4|AXButton|t=|v=|d=Backup (dự phòng) @2012,136 28x28 c=2026,150
+/0/0/0/0/42|AXStaticText|t=|v=DANH SÁCH CUE|d= @435,182 112x15 c=491,189
+/0/0/0/0/43|AXButton|t=Cue|v=|d= @439,203 69x28 c=473,217
+/0/0/0/0/44|AXButton|t=Thư mục|v=|d= @513,203 100x28 c=563,217
+/0/0/0/0/45|AXButton|t=|v=|d=Thu gọn @618,203 28x28 c=632,217
+/0/0/0/0/46|AXStaticText|t=|v=1 đã chọn|d= @415,265 51x14 c=440,272
+/0/0/0/0/47|AXButton|t=Sao chép|v=|d= @479,258 82x28 c=520,272
+/0/0/0/0/48|AXButton|t=Cắt|v=|d= @566,258 48x28 c=590,272
+/0/0/0/0/49|AXButton|t=Dán|v=|d= @407,292 51x28 c=432,306
+/0/0/0/0/50|AXButton|t=↑|v=|d= @463,292 34x28 c=480,306
+/0/0/0/0/51|AXButton|t=↓|v=|d= @502,292 34x28 c=519,306
+/0/0/0/0/52|AXButton|t=Xóa|v=|d= @541,292 50x28 c=566,306
+/0/0/0/0/53|AXTextField|t=|v=|d= @441,340 188x16 c=535,348
+/0/0/0/0/53/0|AXGroup|t=|v=|d= @441,340 188x16 c=535,348
+/0/0/0/0/54|AXGroup|t=|v=|d= @401,377 247x46 c=524,400
+/0/0/0/0/54/0|AXButton|t=▾|v=|d= @430,392 16x16 c=438,400
+/0/0/0/0/54/1|AXStaticText|t=|v=Chính|d= @472,392 40x16 c=492,400
+/0/0/0/0/54/2|AXColorWell|t=|v=rgb 0.301961 0.545098 1.00000 1|d=Màu thư mục @550,391 17x18 c=558,400
+/0/0/0/0/54/2/0|AXGroup|t=|v=|d= @552,395 13x9 c=558,399
+/0/0/0/0/54/3|AXStaticText|t=|v=2|d= @570,393 9x14 c=574,400
+/0/0/0/0/54/4|AXButton|t=|v=|d=Nhân bản thư mục này (kèm toàn bộ cue) @583,388 24x24 c=595,400
+/0/0/0/0/54/5|AXButton|t=|v=|d=Xóa thư mục @611,388 24x24 c=623,400
+/0/0/0/0/55|AXStaticText|t=|v=OFFSET|d= @407,442 59x17 c=436,450
+/0/0/0/0/56|AXTextField|t=|v=00:00:00:00|d=Offset timecode bắt đầu của thư mục này (hh:mm:ss:ff). Khi dùng LTC, thư mục chạy từ điểm này. @475,429 173x43 c=561,450
+/0/0/0/0/56/0|AXGroup|t=|v=|d= @486,437 151x27 c=561,450
+/0/0/0/0/57|AXGroup|t=|v=|d= @407,478 241x56 c=527,506
+/0/0/0/0/57/0|AXGroup|t=|v=|d= @450,498 155x16 c=527,506
+/0/0/0/0/57/0/0|AXStaticText|t=|v=Cue mới|d= @450,498 58x16 c=479,506
+/0/0/0/0/57/1|AXGroup|t=|v=|d= @389,72 0x0 c=389,72
+/0/0/0/0/57/2|AXButton|t=|v=|d=Xóa cue @613,494 24x24 c=625,506
+/0/0/0/0/58|AXGroup|t=|v=|d= @407,540 241x56 c=527,568
+/0/0/0/0/58/0|AXGroup|t=|v=|d= @450,560 155x16 c=527,568
+/0/0/0/0/58/0/0|AXStaticText|t=|v=Cue mới|d= @450,560 58x16 c=479,568
+/0/0/0/0/58/1|AXGroup|t=|v=|d= @389,72 0x0 c=389,72
+/0/0/0/0/58/2|AXButton|t=|v=|d=Xóa cue @613,556 24x24 c=625,568
+/0/0/0/0/59|AXGroup|t=|v=|d= @401,604 247x52 c=524,630
+/0/0/0/0/59/0|AXButton|t=▾|v=|d= @429,622 16x16 c=437,630
+/0/0/0/0/59/1|AXStaticText|t=|v=Thư mục mới|d= @471,614 60x32 c=501,630
+/0/0/0/0/59/2|AXColorWell|t=|v=rgb 0.301961 0.545098 1.00000 1|d=Màu thư mục @551,621 17x18 c=559,630
+/0/0/0/0/59/2/0|AXGroup|t=|v=|d= @553,625 13x9 c=559,629
+/0/0/0/0/59/3|AXStaticText|t=|v=0|d= @571,623 9x14 c=575,630
+/0/0/0/0/59/4|AXButton|t=|v=|d=Nhân bản thư mục này (kèm toàn bộ cue) @584,618 24x24 c=596,630
+/0/0/0/0/59/5|AXButton|t=|v=|d=Xóa thư mục @612,618 24x24 c=624,630
+/0/0/0/0/60|AXStaticText|t=|v=OFFSET|d= @407,675 59x17 c=436,683
+/0/0/0/0/61|AXTextField|t=|v=00:00:00:00|d=Offset timecode bắt đầu của thư mục này (hh:mm:ss:ff). Khi dùng LTC, thư mục chạy từ điểm này. @475,662 173x43 c=561,683
+/0/0/0/0/61/0|AXGroup|t=|v=|d= @486,670 151x27 c=561,683
+/0/0/0/0/62|AXGroup|t=|v=|d= @389,638 282x6 c=530,641
+/0/0/0/0/63|AXStaticText|t=|v=NHẠC|d= @435,660 39x15 c=454,667
+/0/0/0/0/64|AXButton|t=Thêm nhạc|v=|d= @511,654 112x28 c=567,668
+/0/0/0/0/65|AXButton|t=|v=|d=Thu gọn @629,654 28x28 c=643,668
+/0/0/0/0/66|AXGroup|t=|v=|d= @401,705 258x58 c=530,734
+/0/0/0/0/66/0|AXStaticText|t=|v=Thả file âm thanh vào đây, hoặc nhấn Thêm nhạc|d= @427,720 206x28 c=530,734
+/0/0/0/0/67|AXTextField|t=|v=|d= @435,780 211x16 c=540,788
+/0/0/0/0/67/0|AXGroup|t=|v=|d= @435,780 211x16 c=540,788
+/0/0/0/0/68|AXGroup|t=|v=|d= @401,819 258x30 c=530,834
+/0/0/0/0/68/0|AXStaticText|t=|v=Chưa có nhạc. Hãy thêm một bài, rồi kéo nó vào lane A (audio).|d= @401,819 254x30 c=528,834
+/0/0/0/0/69|AXGroup|t=|v=|d= @672,173 6x871 c=675,608
+/0/0/0/0/70|AXStaticText|t=|v=HIỆN TẠI|d= @753,184 68x15 c=787,191
+/0/0/0/0/71|AXStaticText|t=|v=00:00:00|d= @709,208 111x27 c=764,221
+/0/0/0/0/72|AXStaticText|t=|v=:|d= @825,208 8x27 c=829,221
+/0/0/0/0/73|AXStaticText|t=|v=19|d= @832,208 34x27 c=849,221
+/0/0/0/0/74|AXStaticText|t=|v=NGÕ VÀO LTC|d= @924,183 103x15 c=975,190
+/0/0/0/0/75|AXStaticText|t=|v=○ LTC TẮT|d= @938,212 94x19 c=985,221
+/0/0/0/0/76|AXGroup|t=|v=|d= @1068,193 2x40 c=1069,213
+/0/0/0/0/77|AXStaticText|t=|v=CUE TIẾP THEO|d= @1177,186 116x15 c=1235,193
+/0/0/0/0/78|AXStaticText|t=|v=—:—:—:—|d= @1108,211 93x22 c=1154,222
+/0/0/0/0/79|AXStaticText|t=|v=không còn cue nào|d= @1225,212 154x20 c=1302,222
+/0/0/0/0/80|AXGroup|t=|v=|d= @1400,193 2x40 c=1401,213
+/0/0/0/0/81|AXStaticText|t=|v=CÒN LẠI|d= @1538,186 63x15 c=1569,193
+/0/0/0/0/82|AXButton|t=|v=|d=-5 giây @1423,208 29x28 c=1437,222
+/0/0/0/0/83|AXButton|t=−1|v=|d= @1455,208 29x28 c=1469,222
+/0/0/0/0/84|AXStaticText|t=|v=00:00:02:22|d= @1508,211 124x22 c=1570,222
+/0/0/0/0/85|AXButton|t=+1|v=|d= @1656,208 29x28 c=1670,222
+/0/0/0/0/86|AXButton|t=|v=|d=+5 giây @1688,208 29x28 c=1702,222
+/0/0/0/0/87|AXGroup|t=|v=|d= @1738,193 2x40 c=1739,213
+/0/0/0/0/88|AXGroup|t=|v=|d= @389,72 0x0 c=389,72
+/0/0/0/0/89|AXGroup|t=|v=|d= @1182,265 109x28 c=1236,279
+/0/0/0/0/89/0|AXButton|t=|v=|d= @1182,265 29x28 c=1196,279
+/0/0/0/0/89/1|AXStaticText|t=|v=100|d= @1218,271 27x16 c=1231,279
+/0/0/0/0/89/2|AXStaticText|t=|v=%|d= @1244,271 11x16 c=1249,279
+/0/0/0/0/89/3|AXButton|t=|v=|d= @1262,265 29x28 c=1276,279
+/0/0/0/0/90|AXStaticText|t=|v=TIMELINE —|d= @688,318 78x15 c=727,325
+/0/0/0/0/91|AXStaticText|t=|v=CHÍNH|d= @773,318 44x15 c=795,325
+/0/0/0/0/92|AXButton|t=V|v=|d= @950,311 54x29 c=977,325
+/0/0/0/0/93|AXButton|t=A|v=|d= @1009,311 53x29 c=1035,325
+/0/0/0/0/94|AXStaticText|t=|v=2 cue · 1 clip · 3.88 px/f|d= @1640,318 145x15 c=1712,325
+/0/0/0/0/95|AXGroup|t=|v=|d= @678,348 88x28 c=722,362
+/0/0/0/0/96|AXGroup|t=|v=|d= @766,348 13960x28 c=7746,362
+/0/0/0/0/96/0|AXGroup|t=|v=|d= @882,358 3x17 c=883,366
+/0/0/0/0/96/1|AXGroup|t=|v=|d= @999,358 3x17 c=1000,366
+/0/0/0/0/96/2|AXGroup|t=|v=|d= @1115,358 3x17 c=1116,366
+/0/0/0/0/96/3|AXGroup|t=|v=|d= @1232,358 3x17 c=1233,366
+/0/0/0/0/96/4|AXGroup|t=|v=|d= @1465,358 3x17 c=1466,366
+/0/0/0/0/96/5|AXGroup|t=|v=|d= @1581,358 3x17 c=1582,366
+/0/0/0/0/96/6|AXGroup|t=|v=|d= @1698,358 3x17 c=1699,366
+/0/0/0/0/96/7|AXGroup|t=|v=|d= @1814,358 3x17 c=1815,366
+/0/0/0/0/96/8|AXGroup|t=|v=|d= @2047,358 3x17 c=2048,366
+/0/0/0/0/96/9|AXGroup|t=|v=|d= @2164,358 3x17 c=2165,366
+/0/0/0/0/96/10|AXGroup|t=|v=|d= @2280,358 3x17 c=2281,366
+/0/0/0/0/96/11|AXGroup|t=|v=|d= @2397,358 3x17 c=2398,366
+/0/0/0/0/96/12|AXGroup|t=|v=|d= @766,348 56x27 c=794,361
+/0/0/0/0/96/12/0|AXStaticText|t=|v=00:00:00|d= @771,352 51x14 c=796,359
+/0/0/0/0/96/13|AXGroup|t=|v=|d= @1348,348 57x27 c=1376,361
+/0/0/0/0/96/13/0|AXStaticText|t=|v=00:00:05|d= @1353,352 52x14 c=1379,359
+/0/0/0/0/96/14|AXGroup|t=|v=|d= @1931,348 57x27 c=1959,361
+/0/0/0/0/96/14/0|AXStaticText|t=|v=00:00:10|d= @1936,352 52x14 c=1962,359
+/0/0/0/0/96/15|AXGroup|t=|v=|d= @2513,348 57x27 c=2541,361
+/0/0/0/0/96/15/0|AXStaticText|t=|v=00:00:15|d= @2518,352 52x14 c=2544,359
+/0/0/0/0/97|AXGroup|t=|v=|d= @678,376 87x64 c=721,408
+/0/0/0/0/97/0|AXButton|t=|v=|d=Khóa lane (không điều khiển được các clip trên lane) @694,399 17x17 c=702,407
+/0/0/0/0/97/1|AXStaticText|t=|v=V3|d= @713,399 19x17 c=722,407
+/0/0/0/0/97/2|AXButton|t=|v=|d=Gỡ track @734,400 15x15 c=741,407
+/0/0/0/0/98|AXGroup|t=|v=|d= @678,440 87x64 c=721,472
+/0/0/0/0/98/0|AXButton|t=|v=|d=Khóa lane (không điều khiển được các clip trên lane) @694,463 17x17 c=702,471
+/0/0/0/0/98/1|AXStaticText|t=|v=V2|d= @713,463 19x17 c=722,471
+/0/0/0/0/98/2|AXButton|t=|v=|d=Gỡ track @734,464 15x15 c=741,471
+/0/0/0/0/99|AXGroup|t=|v=|d= @678,504 87x64 c=721,536
+/0/0/0/0/99/0|AXButton|t=|v=|d=Khóa lane (không điều khiển được các clip trên lane) @694,527 17x17 c=702,535
+/0/0/0/0/99/1|AXStaticText|t=|v=V1|d= @713,527 19x17 c=722,535
+/0/0/0/0/99/2|AXButton|t=|v=|d=Gỡ track @734,528 15x15 c=741,535
+/0/0/0/0/100|AXGroup|t=|v=|d= @678,568 87x64 c=721,600
+/0/0/0/0/100/0|AXButton|t=|v=|d=Khóa lane (không điều khiển được các clip trên lane) @693,591 17x17 c=701,599
+/0/0/0/0/100/1|AXStaticText|t=|v=A1|d= @712,591 21x17 c=722,599
+/0/0/0/0/100/2|AXButton|t=|v=|d=Gỡ track @735,592 15x15 c=742,599
+/0/0/0/0/101|AXGroup|t=|v=|d= @678,632 87x30 c=721,647
+/0/0/0/0/101/0|AXButton|t=▾|v=|d= @684,638 16x17 c=692,646
+/0/0/0/0/101/1|AXStaticText|t=|v=MIDI REC|d= @703,640 51x13 c=728,646
+/0/0/0/0/102|AXGroup|t=|v=|d= @678,662 87x16 c=721,670
+/0/0/0/0/103|AXGroup|t=|v=|d= @766,376 13960x64 c=7746,408
+/0/0/0/0/104|AXGroup|t=|v=|d= @766,440 13960x64 c=7746,472
+/0/0/0/0/104/0|AXGroup|t=|v=|d= @808,440 351x63 c=983,471
+/0/0/0/0/104/0/0|AXGroup|t=|v=|d= @808,446 351x51 c=983,471
+/0/0/0/0/104/0/0/0|AXGroup|t=|v=|d= @809,447 349x25 c=983,459
+/0/0/0/0/104/0/0/0/0|AXStaticText|t=|v=Cue mới|d= @818,449 81x23 c=858,460
+/0/0/0/0/105|AXGroup|t=|v=|d= @766,504 13960x64 c=7746,536
+/0/0/0/0/106|AXGroup|t=|v=|d= @766,568 13960x64 c=7746,600
+/0/0/0/0/107|AXGroup|t=|v=|d= @766,632 13960x30 c=7746,647
+/0/0/0/0/107/0|AXButton|t=● REC TẮT|v=|d= @774,634 86x26 c=817,647
+/0/0/0/0/107/1|AXButton|t=PAD: Tự động|v=|d= @865,636 95x22 c=912,647
+/0/0/0/0/107/2|AXButton|t=MIDI|v=|d= @964,636 45x22 c=986,647
+/0/0/0/0/107/3|AXButton|t=Resolume|v=|d= @1014,636 74x22 c=1051,647
+/0/0/0/0/107/4|AXButton|t=Bấm = bắn OSC|v=|d= @1093,636 104x22 c=1145,647
+/0/0/0/0/107/5|AXButton|t=⏯ SMPTE Input|v=|d= @1202,636 101x22 c=1252,647
+/0/0/0/0/107/6|AXButton|t=Ghi thêm|v=|d= @1308,636 70x22 c=1343,647
+/0/0/0/0/107/7|AXButton|t=Dọn trùng|v=|d= @1383,636 76x22 c=1421,647
+/0/0/0/0/107/8|AXButton|t=+ R|v=|d= @1464,636 36x22 c=1482,647
+/0/0/0/0/108|AXGroup|t=|v=|d= @766,662 13960x16 c=7746,670
+/0/0/0/0/109|AXGroup|t=|v=|d= @843,376 3x302 c=844,527
+/0/0/0/0/109/0|AXGroup|t=|v=|d= @837,376 15x11 c=844,381
+/0/0/0/0/110|AXGroup|t=|v=|d= @678,693 1117x6 c=1236,696
+/0/0/0/0/111|AXStaticText|t=|v=THUỘC TÍNH CUE|d= @703,716 115x15 c=760,723
+/0/0/0/0/112|AXStaticText|t=|v=OSC|d= @1706,717 22x14 c=1717,724
+/0/0/0/0/113|AXButton|t=|v=|d=Thu gọn @1742,710 28x28 c=1756,724
+/0/0/0/0/114|AXStaticText|t=|v=TÊN|d= @690,761 1082x14 c=1231,768
+/0/0/0/0/114/0|AXStaticText|t=|v=TÊN|d= @690,761 27x14 c=703,768
+/0/0/0/0/115|AXTextField|t=|v=Cue mới|d= @690,779 1082x36 c=1231,797
+/0/0/0/0/115/0|AXGroup|t=|v=|d= @703,788 1056x18 c=1231,797
+/0/0/0/0/116|AXStaticText|t=|v=THỜI ĐIỂM KÍCH HOẠT|d= @690,825 537x14 c=958,832
+/0/0/0/0/116/0|AXStaticText|t=|v=THỜI ĐIỂM KÍCH HOẠT|d= @690,825 155x14 c=767,832
+/0/0/0/0/117|AXTextField|t=|v=00:00:00:00|d= @690,843 537x36 c=958,861
+/0/0/0/0/117/0|AXGroup|t=|v=|d= @703,852 511x18 c=958,861
+/0/0/0/0/118|AXStaticText|t=|v=ĐỘ DÀI|d= @1235,825 537x14 c=1503,832
+/0/0/0/0/118/0|AXStaticText|t=|v=ĐỘ DÀI|d= @1235,825 51x14 c=1260,832
+/0/0/0/0/119|AXTextField|t=|v=00:00:03:00|d= @1235,843 537x36 c=1503,861
+/0/0/0/0/119/0|AXGroup|t=|v=|d= @1248,852 511x18 c=1503,861
+/0/0/0/0/120|AXStaticText|t=|v=CHẾ ĐỘ CUE|d= @690,889 1082x14 c=1231,896
+/0/0/0/0/120/0|AXStaticText|t=|v=CHẾ ĐỘ CUE|d= @690,889 86x14 c=733,896
+/0/0/0/0/121|AXButton|t=◉ Trigger|v=|d= @690,907 356x31 c=868,922
+/0/0/0/0/122|AXButton|t=⌷ Piano|v=|d= @1051,907 358x31 c=1230,922
+/0/0/0/0/123|AXButton|t=∿ Float|v=|d= @1414,907 359x31 c=1593,922
+/0/0/0/0/124|AXGroup|t=|v=|d= @690,948 1082x17 c=1231,956
+/0/0/0/0/124/0|AXStaticText|t=|v=ĐỊA CHỈ OSC|d= @690,948 86x15 c=733,955
+/0/0/0/0/124/1|AXButton|t=ĐỊA CHỈ OSC|v=|d= @781,948 17x17 c=789,956
+/0/0/0/0/125|AXTextField|t=|v=|d= @690,968 1082x36 c=1231,986
+/0/0/0/0/125/0|AXGroup|t=|v=|d= @703,977 1056x18 c=1231,986
+/0/0/0/0/126|AXStaticText|t=|v=Muốn nhận OSC từ Resolume vào đây, hãy bật |d= @699,1024 281x15 c=839,1031
+/0/0/0/0/127|AXStaticText|t=|v=Địa chỉ OSC|d= @979,1024 74x15 c=1016,1031
+/0/0/0/0/128|AXStaticText|t=|v= (|d= @1052,1024 8x15 c=1056,1031
+/0/0/0/0/129|AXStaticText|t=|v=● BẬT|d= @1059,1024 43x15 c=1080,1031
+/0/0/0/0/130|AXStaticText|t=|v=) và |d= @1101,1024 24x15 c=1113,1031
+/0/0/0/0/131|AXStaticText|t=|v=AUTO TRIGGER BẬT|d= @1124,1024 125x15 c=1186,1031
+/0/0/0/0/132|AXStaticText|t=|v=.|d= @1248,1024 4x15 c=1250,1031
+/0/0/0/0/133|AXStaticText|t=|v=Địa chỉ OSC|d= @707,1047 59x13 c=736,1053
+/0/0/0/0/134|AXStaticText|t=|v=: |d= @765,1047 6x13 c=768,1053
+/0/0/0/0/135|AXStaticText|t=|v=TẮT|d= @770,1047 20x13 c=780,1053
+/0/0/0/0/136|AXStaticText|t=|v=AUTO TRIGGER BẬT|d= @811,1047 101x13 c=861,1053
+/0/0/0/0/137|AXButton|t=Bật cả hai|v=|d= @1677,1029 87x29 c=1720,1043
+/0/0/0/0/138|AXStaticText|t=|v=GỬI TỚI OSC OUT (máy)|d= @690,1083 1082x14 c=1231,1090
+/0/0/0/0/138/0|AXStaticText|t=|v=GỬI TỚI OSC OUT (máy)|d= @690,1083 135x14 c=757,1090
+/0/0/0/0/139|AXPopUpButton|t=|v=Tất cả OSC out|d=Chọn máy (OSC out) sẽ nhận OSC của cue này. Host/IP + Port lấy từ bảng ĐỊA CHỈ OSC. 'Tất cả' = gửi tới mọi OSC out. @690,1101 1082x36 c=1231,1119
+/0/0/0/0/140|AXGroup|t=|v=|d= @690,1143 1082x15 c=1231,1150
+/0/0/0/0/140/0|AXStaticText|t=|v=Không ngõ ra nào nhận cue này — thêm ngõ ra trong Địa chỉ OSC và bật ON.|d= @690,1143 480x15 c=930,1150
+/0/0/0/0/141|AXGroup|t=|v=|d= @690,1162 1082x19 c=1231,1171
+/0/0/0/0/141/0|AXStaticText|t=|v=Không gửi tới OSC Out 1 (127.0.0.1:7001) — đang TẮT trong Địa chỉ OSC. Bấm nút Kết nối (● BẬT) của nó để gửi kèm.|d= @690,1163 743x15 c=1061,1170
+/0/0/0/0/142|AXStaticText|t=|v=MÀU|d= @690,1191 1082x14 c=1231,1198
+/0/0/0/0/142/0|AXStaticText|t=|v=MÀU|d= @690,1191 32x14 c=706,1198
+/0/0/0/0/143|AXGroup|t=|v=|d= @690,1209 22x22 c=701,1220
+/0/0/0/0/144|AXGroup|t=|v=|d= @718,1209 22x22 c=729,1220
+/0/0/0/0/145|AXGroup|t=|v=|d= @746,1209 22x22 c=757,1220
+/0/0/0/0/146|AXGroup|t=|v=|d= @774,1209 22x22 c=785,1220
+/0/0/0/0/147|AXGroup|t=|v=|d= @802,1209 22x22 c=813,1220
+/0/0/0/0/148|AXGroup|t=|v=|d= @830,1209 22x22 c=841,1220
+/0/0/0/0/149|AXGroup|t=|v=|d= @858,1209 22x22 c=869,1220
+/0/0/0/0/150|AXGroup|t=|v=|d= @886,1209 22x22 c=897,1220
+/0/0/0/0/151|AXGroup|t=|v=|d= @914,1209 22x22 c=925,1220
+/0/0/0/0/152|AXGroup|t=|v=|d= @942,1209 22x22 c=953,1220
+/0/0/0/0/153|AXGroup|t=|v=|d= @970,1209 22x22 c=981,1220
+/0/0/0/0/154|AXGroup|t=|v=|d= @998,1209 22x22 c=1009,1220
+/0/0/0/0/155|AXGroup|t=|v=|d= @1026,1209 22x22 c=1037,1220
+/0/0/0/0/156|AXGroup|t=|v=|d= @1054,1209 22x22 c=1065,1220
+/0/0/0/0/157|AXGroup|t=|v=|d= @1082,1209 22x22 c=1093,1220
+/0/0/0/0/158|AXGroup|t=|v=|d= @1110,1209 22x22 c=1121,1220
+/0/0/0/0/159|AXGroup|t=|v=|d= @1138,1209 22x22 c=1149,1220
+/0/0/0/0/160|AXGroup|t=|v=|d= @1166,1209 22x22 c=1177,1220
+/0/0/0/0/161|AXGroup|t=|v=|d= @1194,1209 22x22 c=1205,1220
+/0/0/0/0/162|AXGroup|t=|v=|d= @1222,1209 22x22 c=1233,1220
+/0/0/0/0/163|AXGroup|t=|v=|d= @1250,1209 22x22 c=1261,1220
+/0/0/0/0/164|AXGroup|t=|v=|d= @1278,1209 22x22 c=1289,1220
+/0/0/0/0/165|AXGroup|t=|v=|d= @1306,1209 22x22 c=1317,1220
+/0/0/0/0/166|AXGroup|t=|v=|d= @1334,1209 22x22 c=1345,1220
+/0/0/0/0/167|AXGroup|t=|v=|d= @1362,1209 22x22 c=1373,1220
+/0/0/0/0/168|AXGroup|t=|v=|d= @1390,1209 22x22 c=1401,1220
+/0/0/0/0/169|AXGroup|t=|v=|d= @1418,1209 22x22 c=1429,1220
+/0/0/0/0/170|AXGroup|t=|v=|d= @1446,1209 22x22 c=1457,1220
+/0/0/0/0/171|AXGroup|t=|v=|d= @1474,1209 22x22 c=1485,1220
+/0/0/0/0/172|AXGroup|t=|v=|d= @1502,1209 22x22 c=1513,1220
+/0/0/0/0/173|AXGroup|t=|v=|d= @1530,1209 22x22 c=1541,1220
+/0/0/0/0/174|AXGroup|t=|v=|d= @1558,1209 22x22 c=1569,1220
+/0/0/0/0/175|AXColorWell|t=|v=rgb 0.274510 0.941176 0.690196 1|d=Chọn màu bất kỳ @690,1246 40x26 c=710,1259
+/0/0/0/0/175/0|AXGroup|t=|v=|d= @692,1250 36x17 c=710,1258
+/0/0/0/0/176|AXTextField|t=|v=#46f0b0|d= @738,1241 96x36 c=786,1259
+/0/0/0/0/176/0|AXGroup|t=|v=|d= @751,1250 70x18 c=786,1259
+/0/0/0/0/177|AXGroup|t=|v=|d= @690,1287 1082x22 c=1231,1298
+/0/0/0/0/177/0|AXCheckBox|t=Bật (gửi khi connect / auto trigger)|v=1|d= @690,1287 1082x22 c=1231,1298
+/0/0/0/0/177/1|AXStaticText|t=|v=Bật (gửi khi connect / auto trigger)|d= @721,1290 208x16 c=825,1298
+/0/0/0/0/178|AXButton|t=Phát ngay|v=|d= @690,1321 1025x35 c=1202,1338
+/0/0/0/0/179|AXButton|t=|v=|d=Xóa cue @1723,1322 49x33 c=1747,1338
+/0/0/0/0/180|AXGroup|t=|v=|d= @1795,173 6x871 c=1798,608
+/0/0/0/0/181|AXStaticText|t=|v=ĐỊA CHỈ OSC|d= @1848,182 83x15 c=1889,189
+/0/0/0/0/182|AXButton|t=Thêm|v=|d= @1895,203 79x28 c=1934,217
+/0/0/0/0/183|AXButton|t=|v=|d=Ẩn bảng @1980,203 28x28 c=1994,217
+/0/0/0/0/184|AXButton|t=|v=|d=Thu gọn @2014,203 28x28 c=2028,217
+/0/0/0/0/185|AXTextField|t=|v=OSC Out 1|d= @1847,270 96x22 c=1895,281
+/0/0/0/0/185/0|AXGroup|t=|v=|d= @1847,272 96x18 c=1895,281
+/0/0/0/0/186|AXButton|t=Kết nối|v=|d= @1953,267 78x28 c=1992,281
+/0/0/0/0/187|AXStaticText|t=|v=HOST / IP|d= @1827,306 204x13 c=1929,312
+/0/0/0/0/187/0|AXStaticText|t=|v=HOST / IP|d= @1827,306 57x13 c=1855,312
+/0/0/0/0/188|AXTextField|t=|v=127.0.0.1|d= @1827,324 204x38 c=1929,343
+/0/0/0/0/188/0|AXGroup|t=|v=|d= @1840,334 178x18 c=1929,343
+/0/0/0/0/189|AXStaticText|t=|v=PORT|d= @1827,372 96x13 c=1875,378
+/0/0/0/0/189/0|AXStaticText|t=|v=PORT|d= @1827,372 33x13 c=1843,378
+/0/0/0/0/190|AXTextField|t=|v=7001|d= @1827,390 96x38 c=1875,409
+/0/0/0/0/190/0|AXGroup|t=|v=|d= @1840,400 55x18 c=1867,409
+/0/0/0/0/190/1|AXGroup|t=|v=|d= @1895,398 15x22 c=1902,409
+/0/0/0/0/190/2|AXIncrementor|t=|v=0|d= @1895,398 15x22 c=1902,409
+/0/0/0/0/190/2/0|AXIncrementorArrow|t=|v=|d= @1895,398 15x11 c=1902,403
+/0/0/0/0/190/2/1|AXIncrementorArrow|t=|v=|d= @1895,409 15x11 c=1902,414
+/0/0/0/0/191|AXStaticText|t=|v=Chưa gửi gì|d= @1827,437 64x14 c=1859,444
+/0/0/0/0/192|AXButton|t=Tìm Resolume|v=|d= @1829,458 115x30 c=1886,473
+/0/0/0/0/193|AXButton|t=Kiểm tra|v=|d= @1951,458 81x30 c=1991,473
+/0/0/0/0/194|AXStaticText|t=|v=Cùng máy: 127.0.0.1 · máy khác: IP máy Resolume. Port = Incoming Port của Resolume.|d= @1814,511 205x45 c=1916,533
+/0/0/0/0/195|AXButton|t=?|v=|d= @2028,525 16x18 c=2036,534
+/0/0/0/0/196|AXStaticText|t=|v=WEB REMOTE (IPAD / IPHONE)|d= @1847,381 143x30 c=1918,396
+/0/0/0/0/197|AXButton|t=|v=|d=Ẩn bảng @1980,416 28x29 c=1994,430
+/0/0/0/0/198|AXButton|t=|v=|d=Thu gọn @2014,416 28x29 c=2028,430
+/0/0/0/0/199|AXStaticText|t=|v=Server đã dừng|d= @1847,479 113x19 c=1903,488
+/0/0/0/0/200|AXButton|t=Khởi động server|v=|d= @1827,505 129x29 c=1891,519
+/0/0/0/0/201|AXButton|t=|v=|d=Quét lại giao diện mạng (Wi-Fi, Ethernet, USB) @1965,505 29x29 c=1979,519
+/0/0/0/0/202|AXGroup|t=|v=|d= @1831,541 124x34 c=1893,558
+/0/0/0/0/202/0|AXStaticText|t=|v=PORT|d= @1831,550 36x15 c=1849,557
+/0/0/0/0/202/1|AXTextField|t=PORT|v=4040|d= @1870,541 85x34 c=1912,558
+/0/0/0/0/202/1/0|AXGroup|t=|v=|d= @1883,550 46x16 c=1906,558
+/0/0/0/0/202/1/1|AXGroup|t=|v=|d= @1928,548 14x19 c=1935,557
+/0/0/0/0/202/1/2|AXIncrementor|t=|v=0|d= @1928,548 14x19 c=1935,557
+/0/0/0/0/202/1/2/0|AXIncrementorArrow|t=|v=|d= @1928,548 14x10 c=1935,553
+/0/0/0/0/202/1/2/1|AXIncrementorArrow|t=|v=|d= @1928,558 14x9 c=1935,562
+/0/0/0/0/203|AXGroup|t=|v=|d= @1814,605 230x110 c=1929,660
+/0/0/0/0/203/0|AXStaticText|t=|v=Dễ nhất:|d= @1814,606 56x16 c=1842,614
+/0/0/0/0/203/1|AXStaticText|t=|v= bấm |d= @1869,606 37x16 c=1887,614
+/0/0/0/0/203/2|AXStaticText|t=|v=Khởi động server|d= @1905,606 112x16 c=1961,614
+/0/0/0/0/203/3|AXStaticText|t=|v= → dùng |d= @1814,606 219x34 c=1923,623
+/0/0/0/0/203/4|AXStaticText|t=|v=Camera|d= @1851,624 51x16 c=1876,632
+/0/0/0/0/203/5|AXStaticText|t=|v= của iPhone / iPad quét mã QR đầu tiên. Thiết bị phải ở cùng mạng ghi cạnh mã. Ngay khi thiết bị kết nối tới máy này, nó hiện ở mục |d= @1814,624 227x76 c=1927,662
+/0/0/0/0/203/6|AXStaticText|t=|v=Thiết bị đã kết nối|d= @1857,684 119x16 c=1916,692
+/0/0/0/0/203/7|AXStaticText|t=|v=. Bấm vào mã QR để phóng to.|d= @1814,684 223x31 c=1925,699
+/0/0/0/0/204|AXGroup|t=|v=|d= @1814,722 230x148 c=1929,796
+/0/0/0/0/204/0|AXStaticText|t=|v=Cáp USB-C (không cần Wi-Fi):|d= @1814,722 194x16 c=1911,730
+/0/0/0/0/204/1|AXStaticText|t=|v= cắm thiết bị vào máy tính này, nhấn |d= @1814,722 225x31 c=1926,737
+/0/0/0/0/204/2|AXStaticText|t=|v=Làm mới IP|d= @1814,737 225x31 c=1926,752
+/0/0/0/0/204/3|AXStaticText|t=|v= và dùng địa chỉ “Cáp USB” / “USB / trực tiếp”. macOS: bật Cài đặt hệ thống → Cài đặt chung → Chia sẻ → |d= @1814,752 229x66 c=1928,785
+/0/0/0/0/204/4|AXStaticText|t=|v=Chia sẻ Internet|d= @1829,802 105x16 c=1881,810
+/0/0/0/0/204/5|AXStaticText|t=|v= cho “iPhone/iPad USB”. Windows: bật|d= @1814,802 208x34 c=1918,819
+/0/0/0/0/204/6|AXStaticText|t=|v=Điểm truy cập cá nhân → Chỉ USB|d= @1814,836 221x16 c=1924,844
+/0/0/0/0/204/7|AXStaticText|t=|v=trên thiết bị.|d= @1814,854 77x16 c=1852,862
+/0/0/0/0/205|AXStaticText|t=|v=BACKUP (DỰ PHÒNG)|d= @1848,637 143x16 c=1919,645
+/0/0/0/0/206|AXButton|t=|v=|d=Ẩn bảng @1980,658 28x29 c=1994,672
+/0/0/0/0/207|AXButton|t=|v=|d=Thu gọn @2014,658 28x29 c=2028,672
+/0/0/0/0/208|AXStaticText|t=|v=Backup đang BẬT|d= @1847,721 72x36 c=1883,739
+/0/0/0/0/209|AXButton|t=Tắt|v=|d= @1953,725 78x29 c=1992,739
+/0/0/0/0/210|AXGroup|t=|v=|d= @1836,772 186x35 c=1929,789
+/0/0/0/0/210/0|AXStaticText|t=|v=Chưa thấy máy nào khác — máy này tự gửi tất cả.|d= @1836,773 172x33 c=1922,789
+/0/0/0/0/211|AXGroup|t=|v=|d= @1836,808 186x55 c=1929,835
+/0/0/0/0/211/0|AXStaticText|t=|v=Máy này|d= @1836,809 52x16 c=1862,817
+/0/0/0/0/211/1|AXStaticText|t=|v=: |d= @1887,809 7x16 c=1890,817
+/0/0/0/0/211/2|AXStaticText|t=|v=Huy’s MacBook Pro (2)|d= @1836,809 185x34 c=1928,826
+/0/0/0/0/211/3|AXStaticText|t=|v= · |d= @1853,827 11x16 c=1858,835
+/0/0/0/0/211/4|AXStaticText|t=|v=Máy chính|d= @1863,827 66x16 c=1896,835
+/0/0/0/0/211/5|AXStaticText|t=|v= · |d= @1928,827 10x16 c=1933,835
+/0/0/0/0/211/6|AXStaticText|t=|v=PLAY|d= @1937,827 34x16 c=1954,835
+/0/0/0/0/211/7|AXStaticText|t=|v=00:00:00:17|d= @1836,845 78x16 c=1875,853
+/0/0/0/0/212|AXGroup|t=|v=|d= @1827,875 204x69 c=1929,909
+/0/0/0/0/212/0|AXStaticText|t=|v=Show: máy này dẫn — các máy khác lấy show từ máy này.|d= @1836,883 166x52 c=1919,909
+/0/0/0/0/213|AXGroup|t=|v=|d= @1814,974 230x34 c=1929,991
+/0/0/0/0/213/0|AXStaticText|t=|v=VAI TRÒ|d= @1814,984 54x15 c=1841,991
+/0/0/0/0/213/1|AXPopUpButton|t=VAI TRÒ|v=Máy chính|d= @1912,974 113x34 c=1968,991
+/0/0/0/0/214|AXGroup|t=|v=|d= @1814,1013 230x34 c=1929,1030
+/0/0/0/0/214/0|AXStaticText|t=|v=TÊN MÁY|d= @1814,1023 59x15 c=1843,1030
+/0/0/0/0/214/1|AXTextField|t=TÊN MÁY|v=Huy’s MacBook Pro (2)|d= @1912,1013 132x34 c=1978,1030
+/0/0/0/0/214/1/0|AXGroup|t=|v=|d= @1925,1022 106x16 c=1978,1030
+/0/0/0/0/215|AXGroup|t=|v=|d=Các máy cùng tên nhóm mới làm việc với nhau (nhiều dàn trên một mạng: mỗi dàn một nhóm). @1814,1052 230x34 c=1929,1069
+/0/0/0/0/215/0|AXStaticText|t=|v=NHÓM|d= @1814,1062 42x15 c=1835,1069
+/0/0/0/0/215/1|AXTextField|t=Các máy cùng tên nhóm mới làm việc với nhau (nhiều dàn trên một mạng: mỗi dàn một nhóm).|v=404TC|d= @1912,1052 132x34 c=1978,1069
+/0/0/0/0/215/1/0|AXGroup|t=|v=|d= @1925,1061 106x16 c=1978,1069
+/0/0/0/0/216|AXGroup|t=|v=|d=Chỉ cần khi các máy khác dải mạng (qua router). Cùng một switch thì các máy tự thấy nhau. @1814,1091 230x34 c=1929,1108
+/0/0/0/0/216/0|AXStaticText|t=|v=IP MÁY KHÁC|d= @1814,1101 87x15 c=1857,1108
+/0/0/0/0/216/1|AXTextField|t=Chỉ cần khi các máy khác dải mạng (qua router). Cùng một switch thì các máy tự thấy nhau.|v=|d= @1912,1091 132x34 c=1978,1108
+/0/0/0/0/216/1/0|AXGroup|t=|v=|d= @1925,1100 106x16 c=1978,1108
+/0/0/0/0/217|AXGroup|t=|v=|d= @1814,1130 230x31 c=1929,1145
+/0/0/0/0/217/0|AXCheckBox|t=Theo máy chính: show, bật/tắt LTC và Play|v=1|d= @1813,1130 231x31 c=1928,1145
+/0/0/0/0/217/1|AXStaticText|t=|v=Theo máy chính: show, bật/tắt LTC và Play|d= @1832,1130 188x31 c=1926,1145
+/0/0/0/0/218|AXGroup|t=|v=|d= @1823,1175 212x20 c=1929,1185
+/0/0/0/0/218/0|AXStaticText|t=|v=Các máy|d= @1823,1175 72x20 c=1859,1185
+/0/0/0/0/219|AXList|t=|v=|d= @1823,1198 212x77 c=1929,1236
+/0/0/0/0/219/0|AXGroup|t=|v=Huy’s MacBook Pro (2) · 192.168.183.134 ·Máy chính · đã tắt / mất kết nối|d= @1841,1198 194x77 c=1938,1236
+/0/0/0/0/219/0/0|AXListMarker|t=|v=•|d= @1823,1198 7x20 c=1826,1208
+/0/0/0/0/219/0/1|AXStaticText|t=|v=Huy’s MacBook Pro (2)|d= @1841,1198 177x39 c=1929,1217
+/0/0/0/0/219/0/2|AXStaticText|t=|v= · |d= @1863,1217 14x20 c=1870,1227
+/0/0/0/0/219/0/3|AXStaticText|t=|v=192.168.183.134|d= @1876,1217 145x20 c=1948,1227
+/0/0/0/0/219/0/4|AXStaticText|t=|v= ·|d= @2020,1217 9x20 c=2024,1227
+/0/0/0/0/219/0/5|AXStaticText|t=|v=Máy chính|d= @1841,1236 83x20 c=1882,1246
+/0/0/0/0/219/0/6|AXStaticText|t=|v= · |d= @1923,1236 14x20 c=1930,1246
+/0/0/0/0/219/0/7|AXStaticText|t=|v=đã tắt / mất kết nối|d= @1841,1236 189x39 c=1935,1255
+/0/0/0/0/220|AXGroup|t=|v=|d= @1814,1291 230x151 c=1929,1366
+/0/0/0/0/220/0|AXStaticText|t=|v=Mỗi máy: cùng show, LTC vào cổng âm thanh riêng cùng timecode, chung một switch / mạng LAN. Resolume mà các máy cùng gửi tới nhận mỗi cue |d= @1814,1291 222x76 c=1925,1329
+/0/0/0/0/220/1|AXStaticText|t=|v=1 lần|d= @1904,1351 33x16 c=1920,1359
+/0/0/0/0/220/2|AXStaticText|t=|v= (từ máy chính, hoặc máy đang chạy Resolume đó); Resolume trên từng máy (127.0.0.1) do chính máy đó kick. Tường lửa: cho phép |d= @1814,1351 229x76 c=1928,1389
+/0/0/0/0/220/3|AXStaticText|t=|v=404TimeCode|d= @1876,1411 94x16 c=1923,1419
+/0/0/0/0/220/4|AXStaticText|t=|v= (UDP 40404, TCP 40405).|d= @1814,1411 192x31 c=1910,1426
+/1|AXButton|t=|v=|d= @395,50 16x16 c=403,58
+/2|AXButton|t=|v=|d= @435,50 16x16 c=443,58
+/2/0|AXGroup|t=|v=|d= @436,50 14x16 c=443,58
+/2/0/0|AXGroup|t=|v=|d= @436,50 14x16 c=443,58
+/3|AXButton|t=|v=|d= @415,50 16x16 c=423,58
+/4|AXStaticText|t=|v=• Chưa đặt tên — 404TimeCode|d= @1119,49 207x16 c=1222,57
