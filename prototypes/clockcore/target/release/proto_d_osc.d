@@ -1,1 +1,0 @@
-/Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/target/release/proto_d_osc: /Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/src/bin/proto_d_osc.rs /Users/huy/Documents/HS\ CONTROL\ V3/prototypes/clockcore/src/lib.rs
