@@ -1,0 +1,225 @@
+// Canvas timeline. The Phase 2 benchmark proved DOM-per-cue cannot scale; this
+// keeps a single canvas with binary-search culling and draws only what is visible.
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Cue } from './api';
+
+interface Props {
+  cues: Cue[];
+  frame: number;
+  fps: number;
+  selected: Set<string>;
+  onSelect: (s: Set<string>) => void;
+  onSeek: (frame: number) => void;
+  onMoveCue: (id: string, frame: number) => void;
+}
+
+const HEADER_W = 74;
+const RULER_H = 22;
+const ROW_H = 26;
+const TRACKS: { id: string; label: string; kind: 'video' | 'audio' }[] = [
+  { id: 'v1', label: 'V1', kind: 'video' },
+  { id: 'v2', label: 'V2', kind: 'video' },
+  { id: 'a1', label: 'A1', kind: 'audio' },
+];
+
+export default function Timeline({ cues, frame, fps, selected, onSelect, onSeek, onMoveCue }: Props) {
+  const cv = useRef<HTMLCanvasElement | null>(null);
+  const [pxPerFrame, setPxPerFrame] = useState(4);
+  const [scrollFrames, setScrollFrames] = useState(0);
+  const [size, setSize] = useState({ w: 800, h: 300 });
+  const drag = useRef<{ id: string; startX: number; startFrame: number } | null>(null);
+  const [drawMs, setDrawMs] = useState(0);
+
+  const sorted = useRef<Cue[]>([]);
+  useEffect(() => {
+    sorted.current = [...cues].sort((a, b) => a.trigger_frame - b.trigger_frame);
+  }, [cues]);
+
+  useEffect(() => {
+    const el = cv.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      const r = el.getBoundingClientRect();
+      setSize({ w: Math.max(1, r.width), h: Math.max(1, r.height) });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const xOf = useCallback((f: number) => HEADER_W + (f - scrollFrames) * pxPerFrame,
+    [scrollFrames, pxPerFrame]);
+  const fOf = useCallback((x: number) => (x - HEADER_W) / pxPerFrame + scrollFrames,
+    [scrollFrames, pxPerFrame]);
+
+  const draw = useCallback(() => {
+    const el = cv.current;
+    if (!el) return;
+    const t0 = performance.now();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (el.width !== Math.floor(size.w * dpr) || el.height !== Math.floor(size.h * dpr)) {
+      el.width = Math.max(1, Math.floor(size.w * dpr));
+      el.height = Math.max(1, Math.floor(size.h * dpr));
+    }
+    const ctx = el.getContext('2d')!;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0d1117';
+    ctx.fillRect(0, 0, size.w, size.h);
+
+    const f1 = scrollFrames + (size.w - HEADER_W) / pxPerFrame;
+
+    // ruler
+    ctx.fillStyle = '#161b22'; ctx.fillRect(0, 0, size.w, RULER_H);
+    const step = niceStep(pxPerFrame);
+    ctx.strokeStyle = '#30363d'; ctx.fillStyle = '#8b949e'; ctx.font = '10px ui-monospace';
+    ctx.beginPath();
+    let lx = 0;
+    for (let f = Math.floor(scrollFrames / step) * step; f < f1 && lx < 400; f += step, lx++) {
+      const x = Math.round(xOf(f)) + 0.5;
+      if (x < HEADER_W) continue;
+      ctx.moveTo(x, 0); ctx.lineTo(x, RULER_H);
+      ctx.fillText(String(Math.round(f)), x + 3, 14);
+    }
+    ctx.stroke();
+
+    // lanes
+    TRACKS.forEach((t, i) => {
+      const y = RULER_H + i * ROW_H;
+      ctx.fillStyle = i % 2 ? '#0f141b' : '#11161d';
+      ctx.fillRect(0, y, size.w, ROW_H);
+      ctx.strokeStyle = '#21262d';
+      ctx.beginPath(); ctx.moveTo(0, Math.round(y + ROW_H) + 0.5); ctx.lineTo(size.w, Math.round(y + ROW_H) + 0.5); ctx.stroke();
+    });
+
+    // cues: cull with binary search then draw
+    const arr = sorted.current;
+    let lo = 0, hi = arr.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m].trigger_frame < scrollFrames) lo = m + 1; else hi = m; }
+    let drawn = 0;
+    for (let i = lo; i < arr.length; i++) {
+      const c = arr[i];
+      if (c.trigger_frame > f1) break;
+      const lane = laneFor(c);
+      const y = RULER_H + lane * ROW_H;
+      const x = xOf(c.trigger_frame);
+      const w = Math.max(3, (c.duration_frames / fps) * fps * pxPerFrame * 0.25);
+      if (x + w < HEADER_W || x > size.w) continue;
+      const isSel = selected.has(c.id);
+      ctx.fillStyle = !c.enabled ? '#3a4048' : isSel ? '#ffffff' : c.color;
+      ctx.fillRect(x, y + 4, Math.min(w, 14), ROW_H - 9);
+      ctx.fillStyle = !c.enabled ? '#5a616b' : '#c9d1d9';
+      ctx.font = '10px -apple-system';
+      if (x + 16 < size.w) ctx.fillText(c.name, x + 16, y + ROW_H / 2 + 4);
+      if (c.mode !== 'trigger') {
+        ctx.fillStyle = c.mode === 'hold' ? '#d29922' : '#58a6ff';
+        ctx.fillRect(x, y + 2, 3, ROW_H - 4);
+      }
+      drawn++;
+    }
+
+    // header column
+    ctx.fillStyle = '#161b22'; ctx.fillRect(0, 0, HEADER_W, size.h);
+    ctx.strokeStyle = '#30363d';
+    ctx.beginPath(); ctx.moveTo(HEADER_W + 0.5, 0); ctx.lineTo(HEADER_W + 0.5, size.h); ctx.stroke();
+    ctx.fillStyle = '#8b949e';
+    TRACKS.forEach((t, i) => ctx.fillText(t.label, 8, RULER_H + i * ROW_H + ROW_H / 2 + 4));
+
+    // playhead
+    const px = xOf(frame);
+    if (px > HEADER_W && px < size.w) {
+      ctx.strokeStyle = '#f85149'; ctx.beginPath();
+      ctx.moveTo(Math.round(px) + 0.5, 0); ctx.lineTo(Math.round(px) + 0.5, size.h); ctx.stroke();
+      ctx.fillStyle = '#f85149';
+      ctx.beginPath(); ctx.moveTo(px - 4, 0); ctx.lineTo(px + 4, 0); ctx.lineTo(px, 6); ctx.closePath(); ctx.fill();
+    }
+    setDrawMs(performance.now() - t0);
+  }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf]);
+
+  useEffect(() => { draw(); }, [draw]);
+
+  // keep the playhead in view during playback
+  useEffect(() => {
+    const viewFrames = (size.w - HEADER_W) / pxPerFrame;
+    if (frame > scrollFrames + viewFrames * 0.9) setScrollFrames(Math.max(0, frame - viewFrames * 0.1));
+    else if (frame < scrollFrames) setScrollFrames(Math.max(0, frame - viewFrames * 0.1));
+  }, [frame, pxPerFrame, size.w, scrollFrames]);
+
+  const hit = (x: number, y: number): Cue | null => {
+    if (x < HEADER_W) return null;
+    const f = fOf(x);
+    const lane = Math.floor((y - RULER_H) / ROW_H);
+    if (lane < 0 || lane >= TRACKS.length) return null;
+    for (const c of sorted.current) {
+      if (laneFor(c) !== lane) continue;
+      const cx = xOf(c.trigger_frame);
+      if (x >= cx && x <= cx + Math.min(14, Math.max(3, c.duration_frames * 0.25 * pxPerFrame))) return c;
+    }
+    return null;
+  };
+
+  return (
+    <div className="timeline">
+      <div className="tlhud">
+        <span>{cues.length} cue{cues.length === 1 ? '' : 's'}</span>
+        <span>{drawMs.toFixed(2)} ms/frame</span>
+        <span>{pxPerFrame.toFixed(2)} px/f</span>
+        <span>{selected.size} selected</span>
+        <button onClick={() => setPxPerFrame((p) => Math.min(200, p * 1.4))}>zoom +</button>
+        <button onClick={() => setPxPerFrame((p) => Math.max(0.2, p / 1.4))}>zoom −</button>
+      </div>
+      <canvas
+        ref={cv}
+        data-testid="timeline-canvas"
+        style={{ width: '100%', height: '100%', display: 'block', cursor: drag.current ? 'grabbing' : 'default' }}
+        onWheel={(e) => {
+          if (e.metaKey || e.ctrlKey) {
+            const fAt = fOf(e.nativeEvent.offsetX);
+            const k = Math.exp(-e.deltaY * 0.0035);
+            const next = Math.min(200, Math.max(0.2, pxPerFrame * k));
+            setPxPerFrame(next);
+            setScrollFrames(Math.max(0, fAt - (e.nativeEvent.offsetX - HEADER_W) / next));
+          } else {
+            if (e.shiftKey) setScrollFrames((s) => Math.max(0, s + e.deltaY / pxPerFrame));
+            else setScrollFrames((s) => Math.max(0, s + e.deltaX / pxPerFrame));
+          }
+        }}
+        onPointerDown={(e) => {
+          const x = e.nativeEvent.offsetX, y = e.nativeEvent.offsetY;
+          if (y < RULER_H) { onSeek(Math.max(0, Math.round(fOf(x)))); return; }
+          const c = hit(x, y);
+          if (c) {
+            const next = new Set(e.metaKey || e.shiftKey ? selected : []);
+            next.add(c.id);
+            onSelect(next);
+            drag.current = { id: c.id, startX: x, startFrame: c.trigger_frame };
+            (e.target as HTMLElement).setPointerCapture(e.pointerId);
+          } else {
+            onSelect(new Set());
+            onSeek(Math.max(0, Math.round(fOf(x))));
+          }
+        }}
+        onPointerMove={(e) => {
+          const d = drag.current;
+          if (!d) return;
+          const delta = Math.round((e.nativeEvent.offsetX - d.startX) / pxPerFrame);
+          if (delta !== 0) {
+            onMoveCue(d.id, Math.max(0, d.startFrame + delta));
+          }
+        }}
+        onPointerUp={() => { drag.current = null; }}
+      />
+    </div>
+  );
+}
+
+function laneFor(c: Cue): number {
+  let h = 0;
+  for (let i = 0; i < c.id.length; i++) h = (h * 31 + c.id.charCodeAt(i)) >>> 0;
+  return h % TRACKS.length;
+}
+
+function niceStep(pxPerFrame: number): number {
+  const target = 90 / pxPerFrame;
+  const pow = Math.pow(10, Math.floor(Math.log10(target)));
+  for (const m of [1, 2, 5, 10]) if (pow * m >= target) return pow * m;
+  return pow * 10;
+}

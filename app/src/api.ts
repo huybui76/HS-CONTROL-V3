@@ -1,0 +1,66 @@
+// Typed bridge to the Rust core. Every call degrades gracefully when running in
+// a plain browser (no Tauri), so the UI can be developed and tested headlessly.
+
+export type CueMode = 'trigger' | 'hold' | 'float';
+
+export interface Cue {
+  id: string; name: string; mode: CueMode;
+  osc_address: string; args: unknown[];
+  enabled: boolean; duration_frames: number; trigger_frame: number; color: string;
+}
+
+export interface Snapshot {
+  frame: number; state: 'stopped' | 'playing' | 'paused';
+  epoch: number; timecode: string; rate: string;
+  forwarded: number; dropped_safe: number; held: number;
+  transport_mode: 'safe' | 'live';
+  cues: Cue[]; active_folder: string; folders: { id: string; name: string; cue_count: number }[];
+}
+
+const isTauri = typeof (window as any).__TAURI_INTERNALS__ !== 'undefined';
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauri) throw new Error('not-running-in-tauri');
+  const mod = await import('@tauri-apps/api/core');
+  return (mod.invoke as <U>(c: string, a?: Record<string, unknown>) => Promise<U>)(cmd, args);
+}
+
+/** Local mock used when opened in a browser, so the UI is testable without Tauri. */
+export function makeMock(): Snapshot {
+  const cues: Cue[] = [];
+  for (let i = 0; i < 40; i++) {
+    cues.push({
+      id: `c${i}`, name: `Cue ${i + 1}`,
+      mode: i % 7 === 0 ? 'hold' : i % 11 === 0 ? 'float' : 'trigger',
+      osc_address: `/composition/layers/${1 + (i % 3)}/clips/${1 + (i % 8)}/connect`,
+      args: [{ type: 'int', value: 1 }],
+      enabled: i % 13 !== 0,
+      duration_frames: 90, trigger_frame: i * 45, color: '#46f0b0',
+    });
+  }
+  return {
+    frame: 0, state: 'stopped', epoch: 0, timecode: '00:00:00:00', rate: '30',
+    forwarded: 0, dropped_safe: 0, held: 0, transport_mode: 'safe',
+    cues, active_folder: 'main',
+    folders: [{ id: 'main', name: 'Chính', cue_count: cues.length }],
+  };
+}
+
+export const api = {
+  isTauri,
+  snapshot: () => call<Snapshot>('snapshot'),
+  play: () => call<void>('transport_play'),
+  pause: () => call<void>('transport_pause'),
+  stop: () => call<void>('transport_stop'),
+  seek: (frame: number) => call<void>('transport_seek', { frame }),
+  nudge: (seconds: number) => call<void>('transport_nudge', { seconds }),
+  setMode: (mode: 'safe' | 'live') => call<void>('set_output_mode', { mode }),
+  addCue: (frame: number) => call<string>('add_cue', { frame }),
+  removeCue: (id: string) => call<void>('remove_cue', { id }),
+  moveCue: (id: string, delta: number) => call<void>('move_cue', { id, delta }),
+  moveCueToFrame: (id: string, frame: number) => call<void>('move_cue_to_frame', { id, frame }),
+  setCueField: (id: string, field: string, value: unknown) =>
+    call<void>('set_cue_field', { id, field, value }),
+  save: (path: string) => call<void>('save_project', { path }),
+  load: (path: string) => call<void>('load_project', { path }),
+};

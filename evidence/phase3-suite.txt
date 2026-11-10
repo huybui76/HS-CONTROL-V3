@@ -1,0 +1,152 @@
+# showcore Phase 3 test suite
+# host: Apple M1 Max, 10 cores
+# date: 2026-11-11T02:42:33+07:00
+# rust: rustc 1.99.1 (58cf8f9c3 2026-10-13)
+
+    Finished `release` profile [optimized] target(s) in 0.01s
+     Running unittests src/lib.rs (target/release/deps/showcore-a54fdc9ce4e34f6f)
+
+running 73 tests
+test clock::tests::nudge_clamps_at_zero ... ok
+test clock::tests::seek_sets_position_and_bumps_epoch ... ok
+test clock::tests::starts_stopped_at_zero ... ok
+test clock::tests::nudge_seconds_moves_by_fps ... ok
+test clock::tests::stop_returns_to_zero_and_bumps_epoch ... ok
+test engine::tests::hold_released_on_pause ... ok
+test engine::tests::live_mode_drops_when_no_output_is_enabled ... ok
+test engine::tests::live_mode_emits_with_enabled_destination ... ok
+test engine::tests::safe_mode_forwards_nothing ... ok
+test engine::tests::seek_bumps_epoch_and_allows_refire ... ok
+test model::cue::tests::cue_end_frame ... ok
+test model::cue::tests::defaults_match_reference ... ok
+test model::cue::tests::empty_address_does_not_emit ... ok
+test model::cue::tests::mode_labels_match_reference_ui ... ok
+test model::cue::tests::mode_serialises_lowercase ... ok
+test model::cue::tests::osc_args_roundtrip_all_four_types ... ok
+test model::project::tests::add_and_remove_cue_maintains_folder_order ... ok
+test model::project::tests::duplicate_cue_rejected ... ok
+test model::project::tests::move_cue_respects_bounds ... ok
+test model::project::tests::new_project_matches_reference_defaults ... ok
+test model::project::tests::removing_cue_removes_dependent_clips ... ok
+test model::project::tests::roundtrip_preserves_all_fields ... ok
+test model::project::tests::unknown_fields_are_preserved ... ok
+test model::project::tests::validate_catches_dangling_refs ... ok
+test model::project::tests::validate_rejects_drop_frame_at_30fps ... ok
+test model::project::tests::validate_rejects_missing_active_folder ... ok
+test model::timeline::tests::clip_end_frame ... ok
+test model::timeline::tests::clip_kind_detection ... ok
+test model::timeline::tests::default_folder_has_reference_track_layout ... ok
+test model::timeline::tests::track_kind_serialises_lowercase ... ok
+test persist::tests::future_schema_is_refused ... ok
+test persist::tests::malformed_document_reports_error ... ok
+test persist::tests::manifest_is_valid_json_with_schema_first ... ok
+test persist::tests::save_refuses_invalid_project ... ok
+test persist::tests::v0_document_is_migrated ... ok
+test router::tests::defaults_to_safe ... ok
+test persist::tests::rate_and_dropframe_survive_disk ... ok
+test router::tests::destination_keys_are_distinct ... ok
+test router::tests::disabling_restores_drop ... ok
+test router::tests::live_requires_explicit_destination_enable ... ok
+test router::tests::safe_mode_drops_everything_even_when_enabled ... ok
+test scheduler::tests::catches_up_when_late ... ok
+test scheduler::tests::disabled_or_empty_cues_do_not_fire ... ok
+test scheduler::tests::epoch_change_clears_state ... ok
+test scheduler::tests::fires_at_trigger_frame ... ok
+test scheduler::tests::fires_in_trigger_order ... ok
+test scheduler::tests::hold_starts_and_releases_after_duration ... ok
+test scheduler::tests::lookahead_arms_cues_early ... ok
+test scheduler::tests::never_fires_twice_for_the_same_occurrence ... ok
+test scheduler::tests::reset_allows_refiring ... ok
+test persist::tests::save_and_load_roundtrip ... ok
+test scheduler::tests::same_epoch_does_not_clear ... ok
+test scheduler::tests::stop_releases_all_holds ... ok
+test time::tests::drop_frame_known_values ... ok
+test time::tests::drop_frame_rejected_on_non_df_rates ... ok
+test time::tests::drop_frame_skips_labels_but_not_frames ... ok
+test time::tests::frame_pos_seconds ... ok
+test time::tests::invalid_rates_rejected ... ok
+test time::tests::nominal_rate ... ok
+test time::tests::non_drop_basic ... ok
+test time::tests::non_drop_roundtrip ... ok
+test time::tests::only_2997_and_5994_support_drop_frame ... ok
+test time::tests::parse_variants ... ok
+test time::tests::rates_reduce_and_compare ... ok
+test time::tests::drop_frame_roundtrip_one_hour ... ok
+test persist::tests::autosave_is_separate_and_detected ... ok
+test scheduler::tests::many_cues_all_fire_exactly_once ... ok
+test clock::tests::phase_is_fractional ... ok
+test clock::tests::set_rate_preserves_position ... ok
+test clock::tests::advances_at_rate ... ok
+test clock::tests::pause_freezes_position ... ok
+test clock::tests::resume_does_not_count_paused_time ... ok
+test engine::tests::threaded_engine_delivers_and_stops ... ok
+
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+
+     Running unittests src/bin/core_demo.rs (target/release/deps/core_demo-880d870648ad6f39)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/e2e_osc.rs (target/release/deps/e2e_osc-d25be5613fdbc798)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests showcore
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+# ---- e2e osc ----
+=== Phase 3 E2E: engine -> UDP OSC ===
+SAFE mode: engine forwarded=0 dropped=2 wire_messages=0
+    tick frame=0 emitted [("c1", Trigger)]
+    tick frame=6 emitted [("c2", HoldStart)]
+    tick frame=12 emitted [("c3", Trigger)]
+    tick frame=14 emitted [("c2", HoldEnd)]
+LIVE: frame=27 state=Playing forwarded=4 dropped=0 holds=0 sink_sends=4 wire_messages=4
+
+-- messages received on the wire (t_ms, address, args) --
+     356.4 ms  /composition/layers/1/clips/1/connect         [Int(1)]
+     561.3 ms  /composition/layers/1/video/opacity           [Float(0.5)]
+     760.0 ms  /composition/columns/2/connect                [Int(1)]
+     826.5 ms  /composition/layers/1/video/opacity           [Float(0.5)]
+
+RESULT: SAFE silent, LIVE delivers real OSC datagrams. PASS
+
+# ---- behaviour demo ----
+=== showcore Phase 3 behaviour demo ===
+
+-- timecode at frame 1800 --
+  30         -> 00:01:00:00
+  25         -> 00:01:12:00
+  24         -> 00:01:15:00
+  23.976     -> 00:01:15:00
+  29.97 NDF  -> 00:01:00:00
+  29.97 DF   -> 00:01:00;02
+
+-- 29.97 DF: one hour of frames --
+  01:00:00;00 == 107892 frames (expected 107892)
+  frame 107892 -> 01:00:00;00
+
+-- clock: play 500ms, pause 500ms, resume 500ms --
+  after 500ms play   : frame 15 (15.0 expected)
+  at pause           : frame 15
+  after 500ms paused : frame 15  (drift 0 frames)
+  after 500ms resume : frame 30  (added 15 frames, ~15 expected)
+
+-- epoch invalidation --
+  epoch 0 -> 1 after seek(1000); frame now 1000
+
+-- output router --
+  mode=Safe  route=DroppedSafe (must drop)
+  mode=Live  route=Forward (must forward)
+  stats=RouterStats { forwarded: 1, dropped_safe: 1, dropped_disabled: 0 }
+
+-- 10s steady-state drift --
+  wall=10.0021s expected=300.1 got=300 drift=-0 frames

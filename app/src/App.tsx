@@ -1,0 +1,199 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, makeMock, type Cue, type Snapshot } from './api';
+import Timeline from './Timeline';
+
+const FPS = 30;
+
+export default function App() {
+  const [snap, setSnap] = useState<Snapshot>(() => makeMock());
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [status, setStatus] = useState<string>(api.isTauri ? 'core connected' : 'browser mock (no core)');
+  const [nextCue, setNextCue] = useState<Cue | null>(null);
+  const snapRef = useRef(snap);
+  snapRef.current = snap;
+
+  // Poll the core. Deliberately NOT the clock: the core owns time, this only reads it.
+  useEffect(() => {
+    let alive = true;
+    const pull = async () => {
+      if (!api.isTauri) {
+        // advance the mock so the UI is exercised in a browser too
+        setSnap((s) => s.state === 'playing'
+          ? { ...s, frame: s.frame + 1, timecode: tc(s.frame + 1) }
+          : s);
+        return;
+      }
+      try {
+        const s = await api.snapshot();
+        if (alive) setSnap(s);
+      } catch (e) { if (alive) setStatus(String(e)); }
+    };
+    const id = setInterval(pull, 33);
+    pull();
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+
+  // next cue from the current frame
+  useEffect(() => {
+    const upcoming = snap.cues
+      .filter((c) => c.enabled && c.trigger_frame >= snap.frame)
+      .sort((a, b) => a.trigger_frame - b.trigger_frame);
+    setNextCue(upcoming[0] ?? null);
+  }, [snap.frame, snap.cues]);
+
+  const act = useCallback(async (fn: () => Promise<unknown>, label: string) => {
+    try { await fn(); setStatus(label); }
+    catch (e) { setStatus(`${label} failed: ${e}`); }
+  }, []);
+
+  const play = () => act(async () => {
+    if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'playing' })); return; }
+    await api.play();
+  }, 'play');
+
+  const pause = () => act(async () => {
+    if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'paused' })); return; }
+    await api.pause();
+  }, 'pause');
+
+  const stop = () => act(async () => {
+    if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'stopped', frame: 0, timecode: '00:00:00:00' })); return; }
+    await api.stop();
+  }, 'stop');
+
+  const seek = (frame: number) => act(async () => {
+    if (!api.isTauri) { setSnap((s) => ({ ...s, frame, timecode: tc(frame) })); return; }
+    await api.seek(frame);
+  }, 'seek');
+
+  const nudge = (secs: number) => act(async () => {
+    if (!api.isTauri) {
+      setSnap((s) => { const f = Math.max(0, s.frame + secs * FPS); return { ...s, frame: f, timecode: tc(f) }; });
+      return;
+    }
+    await api.nudge(secs);
+  }, 'nudge');
+
+  const setMode = () => act(async () => {
+    const next = snap.transport_mode === 'safe' ? 'live' : 'safe';
+    if (!api.isTauri) { setSnap((s) => ({ ...s, transport_mode: next })); return; }
+    await api.setMode(next);
+  }, `mode ${snap.transport_mode === 'safe' ? 'live' : 'safe'}`);
+
+  const addCue = () => act(async () => {
+    if (!api.isTauri) {
+      setSnap((s) => {
+        const id = `m${s.cues.length}`;
+        return { ...s, cues: [...s.cues, { id, name: `Cue ${s.cues.length + 1}`, mode: 'trigger',
+          osc_address: '/composition/layers/1/clips/1/connect', args: [{ type: 'int', value: 1 }],
+          enabled: true, duration_frames: 90, trigger_frame: s.frame, color: '#46f0b0' }] };
+      });
+      return;
+    }
+    await api.addCue(snapRef.current.frame);
+  }, 'add cue');
+
+  // keyboard: mirrors the reference's verified shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
+      if (e.code === 'Space') { e.preventDefault(); snapRef.current.state === 'playing' ? pause() : play(); }
+      else if (e.key === 'Home') { e.preventDefault(); seek(0); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); nudge(e.shiftKey ? 5 : 1); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); nudge(e.shiftKey ? -5 : -1); }
+      else if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        selected.forEach((id) => { if (api.isTauri) api.removeCue(id); });
+        setSnap((s) => ({ ...s, cues: s.cues.filter((c) => !selected.has(c.id)) }));
+        setSelected(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  const upcoming = useMemo(
+    () => snap.cues.filter((c) => c.enabled && c.trigger_frame > snap.frame)
+      .sort((a, b) => a.trigger_frame - b.trigger_frame).slice(0, 5),
+    [snap.cues, snap.frame]);
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">SHOW<span>CONTROL</span></div>
+        <div className="field">PROJECT <b>Untitled</b></div>
+        <div className="field">FPS <b>{snap.rate}</b></div>
+        <div className="spacer" />
+        <button className={`mode ${snap.transport_mode}`} onClick={setMode}
+                title="SAFE sends nothing. LIVE sends real output.">
+          {snap.transport_mode === 'safe' ? '◼ SAFE' : '● LIVE'}
+        </button>
+        <div className="status" data-testid="status">{status}</div>
+      </header>
+
+      <div className="clockline">
+        <div className="tc" data-testid="timecode">{snap.timecode}</div>
+        <div className="fsm" data-testid="state">{snap.state}</div>
+        <div className="spacer" />
+        <div className="field">FWD <b data-testid="forwarded">{snap.forwarded}</b></div>
+        <div className="field">SAFE-DROP <b data-testid="dropped">{snap.dropped_safe}</b></div>
+        <div className="field">HELD <b data-testid="held">{snap.held}</b></div>
+      </div>
+
+      <nav className="transport">
+        <button onClick={() => nudge(-5)} title="-5 s">«</button>
+        <button onClick={() => nudge(-1)} title="-1 s">‹</button>
+        <button onClick={play} data-testid="play" title="Play (Space)">▶</button>
+        <button onClick={pause} data-testid="pause" title="Pause (Space)">❚❚</button>
+        <button onClick={stop} data-testid="stop" title="Stop">■</button>
+        <button onClick={() => nudge(1)} title="+1 s">›</button>
+        <button onClick={() => nudge(5)} title="+5 s">»</button>
+        <button onClick={addCue} data-testid="add-cue" title="Add cue at playhead">+ Cue</button>
+        <span className="hint">space · home · ←/→ (±1 s) · shift ±5 s</span>
+      </nav>
+
+      <div className="main">
+        <section className="tlwrap">
+          <Timeline
+            cues={snap.cues} frame={snap.frame} fps={FPS}
+            selected={selected} onSelect={setSelected} onSeek={seek}
+            onMoveCue={(id, f) => { if (api.isTauri) api.moveCueToFrame(id, f); }}
+          />
+        </section>
+        <aside className="inspector">
+          <h3>SELECTION</h3>
+          <div className="k">{selected.size} selected</div>
+          <h3>NEXT CUE</h3>
+          <div className="k" data-testid="next-cue">
+            {nextCue ? `${nextCue.name} @ ${nextCue.trigger_frame}f` : '—'}
+          </div>
+          <h3>UPCOMING</h3>
+          <ul className="up">
+            {upcoming.map((c) => (
+              <li key={c.id} onClick={() => seek(c.trigger_frame)}>
+                <span className={`dot ${c.mode}`} />
+                <span className="n">{c.name}</span>
+                <span className="f">{c.trigger_frame}f</span>
+              </li>
+            ))}
+            {upcoming.length === 0 && <li className="none">no upcoming cues</li>}
+          </ul>
+          <h3>FOLDERS</h3>
+          <ul className="up">
+            {snap.folders.map((f) => (
+              <li key={f.id}><span className="n">{f.name}</span><span className="f">{f.cue_count}</span></li>
+            ))}
+          </ul>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function tc(frame: number): string {
+  const f = Math.max(0, Math.floor(frame));
+  const s = Math.floor(f / FPS);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(Math.floor(s / 3600) % 100)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}:${pad(f % FPS)}`;
+}

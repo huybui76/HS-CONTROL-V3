@@ -76,6 +76,16 @@ impl PlaybackEngine {
     pub fn clock(&self) -> &ShowClock { &self.clock }
     pub fn router(&self) -> &OutputRouter { &self.router }
     pub fn active_holds(&self) -> usize { self.scheduler.active_holds().len() }
+
+    /// Swap the project the engine schedules against (after an edit or load).
+    /// The clock and transport state are deliberately preserved.
+    pub fn replace_project(&mut self, project: Project) {
+        *self.project.lock().unwrap() = project;
+    }
+
+    pub fn project_clone(&self) -> Project {
+        self.project.lock().unwrap().clone()
+    }
     pub fn set_mode(&mut self, m: OutputMode) { self.router.set_mode(m); }
     pub fn mode(&self) -> OutputMode { self.router.mode() }
 
