@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::audio::mixer::{Mixer, Voice};
+use crate::audio::source::AudioSource;
+use crate::audio::{AudioBackend, AudioClockRef, AudioSink};
 use crate::clock::{ShowClock, TransportState};
 use crate::model::project::Project;
 use crate::router::{Destination, OutputMode, OutputRouter, RouteDecision};
@@ -47,6 +50,11 @@ pub struct EngineSnapshot {
     pub epoch: u64,
     pub forwarded: u64,
     pub dropped_safe: u64,
+    /// Audio position minus clock, in show frames. Positive = audio ahead.
+    /// `None` when no audio backend is attached.
+    pub audio_drift_frames: Option<f64>,
+    pub audio_voices: usize,
+    pub audio_resyncs: u64,
 }
 
 pub struct PlaybackEngine {
@@ -57,6 +65,8 @@ pub struct PlaybackEngine {
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     stats: Arc<Mutex<(u64, u64)>>,
+    mixer: Mixer,
+    backend: Option<Box<dyn AudioBackend>>,
 }
 
 impl PlaybackEngine {
@@ -70,11 +80,59 @@ impl PlaybackEngine {
             running: Arc::new(AtomicBool::new(false)),
             handle: None,
             stats: Arc::new(Mutex::new((0, 0))),
+            mixer: Mixer::new(rate),
+            backend: None,
         }
     }
 
     pub fn clock(&self) -> &ShowClock { &self.clock }
     pub fn router(&self) -> &OutputRouter { &self.router }
+
+    // ---- audio -------------------------------------------------------------
+
+    /// Attach an audio backend. Playback continues whether or not one exists;
+    /// a device failure degrades to silence, never to a stopped show.
+    pub fn attach_audio(&mut self, backend: Box<dyn AudioBackend>) -> Result<(), crate::audio::AudioError> {
+        self.backend = Some(backend);
+        Ok(())
+    }
+
+    pub fn has_audio(&self) -> bool { self.backend.is_some() }
+
+    pub fn audio_backend_info(&self) -> Option<crate::audio::BackendInfo> {
+        self.backend.as_ref().map(|b| b.describe())
+    }
+
+    pub fn add_audio_voice(&mut self, id: impl Into<String>, source: Box<dyn AudioSource>, start_frame: u64) {
+        let v = Voice::new(id, source, start_frame);
+        self.mixer.add_voice(v);
+    }
+
+    pub fn remove_audio_voice(&mut self, id: &str) { self.mixer.remove_voice(id); }
+    pub fn clear_audio(&mut self) { self.mixer.clear(); }
+    pub fn mixer(&self) -> &Mixer { &self.mixer }
+    pub fn mixer_mut(&mut self) -> &mut Mixer { &mut self.mixer }
+    /// Hand the mixer to a backend sink. The engine keeps scheduling but no
+    /// longer owns rendering; this is how the device thread gets its source.
+    pub fn take_mixer(&mut self) -> Mixer { std::mem::replace(&mut self.mixer, Mixer::new(self.clock.rate())) }
+    /// Current show position for audio rendering.
+    pub fn clock_position_for_audio(&self) -> f64 { self.clock.position().as_f64() }
+
+    /// Render one audio block for the current show position. This is what a real
+    /// backend calls from its render callback; exposed so tests and the tick
+    /// thread can drive it identically.
+    pub fn render_audio(&mut self, out: &mut [f32], channels: u16, sample_rate: u32) -> f64 {
+        let pos = self.clock.position().as_f64();
+        self.mixer.render_at(pos, out, channels, sample_rate)
+    }
+
+    /// Observed drift between the audio device playhead and the show clock.
+    pub fn audio_drift(&self) -> Option<f64> {
+        let b = self.backend.as_ref()?;
+        let c: Box<dyn AudioClockRef> = b.clock_ref()?;
+        let audio_frames = c.playhead_secs() * self.clock.rate().as_f64();
+        Some(audio_frames - self.clock.position().as_f64())
+    }
     pub fn active_holds(&self) -> usize { self.scheduler.active_holds().len() }
 
     /// Swap the project the engine schedules against (after an edit or load).
@@ -240,6 +298,9 @@ impl PlaybackEngine {
             epoch: self.clock.epoch(),
             forwarded: fwd,
             dropped_safe: drop,
+            audio_drift_frames: self.audio_drift(),
+            audio_voices: self.mixer.voice_count(),
+            audio_resyncs: self.mixer.stats().resyncs,
         }
     }
 }
@@ -359,5 +420,101 @@ mod tests {
         e.shutdown();
         let got = col.lock().unwrap().len();
         assert!(got >= 10, "expected at least 10 emissions, got {got}");
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+    use crate::audio::source::{SourceFormat, ToneSource};
+    use crate::audio::{AudioBackend, AudioClockRef, AudioError, AudioSink, BackendInfo};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// A fake backend that counts what it is given, so engine/audio integration
+    /// can be tested without a device (and on a machine whose audio is broken).
+    struct CountingBackend {
+        frames: Arc<AtomicU64>,
+        sr: u32,
+    }
+    impl AudioBackend for CountingBackend {
+        fn describe(&self) -> BackendInfo {
+            BackendInfo { name: "counting".into(), sample_rate: self.sr, channels: 2, buffer_frames: 512 }
+        }
+        fn start(&mut self, _s: Box<dyn AudioSink>) -> Result<(), AudioError> { Ok(()) }
+        fn stop(&mut self) {}
+        fn clock_ref(&self) -> Option<Box<dyn AudioClockRef>> {
+            Some(Box::new(CountingClock(self.frames.clone(), self.sr)))
+        }
+    }
+    struct CountingClock(Arc<AtomicU64>, u32);
+    impl AudioClockRef for CountingClock {
+        fn frames_rendered(&self) -> u64 { self.0.load(Ordering::SeqCst) }
+        fn sample_rate(&self) -> u32 { self.1 }
+    }
+
+    fn fmt(sr: u32) -> SourceFormat { SourceFormat { sample_rate: sr, channels: 2 } }
+
+    #[test]
+    fn engine_works_without_any_audio_backend() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        assert!(!e.has_audio());
+        let mut buf = vec![0.0f32; 128];
+        e.render_audio(&mut buf, 2, 48_000); // must not panic
+        assert_eq!(e.snapshot().audio_voices, 0);
+        assert!(e.snapshot().audio_drift_frames.is_none());
+    }
+
+    #[test]
+    fn audio_voices_are_visible_through_the_engine() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.add_audio_voice("a", Box::new(ToneSource::new(fmt(48_000), 48_000, 440.0)), 0);
+        e.add_audio_voice("b", Box::new(ToneSource::new(fmt(48_000), 48_000, 220.0)), 60);
+        assert_eq!(e.snapshot().audio_voices, 2);
+        e.remove_audio_voice("a");
+        assert_eq!(e.snapshot().audio_voices, 1);
+        e.clear_audio();
+        assert_eq!(e.snapshot().audio_voices, 0);
+    }
+
+    #[test]
+    fn render_audio_follows_the_clock_not_its_own_counter() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.add_audio_voice("a", Box::new(ToneSource::new(fmt(48_000), 480_000, 440.0)), 0);
+        let mut buf = vec![0.0f32; 512 * 2];
+
+        // Stopped at frame 0: rendering produces the start of the clip.
+        e.render_audio(&mut buf, 2, 48_000);
+        let at_zero = buf.clone();
+
+        // Seek forward 60 frames (2 s): the same buffer must now differ,
+        // proving position comes from the clock.
+        e.seek(60);
+        e.render_audio(&mut buf, 2, 48_000);
+        assert_ne!(at_zero, buf, "audio must re-anchor after a seek");
+
+        // Seek back to 0 reproduces the original samples.
+        e.seek(0);
+        e.render_audio(&mut buf, 2, 48_000);
+        assert_eq!(at_zero, buf, "returning to the same frame must reproduce the same audio");
+    }
+
+    #[test]
+    fn drift_is_none_without_a_device_and_reported_with_one() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        assert!(e.audio_drift().is_none());
+        let frames = Arc::new(AtomicU64::new(0));
+        e.attach_audio(Box::new(CountingBackend { frames: frames.clone(), sr: 48_000 }))
+            .unwrap();
+        assert!(e.has_audio());
+        assert_eq!(e.audio_backend_info().unwrap().name, "counting");
+        e.play();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // device has rendered nothing, clock has advanced -> negative drift
+        let d = e.audio_drift().expect("drift available");
+        assert!(d < 0.0, "clock ahead of a silent device must read negative, got {d}");
+        frames.store(48_000, Ordering::SeqCst); // device now 1s ahead
+        let d2 = e.audio_drift().unwrap();
+        assert!(d2 > d, "device progress must move drift upward");
     }
 }

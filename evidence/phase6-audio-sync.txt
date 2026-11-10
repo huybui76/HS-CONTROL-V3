@@ -1,0 +1,10 @@
+=== Phase 6: audio sync against the master clock ===
+device: 48000Hz 2ch, buffer 512 frames (10.67 ms)
+blocks=600 wall=6.392s audio=6.400s late_blocks=0
+audio position minus clock (frames):
+  mean=-0.0798  p1=-0.1523  p50=-0.0832  p99=-0.0022  max|e|=0.1610
+  max|e| = 0.1610 frames = 5.368 ms
+mixer stats: MixStats { frames_rendered: 307200, resyncs: 0, voices_mixed_max: 1, clipped_samples: 0 }
+
+RESULT: within 1 frame: true   within 10 ms: true
+RESULT: resyncs=0 (must be 0 in steady state)

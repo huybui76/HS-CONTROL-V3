@@ -24,6 +24,10 @@ name = "proto_e_midi"
 path = "src/bin/proto_e_midi.rs"
 
 [[bin]]
+name = "proto_adev"
+path = "src/bin/proto_adev.rs"
+
+[[bin]]
 name = "proto_e_audio"
 path = "src/bin/proto_e_audio.rs"
 

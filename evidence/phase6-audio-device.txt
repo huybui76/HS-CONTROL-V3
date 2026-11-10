@@ -1,0 +1,8 @@
+=== Phase 6: real device playback ===
+device: Enco Buds @ 44100Hz 2ch buffer~256
+bridge: blocks=258 peak level=0.499 stale_renders=0
+voice count in mixer after hand-off: 1
+clock frame after 3s: 90 (expected ~90)
+audio voices: 0  resyncs: 0
+drift over 3s: min=-0.320 frames max=0.029 frames  (n=441)
+RESULT: device playhead tracks the clock within 0.320 frames

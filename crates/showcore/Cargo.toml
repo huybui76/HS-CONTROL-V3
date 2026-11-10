@@ -9,6 +9,14 @@ name = "showcore"
 path = "src/lib.rs"
 
 [[bin]]
+name = "audio_device"
+path = "src/bin/audio_device.rs"
+
+[[bin]]
+name = "audio_sync"
+path = "src/bin/audio_sync.rs"
+
+[[bin]]
 name = "e2e_osc"
 path = "src/bin/e2e_osc.rs"
 
@@ -18,8 +26,15 @@ path = "src/bin/core_demo.rs"
 
 [dependencies]
 rosc = "0.10"
+cpal = { version = "0.15", optional = true }
+symphonia = { version = "0.5", optional = true, default-features = false, features = ["mp3", "wav", "flac", "aac", "isomp4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+
+[features]
+default = ["cpal-backend", "decode"]
+cpal-backend = ["dep:cpal"]
+decode = ["dep:symphonia"]
 
 [dev-dependencies]
