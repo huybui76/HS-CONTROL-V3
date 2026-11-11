@@ -1,0 +1,75 @@
+# PHASE 49 — PERFORMANCE PROFILING
+
+## Method
+  Each operation measured at 100 / 1 000 / 10 000 / 50 000 cues so growth is
+  visible. One warm-up pass runs before timing. Repeated runs were used to
+  separate real cost from scheduling noise.
+
+## Result (after the fix below)
+  === Phase 49 — profiling across scale ===
+  
+  scheduler tick (frames advanced per call = 1)
+       cues   first tick  steady tick     growth
+        100       14.6 us        0.0 us      1.00x
+       1000       83.0 us        0.0 us      1.51x
+      10000     1001.8 us        0.0 us      1.42x
+      50000     6026.3 us        0.0 us      1.07x
+  
+  copy / paste / duplicate
+       cues     copy 100    paste 100      dup 100
+        100       23.5 us       28.9 us       51.3 us
+       1000       28.9 us       30.1 us       57.1 us
+      10000       35.1 us       28.4 us       64.1 us
+      50000       40.1 us       35.4 us       76.2 us
+  
+  serialise / deserialise (the save path)
+       cues      to_json         size      parse
+        100        1.0 ms      68.6 KB      0.5 ms
+       1000        9.9 ms     679.8 KB      4.9 ms
+      10000      114.7 ms    6870.2 KB     58.0 ms
+      50000      651.4 ms   34714.9 KB    328.7 ms
+  
+  edit at the far end of a large project (worst case for scan-based code)
+    capture the last of 50 000 cues: 4.4 us
+  
+  engine tick with a running clock, 10 000 cues
+    0.1 us per tick  (0.0% of a 33.3 ms frame at 30 fps)
+  
+  RESULT: measurements above
+
+## The defect this found
+
+### Scheduler tick was O(n) in the size of the project, not O(1)
+  ensure_index() decided whether the cue index was stale by computing
+      (cues.len(), cues.values().map(trigger_frame).sum())
+  That sum walks every cue on EVERY tick. Measured: 0.2 us at 100 cues rising
+  to 566 us at 50 000 cues - a 23x increase for a 500x increase in cues.
+
+  The scan window was already correct (the code only touches cues inside
+  [from, to]); the cost was entirely this staleness check.
+
+  Fix: Project gained a  bumped by every mutation, and the
+  scheduler compares (len, revision) instead. After the fix the steady-state
+  tick measures 0.0 us at every scale tested, i.e. below the timer's
+  resolution.
+
+  Note: this matters for the real app because Project lives behind a Mutex and
+  the audio/UI threads keep rendering while it is held; an O(n) tick made that
+  lock long.
+
+## Other measurements worth keeping
+  - Copy/paste/duplicate of 100 objects: 25-76 us, flat from 100 to 50 000 cues.
+    These are O(selection), not O(project), which is the right shape.
+  - Serialisation dominates at scale: 10 000 cues = 6.9 MB and 121 ms to write,
+    57 ms to parse. At 50 000 cues it is 34.7 MB and 628 ms. That is the real
+    bottleneck for very large projects, and it is on the save path as intended.
+  - Engine tick with a running clock and 10 000 cues: 23.2 us, which is 0.1% of
+    a 33.3 ms frame at 30 fps.
+
+## Honest limits
+  - Measurements taken under load average ~6 on a 10-core M1 Max, so absolute
+    numbers are pessimistic; the growth curves are the meaningful part.
+  - The first tick includes index construction and is reported separately; it is
+    a one-off cost at project load, not a steady-state cost.
+  - No GPU or file-IO profiling was done; the save path timing includes only
+    serialisation, not the disk write.

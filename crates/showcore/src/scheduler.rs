@@ -47,7 +47,7 @@ pub struct CueScheduler {
     /// per project revision and then only scanned from a moving cursor.
     index: Vec<(u64, String)>,
     /// Fingerprint of the project this index was built from.
-    index_stamp: Option<(usize, u64)>,
+    index_stamp: Option<(u64, u64)>,
 }
 
 impl CueScheduler {
@@ -154,10 +154,9 @@ impl CueScheduler {
     /// changes for any add/remove/move, which are the only edits that can
     /// reorder the index. An in-place name/colour edit does not need a rebuild.
     fn ensure_index(&mut self, project: &Project) {
-        let stamp = (
-            project.cues.len(),
-            project.cues.values().map(|c| c.trigger_frame).sum::<u64>(),
-        );
+        // O(1): the project bumps `revision` on every mutation. Hashing the cue table
+        // here cost 50k additions per tick at 50k cues (measured: 566 us/tick).
+        let stamp = (project.cues.len() as u64, project.revision);
         if self.index_stamp == Some(stamp) && !self.index.is_empty() { return; }
         self.index = project
             .cues

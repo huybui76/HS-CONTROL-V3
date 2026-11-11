@@ -49,6 +49,10 @@ name = "list_inputs"
 path = "src/bin/list_inputs.rs"
 
 [[bin]]
+name = "profiling"
+path = "src/bin/profiling.rs"
+
+[[bin]]
 name = "hw_validate"
 path = "src/bin/hw_validate.rs"
 

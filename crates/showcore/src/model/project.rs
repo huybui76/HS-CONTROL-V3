@@ -103,6 +103,10 @@ impl Default for LtcConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub schema_version: u32,
+    /// Bumped by every mutation. Lets the scheduler detect changes in O(1) instead
+    /// of hashing the whole cue table on each tick.
+    #[serde(default)]
+    pub revision: u64,
     pub name: String,
     pub rate: Rate,
     #[serde(default)]
@@ -138,6 +142,7 @@ impl Project {
         let folder = Folder::new("main", "Chính").with_default_tracks();
         Project {
             schema_version: SCHEMA_VERSION,
+            revision: 0,
             name: name.into(),
             rate: Rate::FPS_30,
             drop_frame: false,
@@ -168,6 +173,7 @@ impl Project {
         f.children.clear();
         self.folders.push(f);
         self.active_folder_id = id.to_string();
+        self.revision += 1;
         Ok(())
     }
 
@@ -182,6 +188,7 @@ impl Project {
         cue.folder_id = Some(folder_id.to_string());
         self.cues.insert(id.clone(), cue);
         self.folders[idx].children.push(id);
+        self.revision += 1;
         Ok(())
     }
 
@@ -191,6 +198,7 @@ impl Project {
         }
         let id = cue.id.clone();
         self.cues.insert(id.clone(), cue);
+        self.revision += 1;
         if let Some(idx) = self.folders.iter().position(|f| f.id == self.active_folder_id) {
             self.folders[idx].children.push(id);
         }
@@ -199,6 +207,7 @@ impl Project {
 
     /// Remove a cue and every clip that referenced it.
     pub fn remove_cue(&mut self, id: &str) -> bool {
+        self.revision += 1;
         let existed = self.cues.remove(id).is_some();
         if existed {
             self.clips.retain(|_, c| c.cue_id.as_deref() != Some(id));
