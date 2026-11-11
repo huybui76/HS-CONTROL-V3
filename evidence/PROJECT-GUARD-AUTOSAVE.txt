@@ -1,0 +1,26 @@
+# PROJECT GUARD + AUTOSAVE VERIFICATION
+# date: 2026-11-11T12:17:30+07:00
+
+## Quit guard (window close on a DIRTY project)
+  clean project + close  -> app exits immediately, no dialog        PASS
+  dirty project + close  ->
+      window close is prevented (Rust on_window_event)
+      app exit is vetoed (RunEvent::ExitRequested -> api.prevent_exit)
+      in-app modal: 'This project has unsaved changes. Close anyway and lose them?'
+      Cancel  -> app alive, cue kept, still dirty                  PASS
+      Discard -> quit_now clears dirty then exits                  PASS
+
+## Root cause found while building this
+  window.confirm() inside a Tauri webview does NOT block for user input;
+  it resolves immediately, so the guard auto-confirmed and the app quit.
+  Replaced with an in-app modal backed by a promise. The log sequence that
+  proved it:  [close] dirty = true -> [quit_now] invoked -> [exit] dirty = false
+  i.e. quit_now ran even though nobody had clicked anything.
+
+## Periodic autosave (every 5 s while dirty, requires a saved package)
+  saved project             autosave/session.json @ 12:16:48, project.json @ 12:16:48
+  added a cue (dirty=1)
+  after 7 s idle            autosave/session.json @ 12:17:12  <- rewritten
+                            project.json @ 12:16:48           <- untouched
+  autosave cues = 1   project.json cues = 0
+  => the mirror captures unsaved work without ever modifying the document.

@@ -8,6 +8,11 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
   const [st, setSt] = useState<ProjectStatus | null>(null);
   const [msg, setMsg] = useState('');
   const [recover, setRecover] = useState(false);
+  // A promise-backed modal. window.confirm() does not block inside a Tauri
+  // webview (it resolves immediately), which made the quit guard auto-confirm.
+  const [ask, setAsk] = useState<{ text: string; resolve: (ok: boolean) => void } | null>(null);
+  const confirmAsync = (text: string) =>
+    new Promise<boolean>((resolve) => setAsk({ text, resolve }));
 
   const refresh = useCallback(async () => {
     if (!api.isTauri) {
@@ -26,6 +31,23 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
     return () => clearInterval(id);
   }, [refresh]);
 
+  // The window close is intercepted in Rust when the project is dirty. The same
+  // guard the buttons use runs here, so quitting cannot silently discard work.
+  useEffect(() => {
+    if (!api.isTauri) return;
+    let unlisten: (() => void) | undefined;
+    (async () => {
+      const { listen } = await import('@tauri-apps/api/event');
+      unlisten = await listen('close-requested-dirty', async () => {
+        const ok = await confirmAsync(
+          'This project has unsaved changes. Close anyway and lose them?'
+        );
+        if (ok) { await api.quitNow(); }
+      });
+    })().catch(() => { /* event API unavailable */ });
+    return () => { unlisten?.(); };
+  }, []);
+
   const pickPath = async (save: boolean): Promise<string | null> => {
     const mod = await import('@tauri-apps/plugin-dialog');
     const fn = (save ? mod.save : mod.open) as (o: unknown) => Promise<string | null>;
@@ -37,7 +59,7 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
 
   const guardUnsaved = async (): Promise<boolean> => {
     if (!st?.dirty) return true;
-    return window.confirm('This project has unsaved changes. Continue without saving?');
+    return confirmAsync('This project has unsaved changes. Continue without saving?');
   };
 
   const doNew = async () => {
@@ -94,6 +116,19 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
                 title="an autosave is newer than the saved file">Recover</button>
       )}
       {msg && <span className="pmsg" data-testid="proj-msg">{msg}</span>}
+      {ask && (
+        <div className="modal-backdrop" data-testid="guard-modal">
+          <div className="modal">
+            <p>{ask.text}</p>
+            <div className="actions">
+              <button data-testid="guard-cancel"
+                onClick={() => { ask.resolve(false); setAsk(null); }}>Cancel</button>
+              <button className="danger" data-testid="guard-ok"
+                onClick={() => { ask.resolve(true); setAsk(null); }}>Discard</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

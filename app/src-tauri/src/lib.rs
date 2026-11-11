@@ -4,6 +4,7 @@
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 
+use tauri::{Emitter, Manager};
 use showcore::engine::{Emission, EmissionKind, PlaybackEngine, Sink};
 use showcore::model::cue::{Cue, CueMode, OscArg};
 use showcore::audio::bridge::{AudioBridge, MixerHandle as _};
@@ -102,6 +103,7 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
         .name("show-tick".into())
         .spawn(move || {
             let mut sink = OscSink::new(log_for_thread);
+            let mut last_autosave = std::time::Instant::now();
             loop {
                 {
                     let mut g = inner.lock().unwrap();
@@ -121,6 +123,21 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     }
                     if g.engine.clock().state() == showcore::TransportState::Playing {
                         let _ = g.engine.tick(&mut sink);
+                    }
+                }
+                // Periodic autosave: every 5 s of wall time, only when there is
+                // something to save and the project has unsaved edits. Writing the
+                // autosave mirror never touches the user's document.
+                {
+                    let now = std::time::Instant::now();
+                    if now.duration_since(last_autosave).as_secs_f64() >= 5.0 {
+                        last_autosave = now;
+                        let g = inner.lock().unwrap();
+                        if g.dirty {
+                            if let Some(pkg) = g.package.clone() {
+                                let _ = showcore::persist::write_autosave(&pkg, &g.project);
+                            }
+                        }
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -323,6 +340,21 @@ fn save_project(st: State<AppState>, path: String) -> Result<(), String> {
 }
 
 /// Project state for the UI: which file, and whether it has unsaved edits.
+/// Quit after the frontend has run its unsaved-changes guard.
+/// Quit after the frontend has run its unsaved-changes guard.
+///
+/// The exit veto in `run()` refuses to exit while the project is dirty, so this
+/// must clear the flag first — otherwise "Close anyway" would veto itself and
+/// the app could never be quit.
+#[tauri::command]
+fn quit_now(app: tauri::AppHandle) {
+    eprintln!("[quit_now] invoked");
+    if let Some(st) = app.try_state::<AppState>() {
+        st.lock().dirty = false;
+    }
+    app.exit(0);
+}
+
 #[tauri::command]
 fn project_status(st: State<AppState>) -> serde_json::Value {
     let g = st.lock();
@@ -706,6 +738,22 @@ fn diagnostics(st: State<AppState>) -> serde_json::Value {
     })
 }
 
+/// Intercept a window close. A dirty project is never discarded silently: the
+/// window is kept open and the frontend is told to run its own unsaved guard.
+fn handle_close_request(window: &tauri::Window, event: &tauri::WindowEvent) {
+    eprintln!("[close] event: {:?}", std::mem::discriminant(event));
+    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        let st: tauri::State<AppState> = window.state();
+        let dirty = { st.lock().dirty };
+        eprintln!("[close] dirty = {dirty}");
+        if dirty {
+            api.prevent_close();
+            let r = window.emit("close-requested-dirty", ());
+            eprintln!("[close] prevented, emit = {:?}", r.is_ok());
+        }
+    }
+}
+
 pub fn run() {
     let project = Project::new("Untitled");
     let mut engine = PlaybackEngine::new(project.clone(), 0);
@@ -736,17 +784,30 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(st)
+        .on_window_event(handle_close_request)
         .invoke_handler(tauri::generate_handler![
             snapshot, transport_play, transport_pause, transport_stop,
             transport_seek, transport_nudge, set_output_mode,
             add_cue, remove_cue, move_cue, move_cue_to_frame, set_cue_field,
             save_project, load_project, diagnostics,
-            project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
+            quit_now, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            eprintln!("[runevent] {:?}", std::mem::discriminant(&event));
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                let st: tauri::State<AppState> = app.state();
+                let dirty = { st.lock().dirty };
+                eprintln!("[exit] ExitRequested seen, dirty = {dirty}");
+                if dirty {
+                    eprintln!("[exit] vetoed: project is dirty");
+                    api.prevent_exit();
+                }
+            }
+        });
 }

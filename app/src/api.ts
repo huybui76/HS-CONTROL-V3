@@ -117,6 +117,7 @@ export const api = {
   autosaveNow: () => call<string | null>('autosave_now'),
   recoveryAvailable: () => call<boolean>('recovery_available'),
   recoverFromAutosave: () => call<void>('recover_from_autosave'),
+  quitNow: () => call<void>('quit_now'),
   save: (path: string) => call<void>('save_project', { path }),
   load: (path: string) => call<void>('load_project', { path }),
 };
