@@ -1,0 +1,57 @@
+# UI WIRING AUDIT — and three more dead wires found
+# date: 2026-11-11T17:04:25+07:00
+
+## The bug class
+  Five separate failures in this project had the same shape: a Rust command
+  existed and was registered, but the UI never called it. Everything looked
+  fine to the test suite; the operator simply could not reach the feature.
+
+## Audit: tools/audit_ui_wiring.py
+  Checks all three links in the chain:
+    1. command registered in generate_handler!
+    2. exposed as a method in api.ts
+    3. some .tsx file calls that method
+  Exit 1 on any break. Runnable in CI.
+
+## What it found on first run
+  [NOT IN API ] diagnostics      registered but never exposed
+  [NOT IN API ] full_snapshot    registered; api.ts invoked 'snapshot' which
+                                 DOES NOT EXIST
+  [NOT IN API ] move_cue         redundant with move_cue_to_frame
+  [NOT CALLED ] autosave_now     exposed but no UI path
+
+## The serious one
+  api.ts called invoke('snapshot') but the Rust command is 'full_snapshot'.
+  That call is the app's startup snapshot, wrapped in .catch(() => {}).
+  So it always rejected, always silently, and the UI started with whatever
+  mock/default state it had. Fixed the name and removed the empty catch so a
+  future mismatch is reported instead of hidden.
+
+## Resolved
+  - audio had NO STOP PATH: the output device stayed open for the session.
+    Added Audio On / Audio Off buttons.
+  - autosave_now now has an 'Autosave' button that reports the written file.
+  - diagnostics now drives a panel: 'sent N · held N · epoch N · up Ns' — the
+    operator-facing answer to 'did it really send?'.
+  - move_cue removed (move_cue_to_frame is what the timeline uses).
+
+## Final state
+registered commands      : 53
+api methods              : 53
+every registered command is exposed and called by the UI
+
+## The audit is proved to fail
+  Adding an unused api method makes it exit 1 and name the command; removing it
+  exits 0. Same discipline as the revision audit: a guard that cannot fail is
+  worse than no guard.
+
+## Verified in the app
+  DIAGNOSTICS panel reads: sent 0 · held 0 · epoch 0 · up 93s
+  Audio On / Audio Off buttons present
+  Autosave button present
+  no 'startup snapshot failed' message in the log
+
+## Limitation
+  The audit matches api.<method>( textually. A UI that reaches a command
+  through a dynamic string would look unused, and one that names a method
+  inside a comment would look used.

@@ -379,12 +379,6 @@ fn remove_cue(st: State<AppState>, id: String) {
 }
 
 #[tauri::command]
-fn move_cue(st: State<AppState>, id: String, delta: i64) {
-    let mut g = st.lock();
-    g.project.move_cue(&id, delta as i32);
-}
-
-#[tauri::command]
 fn move_cue_to_frame(st: State<AppState>, id: String, frame: u64) {
     let mut g = st.lock();
     let _ = edit(&mut g, |p| {
@@ -1123,7 +1117,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             full_snapshot, transport_play, transport_pause, transport_stop,
             transport_seek, transport_nudge, set_output_mode,
-            add_cue, remove_cue, move_cue, move_cue_to_frame, set_cue_field,
+            add_cue, remove_cue, move_cue_to_frame, set_cue_field,
             save_project, load_project, diagnostics,
             transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,

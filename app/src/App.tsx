@@ -19,6 +19,7 @@ export default function App() {
   const [level, setLevel] = useState(0);
   const [audioDiag, setAudioDiag] = useState<{ peak: number; blocks: number; voices: number; device: string } | null>(null);
   const [rates, setRates] = useState<import('./api').RateOption[]>([]);
+  const [diag, setDiag] = useState<{ sent: number; held: number; epoch: number; uptime_s: number } | null>(null);
   const fps = useMemo(() => {
     const n = Number(snap.rate);
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
@@ -68,7 +69,7 @@ export default function App() {
           cues: prev.cues.length ? prev.cues : s.cues,
         }));
         if (cueRev.current < 0) cueRev.current = -1;
-      }).catch(() => {});
+      }).catch((e) => setStatus(`startup snapshot failed: ${e}`));
     }
     const id = setInterval(pull, 33);
     pull();
@@ -166,6 +167,17 @@ export default function App() {
   useEffect(() => {
     if (!api.isTauri) return;
     api.availableRates().then(setRates).catch(() => {});
+  }, []);
+
+  // Operational diagnostics: how many messages have actually gone out and how long
+  // the core has been up. This is the "did it really send?" readout an operator
+  // needs mid-show.
+  useEffect(() => {
+    if (!api.isTauri) return;
+    const id = setInterval(() => {
+      api.diagnostics().then((d) => setDiag(d as never)).catch(() => {});
+    }, 1000);
+    return () => clearInterval(id);
   }, []);
 
   // audio level meter
@@ -280,6 +292,12 @@ export default function App() {
         </section>
         <aside className="inspector">
           <MediaLibrary onPlace={placeAudio} frame={snap.frame} fps={fps} />
+          <h3>DIAGNOSTICS</h3>
+          <div className="k" data-testid="diag">
+            {diag
+              ? `sent ${diag.sent} · held ${diag.held} · epoch ${diag.epoch} · up ${Math.round(diag.uptime_s)}s`
+              : '—'}
+          </div>
           <h3>AUDIO</h3>
           <div className="meter" data-testid="level">
             <div className="fill" style={{ width: `${Math.min(100, level * 100)}%` }} />
@@ -288,6 +306,20 @@ export default function App() {
             {audioDiag
               ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · voices ${audioDiag.voices}`
               : 'audio not started'}
+          </div>
+          <div className="row2" style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+            <button data-testid="audio-start" style={{ flex: 1 }}
+                    onClick={() => act(async () => {
+                      if (!api.isTauri) return;
+                      await api.audioStart();
+                      setStatus('audio started');
+                    }, 'audio start')}>Audio On</button>
+            <button data-testid="audio-stop" style={{ flex: 1 }}
+                    onClick={() => act(async () => {
+                      if (!api.isTauri) return;
+                      await api.audioStop();
+                      setStatus('audio stopped');
+                    }, 'audio stop')}>Audio Off</button>
           </div>
           <Inspector cue={inspectedCue} onChanged={() => setStatus('cue edited')} />
           <LtcPanel />

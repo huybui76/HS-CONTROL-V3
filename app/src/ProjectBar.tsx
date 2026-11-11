@@ -128,6 +128,12 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
       <button onClick={doOpen} data-testid="proj-open">Open…</button>
       <button onClick={() => doSave(false)} data-testid="proj-save">Save</button>
       <span className="sep" />
+      <button data-testid="autosave-now" title="write the autosave mirror now"
+              onClick={async () => {
+                if (!api.isTauri) return;
+                const p = await api.autosaveNow();
+                setMsg(p ? `autosaved ${p.split('/').pop()}` : 'save the project first');
+              }}>Autosave</button>
       <button data-testid="mini-toggle" title="open the mini show-control window"
               onClick={async () => { if (api.isTauri) await api.miniToggle(true); }}>MINI</button>
       <button data-testid="undo" disabled={!hist.undo}

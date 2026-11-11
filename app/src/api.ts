@@ -106,7 +106,7 @@ export function makeMock(): Snapshot {
 
 export const api = {
   isTauri,
-  snapshot: () => call<Snapshot>('snapshot'),
+  snapshot: () => call<Snapshot>('full_snapshot'),
   transport: () => call<TransportSnap>('transport'),
   cues: () => call<{ revision: number; cues: Cue[] }>('cues'),
   play: () => call<void>('transport_play'),
@@ -117,7 +117,6 @@ export const api = {
   setMode: (mode: 'safe' | 'live') => call<void>('set_output_mode', { mode }),
   addCue: (frame: number) => call<string>('add_cue', { frame }),
   removeCue: (id: string) => call<void>('remove_cue', { id }),
-  moveCue: (id: string, delta: number) => call<void>('move_cue', { id, delta }),
   moveCueToFrame: (id: string, frame: number) => call<void>('move_cue_to_frame', { id, frame }),
   setCueField: (id: string, field: string, value: unknown) =>
     call<void>('set_cue_field', { id, field, value }),
@@ -154,6 +153,7 @@ export const api = {
   ltcConfig: () => call<{ device: string; chase: boolean; jump_threshold: number;
                           lock_threshold: number; max_slew: number }>('ltc_config'),
   ltcStatus: () => call<LtcStatus>('ltc_status'),
+  diagnostics: () => call<Record<string, unknown>>('diagnostics'),
   canUndo: () => call<{ undo: boolean; redo: boolean; depth: number }>('can_undo'),
   undo: () => call<boolean>('undo'),
   miniToggle: (show?: boolean) => call<boolean>('mini_toggle', { show }),
