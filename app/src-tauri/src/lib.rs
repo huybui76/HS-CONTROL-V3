@@ -1311,6 +1311,17 @@ fn handle_close_request(window: &tauri::Window, event: &tauri::WindowEvent) {
     }
 }
 
+/// Pin the main window to the top-left on every launch.
+///
+/// The config's x/y only apply the first time: macOS restores the last frame after
+/// that, so the window drifted back to wherever it was previously moved.
+fn place_window_top_left(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_position(tauri::PhysicalPosition::new(0, 44));
+    }
+}
+
 pub fn run() {
     let project = Project::new("Untitled");
     let mut engine = PlaybackEngine::new(project.clone(), 0);
@@ -1355,6 +1366,10 @@ pub fn run() {
             debug_pointer_probe, debug_save_project, debug_open_project, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size, debug_clipboard,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
+        .setup(|app| {
+            place_window_top_left(&app.handle());
+            Ok(())
+        })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {

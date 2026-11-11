@@ -14,10 +14,21 @@
         "height": 800,
         "minWidth": 900,
         "minHeight": 560,
-        "resizable": true
+        "resizable": true,
+        "x": 0,
+        "y": 40,
+        "center": false
       }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": null
+    }
   },
-  "bundle": { "active": true, "targets": "all", "icon": ["icons/icon.png"] }
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
 }
