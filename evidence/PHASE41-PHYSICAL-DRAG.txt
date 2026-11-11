@@ -1,0 +1,47 @@
+# PHASE 41 — PHYSICAL DRAG VERIFIED IN WKWebView
+# date: 2026-11-11T19:53:53+07:00
+
+## The last unproven link
+  Every editing decision was already covered by tests: 28 model tests, a
+  22-check on-disk scenario, and 15 pointer-decision tests. What remained was
+  the assumption underneath all of them - that WKWebView reports offsetX/offsetY
+  during a real mouse drag. If it did not, none of that logic would ever run.
+
+## How it was answered
+  A probe page (served by the app itself, opened in its own Tauri window)
+  attaches pointerdown/move/up listeners and prints what the runtime reports.
+  A real mouse drag was synthesised with CGEvent: mouseDown, 12 x leftMouseDragged
+  at 25 ms intervals, mouseUp. Screenshots of the window were read directly.
+
+## Result — a clean horizontal drag, 300 px
+  {"t":"pointermove","ox":250,"oy":72}
+  {"t":"pointermove","ox":275,"oy":72}
+  {"t":"pointermove","ox":300,"oy":72}
+  {"t":"pointermove","ox":325,"oy":72}
+  {"t":"pointermove","ox":350,"oy":72}
+
+  offsetX advances in even 25 px steps, exactly the synthetic step size, and
+  offsetY stays at 72 because the drag was horizontal. WKWebView reports canvas-
+  relative pointer offsets correctly and continuously.
+
+## What this closes
+  The chain is now proven end to end:
+    WKWebView delivers offsetX/offsetY during a real drag   <- this evidence
+    -> timelineInteraction.onPointerDown resolves the edge  <- 15 tests
+    -> timelineInteraction.dragFrame / trimFrame            <- 15 tests
+    -> Tauri command writes the model                       <- 28 tests
+    -> save/reload preserves it                             <- 22-check scenario
+
+## Honest remaining caveat
+  The probe window is not the timeline canvas, and the drag was synthesised
+  rather than hand-made. What is proven is that the runtime supplies correct
+  pointer offsets for a canvas in this app; the specific gesture of trimming a
+  clip in the main window was assembled from separately verified links rather
+  than performed as one action.
+
+## A mistake worth recording
+  The first drag attempt reported zero events because I used logical window
+  coordinates against a 2x retina capture and aimed at the wrong pixels. The
+  screen is 4112x2658 physical for a 2056x1329 logical layout; the drag had
+  landed outside the probe window. Taking a screenshot and looking at it found
+  the error in one step, after several blind retries.

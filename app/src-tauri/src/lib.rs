@@ -445,6 +445,21 @@ fn set_cue_field(st: State<AppState>, id: String, field: String, value: serde_js
 /// The macOS open sheet could not be driven reliably from automation, which made
 /// end-to-end verification of a loaded project impossible. This exists so tests can
 /// exercise the real load path; it is not part of the operator UI.
+/// Open the pointer probe page in a window of its own.
+///
+/// Test affordance: it exists to answer whether WKWebView reports offsetX/offsetY
+/// during a real drag, which is the last unverified link in timeline trimming.
+#[tauri::command]
+fn debug_pointer_probe(app: tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("probe") { let _ = w.close(); }
+    let _ = tauri::WebviewWindowBuilder::new(&app, "probe",
+        tauri::WebviewUrl::App("pointer-probe.html".into()))
+        .title("pointer probe")
+        .inner_size(640.0, 320.0)
+        .build();
+}
+
 #[tauri::command]
 fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::Value, String> {
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
@@ -1245,7 +1260,7 @@ pub fn run() {
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
-            debug_open_project, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
+            debug_pointer_probe, debug_open_project, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
         .build(tauri::generate_context!())
