@@ -1,0 +1,56 @@
+# AUDIO UNDER CONCURRENT SHOW LOAD
+# date: 2026-11-11T17:42:42+07:00
+
+## Why
+  audio_xrun proved the stream is clean when it has the machine to itself.
+  A real show runs the tick thread, an OSC listener, an LTC capture thread and
+  a WebKit render at the same time.
+
+## Load applied simultaneously
+  - 10 000-cue scheduler ticked continuously
+  - LTC decoding a synthetic stream as fast as the thread allows
+  - an OSC listener plus a sender pushing messages non-stop
+  - 3 audio voices, one at 44.1 kHz so the sinc path runs in the callback
+
+## Result (host load average 8.6-14.5 during the run)
+  === audio under concurrent show load (12s, 10000 cues) ===
+  device: Loopback Audio 48000 Hz 2 ch
+  
+  concurrent load:
+    scheduler ticks   : 14815
+    LTC frames decoded: 498649
+    OSC messages recv : 195950
+  audio:
+    callbacks         : 1125
+    dropped periods   : 0
+    stale publishes   : 2
+    underruns (work > period): 0
+    overruns  (late arrival) : 0
+    max callback work        : 0.387 ms
+    max callback gap  : 10.739 ms (expected 10.667)
+  
+  RESULT: PASS
+
+## The detector had to be proved first, and it failed twice
+
+  v1 measured the interval between callback STARTS and flagged > 1.5 periods.
+  A self-test that sleeps 40 ms inside a callback was NOT detected:
+      dropped periods 0, max callback gap 11.206 ms, RESULT: PASS
+  It was blind to a stall inside the callback, because the device drops the
+  missed buffers and the next callback starts only one period later.
+
+  v2 added a second signal: measure the callback's OWN work duration and flag
+  anything exceeding one device period (that is a guaranteed underrun).
+
+  The self-test then still passed because the stall was injected on callback 1,
+  inside the settling window that is deliberately ignored. Moved to callback
+  100:
+      dropped periods 1, overruns 1, max callback gap 50.683 ms, RESULT: FAIL
+
+  Only after that did the loaded PASS mean anything.
+
+## What is still not proven
+  - 12 seconds, not a 1-hour show.
+  - Loopback Audio is virtual; real hardware drivers may behave differently.
+  - The WebKit render load of the actual app is not part of this harness.
+  - The threshold (1.5x period / work > period) is a judgement call.

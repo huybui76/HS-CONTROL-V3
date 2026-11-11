@@ -25,6 +25,12 @@ pub struct AudioBridge {
     pub callbacks: Arc<AtomicU64>,
     /// Callbacks used for interval statistics (excludes the settling period).
     pub periods_seen: Arc<AtomicU64>,
+    /// Callbacks whose work exceeded one device period (device underran).
+    pub underruns: Arc<AtomicU64>,
+    /// Callbacks that arrived more than 1.5 periods late.
+    pub overruns: Arc<AtomicU64>,
+    /// Longest single callback work time, in nanoseconds.
+    pub max_work_nanos: Arc<AtomicU64>,
     pos_micro: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     /// Observed peak output level (0..1), for diagnostics.
@@ -47,6 +53,9 @@ impl AudioBridge {
             max_advance_milli: Arc::new(AtomicU64::new(0)),
             callbacks: Arc::new(AtomicU64::new(0)),
             periods_seen: Arc::new(AtomicU64::new(0)),
+            underruns: Arc::new(AtomicU64::new(0)),
+            overruns: Arc::new(AtomicU64::new(0)),
+            max_work_nanos: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -69,6 +78,10 @@ impl AudioBridge {
     /// Callbacks separated by more than 1.5 device periods: at least one period
     /// produced no audio.
     pub fn gaps(&self) -> u64 { self.gaps.load(Ordering::Relaxed) }
+    pub fn underruns(&self) -> u64 { self.underruns.load(Ordering::Relaxed) }
+    pub fn overruns(&self) -> u64 { self.overruns.load(Ordering::Relaxed) }
+    pub fn max_work_ms(&self) -> f64 { self.max_work_nanos.load(Ordering::Relaxed) as f64 / 1e6 }
+
     /// Largest interval between callbacks, in MILLISECONDS.
     pub fn max_callback_interval_ms(&self) -> f64 { self.max_advance_milli.load(Ordering::Relaxed) as f64 / 1000.0 }
     pub fn callbacks(&self) -> u64 { self.callbacks.load(Ordering::Relaxed) }
@@ -92,6 +105,9 @@ impl Clone for AudioBridge {
             max_advance_milli: self.max_advance_milli.clone(),
             callbacks: self.callbacks.clone(),
             periods_seen: self.periods_seen.clone(),
+            underruns: self.underruns.clone(),
+            overruns: self.overruns.clone(),
+            max_work_nanos: self.max_work_nanos.clone(),
         }
     }
 }
@@ -141,16 +157,27 @@ impl<M: MixerHandle> AudioSink for BridgeSink<M> {
             let dt = now.duration_since(prev).as_secs_f64();
             let milli = (dt * 1e6) as u64;
             self.bridge.max_advance_milli.fetch_max(milli, Ordering::Relaxed);
-            // skip the very first intervals while the stream settles
             self.bridge.periods_seen.fetch_add(1, Ordering::Relaxed);
+            // Overrun of the arrival interval: the device had to wait for us.
             if self.bridge.periods_seen.load(Ordering::Relaxed) > 20 && dt > period * 1.5 {
                 self.bridge.gaps.fetch_add(1, Ordering::Relaxed);
+                self.bridge.overruns.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.last_callback = Some(now);
         self.last_pos = pos;
         self.bridge.callbacks.fetch_add(1, Ordering::Relaxed);
+        let work_start = std::time::Instant::now();
         self.mixer.render_block(pos, out, channels, sample_rate);
+        // Callback work that exceeds its own period cannot be absorbed: the device
+        // underruns. This is the signal that catches a stall INSIDE the callback,
+        // which the arrival-interval check above is blind to.
+        let work = work_start.elapsed().as_secs_f64();
+        self.bridge.max_work_nanos.fetch_max((work * 1e9) as u64, Ordering::Relaxed);
+        if self.bridge.periods_seen.load(Ordering::Relaxed) > 20 && work > period {
+            self.bridge.gaps.fetch_add(1, Ordering::Relaxed);
+            self.bridge.underruns.fetch_add(1, Ordering::Relaxed);
+        }
         self.bridge.blocks.fetch_add(1, Ordering::Relaxed);
         // publish peak for the meters
         let mut peak = 0.0f32;
