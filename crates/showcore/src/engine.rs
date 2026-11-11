@@ -103,6 +103,9 @@ impl PlaybackEngine {
         }
     }
 
+    /// Mutable clock access, for chase rate trim.
+    pub fn clock_mut(&mut self) -> &mut ShowClock { &mut self.clock }
+
     pub fn clock(&self) -> &ShowClock { &self.clock }
     pub fn router(&self) -> &OutputRouter { &self.router }
 
@@ -314,9 +317,21 @@ impl PlaybackEngine {
         match action {
             ChaseAction::Start => { self.play(); }
             ChaseAction::Stop => { self.pause(); }
-            ChaseAction::Jump(f) => { self.seek(f); }
-            ChaseAction::Slew(_) => { /* rate trim applied by the caller's scheduler */ }
-            ChaseAction::Hold => {}
+            ChaseAction::Jump(f) => {
+                self.clock.set_rate_trim_ppm(0);
+                self.seek(f);
+            }
+            ChaseAction::Slew(scale) => {
+                // Convert the multiplier into ppm and apply it to the clock. The
+                // trim is what makes SLEW real: without it the chaser computes a
+                // correction that never reaches the transport.
+                let ppm = ((scale - 1.0) * 1_000_000.0).round() as i64;
+                self.clock.set_rate_trim_ppm(ppm);
+            }
+            ChaseAction::Hold => {
+                // Back in lock: drop any trim so playback runs at nominal rate.
+                if self.clock.rate_trim_ppm() != 0 { self.clock.set_rate_trim_ppm(0); }
+            }
         }
         let _ = now_ms;
         action

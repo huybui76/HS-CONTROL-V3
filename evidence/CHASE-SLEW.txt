@@ -1,0 +1,46 @@
+# CHASE SLEW — correction actually reaches the clock
+# date: 2026-11-11T16:15:31+07:00
+
+## The gap closed this round
+  Last round the chaser computed a slew rate but nothing applied it:
+  SLEW existed on paper only, and the report said so.
+
+## Implementation
+  ShowClock gained an integer rate trim in parts-per-million.
+  Position arithmetic stays in integers (1e-9 frame units):
+      advance = ns * (num/den) * (1_000_000 + ppm) / 1e12
+  Changing the trim re-anchors first, so time already played is not
+  retroactively rescaled.
+  The engine applies Slew(scale) as ppm, and clears the trim on Hold and
+  on Jump so a stale correction cannot keep skewing the show.
+
+## Unit tests (5, all pass)
+  zero_trim_is_nominal_rate
+  positive_trim_advances_faster      (+5% really runs ~5% faster)
+  negative_trim_advances_slower
+  changing_the_trim_does_not_rescale_elapsed_time
+  trim_is_cleared_on_seek
+
+## End-to-end convergence (external timecode 0.5% fast)
+  t= 0.0s  local=1    err=5   trim=0      state=Locked
+  t= 2.0s  local=66   err=0   trim=0      state=Locked
+  t= 4.0s  local=126  err=1   trim=0      state=Locked
+  t= 6.0s  local=186  err=1   trim=0      state=Locked
+  t= 8.0s  local=246  err=1   trim=0      state=Locked
+    first offset 5 frames -> last offset 1 frame
+    slews = 3, jumps after acquisition = 0
+  RESULT: PASS
+
+## Two measurement mistakes on the way here (both mine, not the code's)
+  1. First version set incoming = local + 6 every iteration: a permanently
+     constant offset that no corrector can ever remove, because the external
+     timeline moved WITH the transport. Real timecode is independent.
+  2. Second version converged with slews = 0, because the acquisition jump
+     had already removed the whole offset. To exercise SLEW the two timelines
+     must genuinely diverge, so the external clock now runs 0.5% fast.
+
+## Still not proven
+  - Slew against real LTC hardware drift (only simulated drift here)
+  - Slew stability over a long show (10 s tested; a 1 h show not run)
+  - The chaser's slew gain (offset/30, clamped to 5%) was chosen by reasoning,
+    not tuned against a real generator

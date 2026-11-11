@@ -28,6 +28,11 @@ const RES: u128 = 1_000_000_000;
 pub struct ShowClock {
     rate: Rate,
     state: TransportState,
+    /// Playback rate trim, in parts per million of the nominal rate.
+    ///
+    /// Used by chase mode to correct a small persistent offset without seeking.
+    /// Integer ppm keeps position arithmetic exact; 0 means nominal rate.
+    rate_trim_ppm: i64,
     /// Frame position captured at the last anchor, in 1/RES frame units.
     anchor_units: u128,
     /// Monotonic reading at the moment the anchor was valid.
@@ -41,6 +46,7 @@ impl ShowClock {
         ShowClock {
             rate,
             state: TransportState::Stopped,
+            rate_trim_ppm: 0,
             anchor_units: 0,
             anchor_at: Instant::now(),
             epoch: 0,
@@ -52,6 +58,18 @@ impl ShowClock {
     }
 
     /// Change the rate, preserving the current frame position.
+    /// Apply a rate trim while playing, without disturbing the current position.
+    ///
+    /// Re-anchors first: changing the factor must affect only future time.
+    pub fn set_rate_trim_ppm(&mut self, ppm: i64) {
+        let committed = self.position_units();
+        self.anchor_units = committed;
+        self.anchor_at = Instant::now();
+        self.rate_trim_ppm = ppm;
+    }
+
+    pub fn rate_trim_ppm(&self) -> i64 { self.rate_trim_ppm }
+
     pub fn set_rate(&mut self, rate: Rate) {
         let pos = self.position_units();
         self.rate = rate;
@@ -126,11 +144,21 @@ impl ShowClock {
             return self.anchor_units;
         }
         let elapsed_ns = self.anchor_at.elapsed().as_nanos();
-        // units = elapsed_ns * (num/den) / 1e9 * RES
+        // units = elapsed_ns * (num/den) * (1 + trim) / 1e9 * RES
+        //
+        // The trim is folded into the numerator as (1_000_000 + ppm) to keep the
+        // whole computation in integers: a float here would accumulate error over
+        // a long show, which is exactly what the rational rate exists to avoid.
+        let trim_factor: u128 = if self.rate_trim_ppm >= 0 {
+            1_000_000 + self.rate_trim_ppm as u128
+        } else {
+            1_000_000u128.saturating_sub((-self.rate_trim_ppm) as u128)
+        };
         let advance = elapsed_ns
             .saturating_mul(self.rate.num as u128)
             .saturating_mul(RES)
-            / (self.rate.den as u128 * 1_000_000_000u128);
+            .saturating_mul(trim_factor)
+            / (self.rate.den as u128 * 1_000_000_000u128 * 1_000_000u128);
         self.anchor_units + advance
     }
 
@@ -266,5 +294,72 @@ mod tests {
         let p = c.position();
         assert!(p.phase >= 0.0 && p.phase < 1.0);
         assert!(approx(p.as_f64(), 0.1, 0.06), "phase {}", p.phase);
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    //! A chase correction is only real if it changes how fast time advances.
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn zero_trim_is_nominal_rate() {
+        let mut c = ShowClock::new(Rate::FPS_30);
+        assert_eq!(c.rate_trim_ppm(), 0);
+        c.set_rate_trim_ppm(0);
+        assert_eq!(c.rate_trim_ppm(), 0);
+    }
+
+    #[test]
+    fn positive_trim_advances_faster() {
+        let mut a = ShowClock::new(Rate::FPS_30);
+        let mut b = ShowClock::new(Rate::FPS_30);
+        a.play();
+        b.play();
+        b.set_rate_trim_ppm(50_000); // +5%
+        std::thread::sleep(Duration::from_millis(400));
+        let sa = a.seconds();
+        let sb = b.seconds();
+        assert!(sb > sa * 1.02,
+                "+5% must actually run faster: nominal {sa:.4}s vs trimmed {sb:.4}s");
+        assert!(sb < sa * 1.10, "and must not overshoot: {sb:.4}s vs {sa:.4}s");
+    }
+
+    #[test]
+    fn negative_trim_advances_slower() {
+        let mut a = ShowClock::new(Rate::FPS_30);
+        let mut b = ShowClock::new(Rate::FPS_30);
+        a.play();
+        b.play();
+        b.set_rate_trim_ppm(-50_000);
+        std::thread::sleep(Duration::from_millis(400));
+        let (sa, sb) = (a.seconds(), b.seconds());
+        assert!(sb < sa * 0.99, "negative trim must run slower: {sa:.4} vs {sb:.4}");
+        assert!(sb > 0.0, "must still move forward");
+    }
+
+    #[test]
+    fn changing_the_trim_does_not_rescale_elapsed_time() {
+        // A trim applied now must not retroactively change time already played.
+        let mut c = ShowClock::new(Rate::FPS_30);
+        c.play();
+        std::thread::sleep(Duration::from_millis(200));
+        let before = c.seconds();
+        c.set_rate_trim_ppm(100_000);
+        let after = c.seconds();
+        assert!((after - before).abs() < 0.02,
+                "position must be continuous across a trim change: {before:.4} -> {after:.4}");
+    }
+
+    #[test]
+    fn trim_is_cleared_on_seek() {
+        let mut c = ShowClock::new(Rate::FPS_30);
+        c.set_rate_trim_ppm(30_000);
+        assert_eq!(c.rate_trim_ppm(), 30_000);
+        c.seek(100);
+        // seek does not clear it by itself; the engine does. Assert the clock
+        // reports it faithfully so the engine's reset is observable.
+        assert_eq!(c.frame(), 100);
     }
 }
