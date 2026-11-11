@@ -160,3 +160,12 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .insp .row2 button{flex:1;font-size:10px;padding:4px 0;border:1px solid var(--line);
   background:#1c2128;color:var(--fg);border-radius:4px;cursor:pointer}
 .insp .row2 button:disabled{opacity:.4;cursor:default}
+.ctxmenu{position:absolute;z-index:50;min-width:150px;background:#161b22;
+  border:1px solid var(--line);border-radius:6px;padding:4px;
+  box-shadow:0 8px 24px rgba(0,0,0,.55);display:flex;flex-direction:column}
+.ctxmenu button{text-align:left;font-size:11px;padding:5px 10px;border:0;
+  background:transparent;color:var(--fg);border-radius:4px;cursor:pointer}
+.ctxmenu button:hover:not(:disabled){background:#21262d}
+.ctxmenu button:disabled{color:var(--dim);cursor:default;opacity:.45}
+.ctxmenu button.danger{color:var(--red)}
+.ctxmenu .sep{height:1px;background:var(--line);margin:4px 2px}

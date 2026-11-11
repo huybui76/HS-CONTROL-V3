@@ -117,6 +117,14 @@ export const api = {
   setMode: (mode: 'safe' | 'live') => call<void>('set_output_mode', { mode }),
   addCue: (frame: number) => call<string>('add_cue', { frame }),
   removeCue: (id: string) => call<void>('remove_cue', { id }),
+  trimClip: (id: string, edge: 'left' | 'right', frame: number) =>
+    call<void>('trim_clip', { id, edge, frame }),
+  clipsCopy: (ids: string[]) => call<number>('clips_copy', { ids }),
+  clipsPaste: (frame: number) => call<string[]>('clips_paste', { frame }),
+  clipsCut: (ids: string[]) => call<number>('clips_cut', { ids }),
+  clipsDuplicate: (ids: string[]) => call<string[]>('clips_duplicate', { ids }),
+  clipsDelete: (ids: string[]) => call<void>('clips_delete', { ids }),
+  clipboardSize: () => call<number>('clipboard_size'),
   moveCueToFrame: (id: string, frame: number) => call<void>('move_cue_to_frame', { id, frame }),
   setCueField: (id: string, field: string, value: unknown) =>
     call<void>('set_cue_field', { id, field, value }),

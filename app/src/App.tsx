@@ -21,6 +21,7 @@ export default function App() {
   const [audioDiag, setAudioDiag] = useState<{ peak: number; blocks: number; voices: number; device: string } | null>(null);
   const [rates, setRates] = useState<import('./api').RateOption[]>([]);
   const [diag, setDiag] = useState<{ sent: number; held: number; epoch: number; uptime_s: number } | null>(null);
+  const [clipboardCount, setClipboardCount] = useState(0);
   const fps = useMemo(() => {
     const n = Number(snap.rate);
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
@@ -194,6 +195,50 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
+  // --- editing operations. Each one writes to the model through a command and
+  // then refetches, so the UI never holds its own idea of the document.
+  const doCopy = async () => {
+    if (!api.isTauri || selected.size === 0) return;
+    const n = await api.clipsCopy([...selected]);
+    setStatus(`copied ${n}`);
+    setClipboardCount(await api.clipboardSize());
+  };
+  const doCut = async () => {
+    if (!api.isTauri || selected.size === 0) return;
+    const n = await api.clipsCut([...selected]);
+    setStatus(`cut ${n}`);
+    setClipboardCount(await api.clipboardSize());
+    setSelected(new Set());
+    await refreshCues();
+  };
+  const doPaste = async () => {
+    if (!api.isTauri) return;
+    try {
+      const ids = await api.clipsPaste(snapRef.current.frame);
+      setStatus(`pasted ${ids.length}`);
+      setSelected(new Set(ids));
+      await refreshCues();
+    } catch (e) { setStatus(`paste failed: ${e}`); }
+  };
+  const doDuplicate = async () => {
+    if (!api.isTauri || selected.size === 0) return;
+    try {
+      const ids = await api.clipsDuplicate([...selected]);
+      setStatus(`duplicated ${ids.length}`);
+      setSelected(new Set(ids));
+      await refreshCues();
+    } catch (e) { setStatus(`duplicate failed: ${e}`); }
+  };
+  const doDelete = async () => {
+    if (!api.isTauri || selected.size === 0) return;
+    try {
+      await api.clipsDelete([...selected]);
+      setStatus(`deleted ${selected.size}`);
+      setSelected(new Set());
+      await refreshCues();
+    } catch (e) { setStatus(`delete failed: ${e}`); }
+  };
+
   const addCue = () => act(async () => {
     if (!api.isTauri) {
       setSnap((s) => {
@@ -216,6 +261,18 @@ export default function App() {
       else if (e.key === 'Home') { e.preventDefault(); seek(0); }
       else if (e.key === 'ArrowRight') { e.preventDefault(); nudge(e.shiftKey ? 5 : 1); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); nudge(e.shiftKey ? -5 : -1); }
+      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
+        e.preventDefault(); void doCopy();
+      }
+      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'x') {
+        e.preventDefault(); void doCut();
+      }
+      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') {
+        e.preventDefault(); void doPaste();
+      }
+      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
+        e.preventDefault(); void doDuplicate();
+      }
       else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (api.isTauri) { (e.shiftKey ? api.redo() : api.undo()).then(() => { setStatus('history'); refreshCues(); }); }
@@ -288,6 +345,20 @@ export default function App() {
           <Timeline
             cues={snap.cues} audio={audioClips} frame={snap.frame} fps={fps}
             selected={selected} onSelect={setSelected} onSeek={seek}
+            clipboardCount={clipboardCount}
+            onTrim={async (id, edge, frame) => {
+              if (!api.isTauri) return;
+              try { await api.trimClip(id, edge, frame); await refreshCues(); }
+              catch (e2) { setStatus(`trim failed: ${e2}`); }
+            }}
+            onContextAction={(a) => {
+              if (a === 'copy') void doCopy();
+              else if (a === 'paste') void doPaste();
+              else if (a === 'cut') void doCut();
+              else if (a === 'duplicate') void doDuplicate();
+              else if (a === 'delete') void doDelete();
+              else if (a === 'addCue') void addCue();
+            }}
             onMoveCue={(id, f) => { if (api.isTauri) api.moveCueToFrame(id, f); }}
           />
         </section>

@@ -22,6 +22,9 @@ interface Props {
   onSelect: (s: Set<string>) => void;
   onSeek: (frame: number) => void;
   onMoveCue: (id: string, frame: number) => void;
+  clipboardCount?: number;
+  onTrim?: (id: string, edge: 'left' | 'right', frame: number) => void;
+  onContextAction?: (action: 'addCue' | 'copy' | 'paste' | 'cut' | 'duplicate' | 'delete') => void;
 }
 
 const HEADER_W = 74;
@@ -33,7 +36,8 @@ const TRACKS: { id: string; label: string; kind: 'video' | 'audio' }[] = [
   { id: 'a1', label: 'A1', kind: 'audio' },
 ];
 
-export default function Timeline({ cues, audio = [], frame, fps, selected, onSelect, onSeek, onMoveCue }: Props) {
+export default function Timeline({ cues, audio = [], frame, fps, selected, onSelect, onSeek, onMoveCue,
+                                  clipboardCount = 0, onTrim, onContextAction }: Props) {
   const cv = useRef<HTMLCanvasElement | null>(null);
   const [pxPerFrame, setPxPerFrame] = useState(4);
   const [scrollFrames, setScrollFrames] = useState(0);
@@ -43,6 +47,10 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
   // Instrumentation for the waveform QA: how many times the peaks fetch ran, and
   // how long the last draw took. Proves zoom never re-decodes.
   const drawStats = useRef({ draws: 0, lastMs: 0, maxMs: 0, frames: [] as number[], lastAt: 0 });
+  // Trim state: which clip edge is being dragged, and from what frame.
+  const trim = useRef<{ id: string; edge: 'left' | 'right' } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; hasSel: boolean } | null>(null);
+  const TRIM_PX = 6;   // hit zone width at each clip edge, in pixels
   const [stats, setStats] = useState({ peakFetches: 0, lastDrawMs: 0, maxMs: 0, zoomEvents: 0, draws: 0, fps: 0 });
 
   const sorted = useRef<Cue[]>([]);
@@ -276,6 +284,11 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
             else setScrollFrames((s) => Math.max(0, s + e.deltaX / pxPerFrame));
           }
         }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+          setMenu({ x: e.clientX - r.left, y: e.clientY - r.top, hasSel: selected.size > 0 });
+        }}
         onPointerDown={(e) => {
           const x = e.nativeEvent.offsetX, y = e.nativeEvent.offsetY;
           if (y < RULER_H) { onSeek(Math.max(0, Math.round(fOf(x)))); return; }
@@ -284,6 +297,23 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
             const next = new Set(e.metaKey || e.shiftKey ? selected : []);
             next.add(c.id);
             onSelect(next);
+            // Edge zones start a trim instead of a move. Only audio clips can be
+            // trimmed: a cue is an instant event.
+            const left = xOf(c.trigger_frame);
+            const right = left + Math.max(2, 90 * pxPerFrame); // cue bar is fixed-width
+            const a = audio.find((k) => k.id === c.id);
+            if (a && onTrim) {
+              if (Math.abs(x - left) <= TRIM_PX) {
+                trim.current = { id: c.id, edge: 'left' };
+                (e.target as HTMLElement).setPointerCapture(e.pointerId);
+                return;
+              }
+              if (Math.abs(x - right) <= TRIM_PX) {
+                trim.current = { id: c.id, edge: 'right' };
+                (e.target as HTMLElement).setPointerCapture(e.pointerId);
+                return;
+              }
+            }
             drag.current = { id: c.id, startX: x, startFrame: c.trigger_frame };
             (e.target as HTMLElement).setPointerCapture(e.pointerId);
           } else {
@@ -292,6 +322,12 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
           }
         }}
         onPointerMove={(e) => {
+          const t = trim.current;
+          if (t && onTrim) {
+            const f = Math.max(0, Math.round(fOf(e.nativeEvent.offsetX)));
+            onTrim(t.id, t.edge, f);
+            return;
+          }
           const d = drag.current;
           if (!d) return;
           const delta = Math.round((e.nativeEvent.offsetX - d.startX) / pxPerFrame);
@@ -299,8 +335,28 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
             onMoveCue(d.id, Math.max(0, d.startFrame + delta));
           }
         }}
-        onPointerUp={() => { drag.current = null; }}
+        onPointerUp={() => { drag.current = null; trim.current = null; }}
       />
+      {menu && (
+        <div className="ctxmenu" style={{ left: menu.x + 8, top: menu.y + 8 }}
+             data-testid="timeline-menu"
+             onMouseLeave={() => setMenu(null)}>
+          <button data-testid="menu-add-cue"
+                  onClick={() => { onContextAction?.('addCue'); setMenu(null); }}>Add Cue</button>
+          <div className="sep" />
+          <button data-testid="menu-copy" disabled={!menu.hasSel}
+                  onClick={() => { onContextAction?.('copy'); setMenu(null); }}>Copy</button>
+          <button data-testid="menu-cut" disabled={!menu.hasSel}
+                  onClick={() => { onContextAction?.('cut'); setMenu(null); }}>Cut</button>
+          <button data-testid="menu-paste" disabled={clipboardCount === 0}
+                  onClick={() => { onContextAction?.('paste'); setMenu(null); }}>Paste</button>
+          <button data-testid="menu-duplicate" disabled={!menu.hasSel}
+                  onClick={() => { onContextAction?.('duplicate'); setMenu(null); }}>Duplicate</button>
+          <div className="sep" />
+          <button data-testid="menu-delete" disabled={!menu.hasSel} className="danger"
+                  onClick={() => { onContextAction?.('delete'); setMenu(null); }}>Delete</button>
+        </div>
+      )}
     </div>
   );
 }

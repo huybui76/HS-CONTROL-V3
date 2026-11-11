@@ -80,6 +80,9 @@ pub struct Inner {
     pub package: Option<std::path::PathBuf>,
     /// Cached waveform pyramids for the UI, keyed by media id.
     pub pyramids: std::collections::HashMap<String, PeakPyramid>,
+    /// Timeline clipboard. Lives here, not in the UI, so it survives re-renders
+    /// and so a paste is an ordinary document edit covered by undo.
+    pub clipboard: showcore::edit::Clipboard,
     /// Running LTC capture, if the operator started one.
     pub ltc_capture: Option<showcore::ltc_capture::LtcCapture>,
     /// True when incoming timecode is allowed to drive the transport.
@@ -534,6 +537,90 @@ fn mini_set_pinned(app: tauri::AppHandle, pinned: bool) {
 /// The exit veto in `run()` refuses to exit while the project is dirty, so this
 /// must clear the flag first — otherwise "Close anyway" would veto itself and
 /// the app could never be quit.
+/// Trim one edge of a clip. Model operation, then engine resync.
+#[tauri::command]
+fn trim_clip(st: State<AppState>, id: String, edge: String, frame: u64) -> Result<(), String> {
+    let mut g = st.lock();
+    let fps = g.project.rate.as_f64();
+    let e = if edge == "left" { showcore::edit::Edge::Left } else { showcore::edit::Edge::Right };
+    let res = showcore::edit::trim_clip(&g.project, &id, e, frame, fps)
+        .map_err(|e| e.to_string())?;
+    edit(&mut g, |p| {
+        p.clips.insert(id.clone(), res.clip.clone());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Copy the given clips into the app clipboard.
+#[tauri::command]
+fn clips_copy(st: State<AppState>, ids: Vec<String>) -> Result<usize, String> {
+    let mut g = st.lock();
+    let cb = showcore::edit::Clipboard::capture(&g.project, &ids)
+        .map_err(|e| e.to_string())?;
+    let n = cb.clips.len();
+    g.clipboard = cb;
+    Ok(n)
+}
+
+/// Paste the clipboard at `frame`, keeping relative spacing.
+#[tauri::command]
+fn clips_paste(st: State<AppState>, frame: u64) -> Result<Vec<String>, String> {
+    let mut g = st.lock();
+    let cb = g.clipboard.clone();
+    let r = showcore::edit::paste_clips(&g.project, &cb, frame).map_err(|e| e.to_string())?;
+    let ids = r.ids.clone();
+    edit(&mut g, |p| {
+        for c in &r.clips { p.clips.insert(c.id.clone(), c.clone()); }
+        Ok(())
+    })?;
+    Ok(ids)
+}
+
+/// Cut: copy then remove.
+#[tauri::command]
+fn clips_cut(st: State<AppState>, ids: Vec<String>) -> Result<usize, String> {
+    let mut g = st.lock();
+    let cb = showcore::edit::Clipboard::capture(&g.project, &ids).map_err(|e| e.to_string())?;
+    let n = cb.clips.len();
+    g.clipboard = cb;
+    edit(&mut g, |p| {
+        showcore::edit::cut_clips(p, &ids).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    Ok(n)
+}
+
+/// Duplicate in place, immediately after the original block.
+#[tauri::command]
+fn clips_duplicate(st: State<AppState>, ids: Vec<String>) -> Result<Vec<String>, String> {
+    let mut g = st.lock();
+    let r = showcore::edit::duplicate_clips(&g.project, &ids).map_err(|e| e.to_string())?;
+    let out = r.ids.clone();
+    edit(&mut g, |p| {
+        for c in &r.clips { p.clips.insert(c.id.clone(), c.clone()); }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Delete clips (used by the context menu and the Delete key).
+#[tauri::command]
+fn clips_delete(st: State<AppState>, ids: Vec<String>) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| {
+        showcore::edit::cut_clips(p, &ids).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// How many clips the clipboard holds, so the UI can enable/disable Paste.
+#[tauri::command]
+fn clipboard_size(st: State<AppState>) -> usize {
+    st.lock().clipboard.clips.len()
+}
+
 /// List audio input devices. Never call this on the show thread.
 #[tauri::command]
 async fn ltc_devices() -> Result<serde_json::Value, String> {
@@ -1110,7 +1197,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {
@@ -1133,6 +1220,7 @@ pub fn run() {
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
+            trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
         .build(tauri::generate_context!())
