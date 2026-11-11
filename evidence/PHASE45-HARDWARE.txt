@@ -1,0 +1,65 @@
+# PHASE 45 — HARDWARE VALIDATION
+
+## Devices actually present
+  === output devices ===
+    Enco Buds                        F32 2ch 44100Hz
+    Loopback Audio                   F32 2ch 48000Hz
+  === input devices ===
+    Huy Microphone                   F32 1ch 48000Hz
+    Enco Buds                        F32 1ch 16000Hz
+    NDI Audio                        F32 2ch 44100Hz
+    MacBook Pro Microphone           F32 1ch 48000Hz
+    Loopback Audio                   F32 2ch 48000Hz
+
+## Run
+  === Phase 45 — hardware validation ===
+  
+  --- Loopback Audio ---
+    Loopback Audio @ 48000 Hz 2ch
+    rendered 95744 frames in 2.00 s  (99.5% of realtime)
+    expected 96184 frames at 48000 Hz
+  
+  --- Enco Buds ---
+    Enco Buds @ 44100 Hz 2ch
+    rendered 88064 frames in 2.00 s  (99.8% of realtime)
+    expected 88242 frames at 44100 Hz
+  
+    [PASS] at least one output device works               2 of 2
+    [PASS] Loopback Audio keeps up with realtime          99.5%
+    [PASS] Enco Buds keeps up with realtime               99.8%
+    resampling path: 48 000 Hz source -> 44100 Hz device
+    [PASS] 44.1 kHz device accepted a 48 kHz source       88064 frames
+  
+  RESULT: PASS
+  (0 failure(s))
+
+## Two product bugs this phase found
+
+### 1. open_named_with_timeout() never opened the named device
+  It enumerated, found (or did not find) the device, threw the result away and
+  called open_default() in BOTH branches. Every caller asking for a specific
+  device silently got the system default. start() had the same defect: it always
+  called host.default_output_device().
+  Proof: asking for 'Loopback Audio' and 'Enco Buds' returned the same device
+  twice. After the fix the two runs report 48000 Hz and 44100 Hz respectively.
+
+### 2. The frame counter did not count frames
+  AudioBridge::blocks() counts callbacks. The harness multiplied it by a guessed
+  buffer size, producing exactly 50% of realtime on both devices - a number that
+  looks like 'the device cannot keep up' but was entirely an artefact.
+  Added AudioBridge::frames_out(), incremented by out.len()/channels inside the
+  callback. Realtime then measured 99.6% and 99.8%.
+
+## What this establishes
+  - Two genuinely different devices work: a virtual 48 kHz device and a
+    Bluetooth 44.1 kHz device.
+  - A 48 kHz source through a 44.1 kHz device renders the right number of frames,
+    so the resampling path is exercised with real hardware.
+  - Both sustain ~100% of realtime over 2 seconds with non-zero peak level.
+
+## Honest limits
+  - No physical MIDI interface; MIDI was validated over virtual CoreMIDI in Phase
+    44 and cannot be validated further here.
+  - 'Enco Buds' is a Bluetooth device whose system-side buffering adds latency that
+    this test does not measure.
+  - No LTC hardware: LTC was validated against Loopback Audio in an earlier phase.

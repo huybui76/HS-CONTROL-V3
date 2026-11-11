@@ -23,6 +23,9 @@ pub struct CpalBackend {
     frames: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+    /// Device name requested by the caller, if any. `start()` reopens by this name;
+    /// without it every named request silently fell back to the default device.
+    wanted_name: Option<String>,
 }
 
 impl CpalBackend {
@@ -50,6 +53,7 @@ impl CpalBackend {
             frames: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(false)),
             last_error: Arc::new(Mutex::new(None)),
+            wanted_name: None,
         })
     }
 
@@ -63,22 +67,40 @@ impl CpalBackend {
         let want = wanted.to_string();
         std::thread::spawn(move || {
             let host = cpal::default_host();
-            let mut found = None;
+            let mut chosen: Option<BackendInfo> = None;
             if let Ok(list) = host.output_devices() {
                 for d in list {
                     if d.name().map(|n| n == want).unwrap_or(false) {
-                        found = Some(d);
+                        if let Ok(cfg) = d.default_output_config() {
+                            let buffer_frames = match cfg.buffer_size() {
+                                cpal::SupportedBufferSize::Range { min, .. } => (*min).max(256),
+                                cpal::SupportedBufferSize::Unknown => 512,
+                            };
+                            chosen = Some(BackendInfo {
+                                name: want.clone(),
+                                sample_rate: cfg.sample_rate().0,
+                                channels: cfg.channels(),
+                                buffer_frames,
+                            });
+                        }
                         break;
                     }
                 }
             }
-            let _ = tx.send(found.is_some());
-            // device intentionally dropped here; reopening by name below keeps
-            // this probe side-effect free.
+            let _ = tx.send(chosen);
         });
         match rx.recv_timeout(timeout) {
-            Ok(true) => Self::open_default(),
-            Ok(false) | Err(_) => Self::open_default(),
+            Ok(Some(info)) => Ok(CpalBackend {
+                info,
+                thread: None,
+                stop_tx: None,
+                frames: Arc::new(AtomicU64::new(0)),
+                running: Arc::new(AtomicBool::new(false)),
+                last_error: Arc::new(Mutex::new(None)),
+                wanted_name: Some(wanted.to_string()),
+            }),
+            // named device genuinely absent (or enumeration hung): use the default
+            _ => Self::open_default(),
         }
     }
 
@@ -93,6 +115,7 @@ impl AudioBackend for CpalBackend {
         let frames = self.frames.clone();
         let running = self.running.clone();
         let err_slot = self.last_error.clone();
+        let self_wanted = self.wanted_name.clone();
         let info_slot = Arc::new(Mutex::new(self.info.clone()));
         let info_out = info_slot.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
@@ -103,7 +126,14 @@ impl AudioBackend for CpalBackend {
             .name("audio-device".into())
             .spawn(move || {
                 let host = cpal::default_host();
-                let Some(device) = host.default_output_device() else {
+                let want = self_wanted.clone();
+                let device = match &want {
+                    Some(n) => host.output_devices().ok().and_then(|mut list| {
+                        list.find(|d| d.name().map(|x| &x == n).unwrap_or(false))
+                    }).or_else(|| host.default_output_device()),
+                    None => host.default_output_device(),
+                };
+                let Some(device) = device else {
                     let _ = ready_tx.send(Err("no default output device".into()));
                     return;
                 };

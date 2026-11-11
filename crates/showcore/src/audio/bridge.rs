@@ -39,6 +39,7 @@ pub struct AudioBridge {
     stale_renders: Arc<AtomicU64>,
     /// Total blocks rendered by the device (0 means the callback never ran).
     blocks: Arc<AtomicU64>,
+    frames_out: Arc<AtomicU64>,
 }
 
 impl AudioBridge {
@@ -49,6 +50,7 @@ impl AudioBridge {
             peak_milli: Arc::new(AtomicU64::new(0)),
             stale_renders: Arc::new(AtomicU64::new(0)),
             blocks: Arc::new(AtomicU64::new(0)),
+            frames_out: Arc::new(AtomicU64::new(0)),
             gaps: Arc::new(AtomicU64::new(0)),
             max_advance_milli: Arc::new(AtomicU64::new(0)),
             callbacks: Arc::new(AtomicU64::new(0)),
@@ -86,6 +88,8 @@ impl AudioBridge {
     pub fn max_callback_interval_ms(&self) -> f64 { self.max_advance_milli.load(Ordering::Relaxed) as f64 / 1000.0 }
     pub fn callbacks(&self) -> u64 { self.callbacks.load(Ordering::Relaxed) }
     pub fn blocks(&self) -> u64 { self.blocks.load(Ordering::Relaxed) }
+    /// Frames the device callback actually produced. Use this, not blocks x a guess.
+    pub fn frames_out(&self) -> u64 { self.frames_out.load(Ordering::Relaxed) }
 
     /// Build the sink handed to a backend.
     pub fn sink<M: MixerHandle>(&self, mixer: M) -> BridgeSink<M> {
@@ -101,6 +105,7 @@ impl Clone for AudioBridge {
             peak_milli: self.peak_milli.clone(),
             stale_renders: self.stale_renders.clone(),
             blocks: self.blocks.clone(),
+            frames_out: self.frames_out.clone(),
             gaps: self.gaps.clone(),
             max_advance_milli: self.max_advance_milli.clone(),
             callbacks: self.callbacks.clone(),
@@ -186,6 +191,8 @@ impl<M: MixerHandle> AudioSink for BridgeSink<M> {
             self.bridge.underruns.fetch_add(1, Ordering::Relaxed);
         }
         self.bridge.blocks.fetch_add(1, Ordering::Relaxed);
+        self.bridge.frames_out.fetch_add(out.len() as u64 / channels.max(1) as u64,
+                                         Ordering::Relaxed);
         // publish peak for the meters
         let mut peak = 0.0f32;
         for &s in out.iter() { if s.abs() > peak { peak = s.abs(); } }
