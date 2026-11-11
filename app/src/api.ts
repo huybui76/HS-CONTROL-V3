@@ -150,6 +150,9 @@ export const api = {
     call<{ device: string; sample_rate: number; channels: number }>('ltc_start', { device, chase }),
   ltcStop: () => call<void>('ltc_stop'),
   ltcSetChase: (enabled: boolean) => call<void>('ltc_set_chase', { enabled }),
+  ltcSetDevice: (device: string) => call<void>('ltc_set_device', { device }),
+  ltcConfig: () => call<{ device: string; chase: boolean; jump_threshold: number;
+                          lock_threshold: number; max_slew: number }>('ltc_config'),
   ltcStatus: () => call<LtcStatus>('ltc_status'),
   canUndo: () => call<{ undo: boolean; redo: boolean; depth: number }>('can_undo'),
   undo: () => call<boolean>('undo'),

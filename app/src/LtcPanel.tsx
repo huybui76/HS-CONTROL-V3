@@ -8,6 +8,8 @@ export default function LtcPanel() {
   const [pick, setPick] = useState('');
   const [st, setSt] = useState<LtcStatus | null>(null);
   const [err, setErr] = useState('');
+  // true when the show file says chase should be armed on this device
+  const [chaseArmed, setChaseArmed] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!api.isTauri) return;
@@ -18,12 +20,21 @@ export default function LtcPanel() {
     if (!api.isTauri) return;
     let cancelled = false;
     let tries = 0;
+    let saved = '';
     const load = async () => {
       try {
+        const cfg = await api.ltcConfig();
+        saved = cfg.device;
+        if (cfg.chase) setChaseArmed(true);
         const d = await api.ltcDevices();
         if (cancelled) return;
         setDevices(d);
-        if (d.length) { if (!pick) setPick(d[0].name); return; }
+        if (d.length) {
+          // prefer the device saved with the show, then the first available
+          const match = d.find((x) => x.name === saved) ?? d[0];
+          setPick((cur) => cur || match.name);
+          return;
+        }
       } catch (e) { setErr(`device list: ${e}`); }
       if (tries++ < 10 && !cancelled) setTimeout(load, 400);
     };
@@ -52,7 +63,11 @@ export default function LtcPanel() {
       </h3>
 
       <label>INPUT DEVICE</label>
-      <select data-testid="ltc-device" value={pick} onChange={(e) => setPick(e.target.value)}>
+      <select data-testid="ltc-device" value={pick}
+              onChange={async (e) => {
+                setPick(e.target.value);
+                if (api.isTauri) await api.ltcSetDevice(e.target.value);
+              }}>
         {devices.length === 0 && <option value="">(no input devices)</option>}
         {devices.map((d) => (
           <option key={d.name} value={d.name}>
@@ -72,6 +87,11 @@ export default function LtcPanel() {
         {st?.timecode ?? '--:--:--:--'}
       </div>
 
+      {chaseArmed && !running && (
+        <div className="msg warn" data-testid="ltc-armed">
+          this show has chase armed — press Start to listen
+        </div>
+      )}
       <label className="chk">
         <input type="checkbox" data-testid="ltc-chase" checked={st?.chase ?? false}
                disabled={!running}

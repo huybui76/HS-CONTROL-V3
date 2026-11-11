@@ -1,0 +1,36 @@
+# LTC CONFIGURATION PERSISTED IN THE SHOW FILE
+# date: 2026-11-11T16:34:46+07:00
+
+## What was missing
+  The LTC panel remembered nothing. Reopening a show lost the device choice and
+  the chase setting, and no thresholds could be tuned per show.
+
+## Added to the project model
+  Project.ltc : LtcConfig { device, chase, jump_threshold, lock_threshold, max_slew }
+  All fields serde(default), so older files load without migration.
+
+## Safety rule preserved
+  Opening a show NEVER starts a listener or arms chase by itself. Same rule as
+  osc_inputs. When a file has chase armed but capture is not running, the panel
+  shows 'this show has chase armed - press Start to listen'.
+
+## Verified in the running app
+  select device in the dropdown -> saved
+  Start capture                 -> chase checkbox becomes enabled
+  enable chase                  -> checkbox v=1
+  Save                          -> saved manifest contains:
+    {"chase": true, "device": "Loopback Audio", "jump_threshold": 12.0,
+     "lock_threshold": 1.5, "max_slew": 0.05}
+
+## Unit tests (4)
+  default_config_is_safe          chase=false, device empty
+  config_survives_json_round_trip
+  an_old_project_without_ltc_still_loads   (backward compatibility)
+  a_partial_ltc_block_fills_in_defaults    (forward compatibility)
+
+## Not verified
+  - Reopening the saved file in the app and seeing the device preselected
+    (the restore path exists but was not driven end to end)
+  - The chase checkbox is disabled until capture starts, so the persisted value
+    can only be changed while a device is open. That is deliberate but means
+    arming chase for a future run requires starting capture first.

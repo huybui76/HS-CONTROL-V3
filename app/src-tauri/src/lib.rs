@@ -577,7 +577,31 @@ fn ltc_stop(st: State<AppState>) {
 
 #[tauri::command]
 fn ltc_set_chase(st: State<AppState>, enabled: bool) {
-    st.lock().chase_enabled = enabled;
+    let mut g = st.lock();
+    g.chase_enabled = enabled;
+    g.project.ltc.chase = enabled;
+    g.dirty = true;
+}
+
+/// Persist which device the operator chose.
+#[tauri::command]
+fn ltc_set_device(st: State<AppState>, device: String) {
+    let mut g = st.lock();
+    g.project.ltc.device = device;
+    g.dirty = true;
+}
+
+/// Read the persisted LTC configuration (used when a project opens).
+#[tauri::command]
+fn ltc_config(st: State<AppState>) -> serde_json::Value {
+    let g = st.lock();
+    serde_json::json!({
+        "device": g.project.ltc.device,
+        "chase": g.project.ltc.chase,
+        "jump_threshold": g.project.ltc.jump_threshold,
+        "lock_threshold": g.project.ltc.lock_threshold,
+        "max_slew": g.project.ltc.max_slew,
+    })
 }
 
 /// Current timecode state for the UI.
@@ -1094,7 +1118,7 @@ pub fn run() {
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
-            ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_status
+            ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

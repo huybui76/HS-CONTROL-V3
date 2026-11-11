@@ -62,6 +62,44 @@ impl OscInput {
     }
 }
 
+/// Timecode input settings, stored with the show.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LtcConfig {
+    /// Input device name substring; empty means the system default input.
+    #[serde(default)]
+    pub device: String,
+    /// Whether incoming timecode is allowed to move the transport.
+    /// Defaults to false: opening a show must not arm chase by itself.
+    #[serde(default)]
+    pub chase: bool,
+    /// Offset (frames) above which chase jumps instead of slewing.
+    #[serde(default = "default_jump")]
+    pub jump_threshold: f64,
+    /// Offset (frames) inside which chase does nothing.
+    #[serde(default = "default_lock")]
+    pub lock_threshold: f64,
+    /// Maximum rate deviation while slewing.
+    #[serde(default = "default_slew")]
+    pub max_slew: f64,
+}
+
+fn default_jump() -> f64 { 12.0 }
+fn default_lock() -> f64 { 1.5 }
+fn default_slew() -> f64 { 0.05 }
+
+impl Default for LtcConfig {
+    fn default() -> Self {
+        LtcConfig {
+            device: String::new(),
+            chase: false,
+            jump_threshold: default_jump(),
+            lock_threshold: default_lock(),
+            max_slew: default_slew(),
+        }
+    }
+}
+
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub schema_version: u32,
@@ -86,6 +124,10 @@ pub struct Project {
     pub osc_outputs: Vec<OscTarget>,
     #[serde(default)]
     pub osc_inputs: Vec<OscInput>,
+    /// Timecode input configuration. Present in the file but never auto-started:
+    /// opening a show must not begin listening to an audio device.
+    #[serde(default)]
+    pub ltc: LtcConfig,
     /// Unknown fields preserved verbatim for forward compatibility.
     #[serde(flatten, default)]
     pub unknown: BTreeMap<String, serde_json::Value>,
@@ -106,6 +148,7 @@ impl Project {
             clips: BTreeMap::new(),
             media: Vec::new(),
             osc_outputs: vec![OscTarget::new("out1", "OSC Out 1", "127.0.0.1", 7001)],
+            ltc: LtcConfig::default(),
             osc_inputs: vec![OscInput::new("in1", "OSC In 1", 7000)],
             unknown: BTreeMap::new(),
         }
@@ -319,5 +362,55 @@ mod tests {
         let j = serde_json::to_string(&p).unwrap();
         let back: Project = serde_json::from_str(&j).unwrap();
         assert_eq!(back.unknown.get("futureField").unwrap()["a"], 1);
+    }
+}
+
+#[cfg(test)]
+mod ltc_config_tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_safe() {
+        let c = LtcConfig::default();
+        assert!(!c.chase, "chase must never be armed by default");
+        assert!(c.device.is_empty(), "no device is preselected");
+        assert_eq!(c.jump_threshold, 12.0);
+        assert_eq!(c.lock_threshold, 1.5);
+        assert_eq!(c.max_slew, 0.05);
+    }
+
+    #[test]
+    fn config_survives_json_round_trip() {
+        let mut p = Project::new("ltc");
+        p.ltc = LtcConfig {
+            device: "Loopback Audio".into(),
+            chase: true,
+            jump_threshold: 20.0,
+            lock_threshold: 2.5,
+            max_slew: 0.02,
+        };
+        let j = serde_json::to_string(&p).unwrap();
+        let back: Project = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.ltc, p.ltc, "LTC settings must persist with the show");
+    }
+
+    #[test]
+    fn an_old_project_without_ltc_still_loads() {
+        // Forward/backward compatibility: files written before LTC existed must
+        // still open, with safe defaults.
+        let mut v = serde_json::to_value(Project::new("old")).unwrap();
+        v.as_object_mut().unwrap().remove("ltc");
+        let p: Project = serde_json::from_value(v).expect("old project must load");
+        assert!(!p.ltc.chase);
+        assert!(p.ltc.device.is_empty());
+    }
+
+    #[test]
+    fn a_partial_ltc_block_fills_in_defaults() {
+        let mut v = serde_json::to_value(Project::new("partial")).unwrap();
+        v["ltc"] = serde_json::json!({ "chase": true });
+        let p: Project = serde_json::from_value(v).unwrap();
+        assert!(p.ltc.chase);
+        assert_eq!(p.ltc.jump_threshold, 12.0, "missing fields take defaults");
     }
 }
