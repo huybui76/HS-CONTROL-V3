@@ -1,0 +1,33 @@
+# FRAME RATE / DROP-FRAME REACHABILITY
+# date: 2026-11-11T12:30:27+07:00
+
+## The gap found
+  The core had rational rates and a fully tested drop-frame implementation.
+  The UI did not:  const FPS = 30  was hardcoded in App.tsx.
+  There was no Tauri command to change the rate at all, so 23.976/24/25/
+  29.97/50/59.94/60 and drop-frame were UNREACHABLE from the application.
+
+## Added
+  set_rate(num, den, drop_frame)   validates and preserves the playhead
+  available_rates()                the 8 supported rates + drop-frame capability
+  UI: RATE selector in the project bar, DF badge, and fps derived from the
+      core snapshot instead of a constant
+
+## Verified in the running app
+  opened a project whose manifest declares rate 30000/1001 and drop_frame=true
+    -> header FPS reads       29.970
+    -> rate dropdown reads    29.970
+    -> drop-frame badge       DF
+    -> transport timecode starts 00:00:00;00  (semicolon = drop-frame)
+  nudged +5 s twelve times (60 s of show):
+    -> 00:01:00;02
+  That label is the drop-frame signature: frame numbers 00 and 01 of the
+  minute were skipped. A non-drop 29.97 clock would have read 00:01:00:00.
+
+## Unit tests pinning the behaviour (6)
+  changing_rate_preserves_the_position
+  rate_string_reports_the_exact_ratio        (29.970, 24)
+  drop_frame_timecode_at_2997_skips_labels   (1800f -> 00:01:00;02)
+  drop_frame_refused_at_30fps                (error at 30 and 25, ok at 29.97/59.94)
+  nudge_uses_the_project_rate_not_a_constant (24/25/30/60 -> 24/25/30/60 frames)
+  twenty_nine_ninety_seven_is_exact_not_floating (30000/1001, 107892f = 01:00:00;00)

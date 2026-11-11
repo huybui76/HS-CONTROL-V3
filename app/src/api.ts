@@ -38,6 +38,10 @@ export type OscArgValue =
   | { type: 'string'; value: string }
   | { type: 'bool'; value: boolean };
 
+export interface RateOption {
+  num: number; den: number; label: string; drop_frame_capable: boolean;
+}
+
 export interface ProjectStatus {
   package: string | null;
   dirty: boolean;
@@ -124,6 +128,9 @@ export const api = {
   recoveryAvailable: () => call<boolean>('recovery_available'),
   recoverFromAutosave: () => call<void>('recover_from_autosave'),
   quitNow: () => call<void>('quit_now'),
+  setRate: (num: number, den: number, dropFrame: boolean) =>
+    call<void>('set_rate', { num, den, dropFrame }),
+  availableRates: () => call<RateOption[]>('available_rates'),
   save: (path: string) => call<void>('save_project', { path }),
   load: (path: string) => call<void>('load_project', { path }),
 };

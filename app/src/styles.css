@@ -120,3 +120,9 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   letter-spacing:0;color:var(--fg);font-weight:400}
 .insp .chk input{width:auto}
 .msg.warn{color:var(--amber);font-size:10px;margin-top:8px}
+.projbar .sep{width:1px;height:16px;background:var(--line);margin:0 4px}
+.projbar .rate{font-size:9px;letter-spacing:1px;color:var(--dim);font-weight:600}
+.projbar select{font-size:11px;background:#0d1117;border:1px solid var(--line);
+  color:var(--fg);border-radius:4px;padding:3px 6px}
+.projbar .df{color:var(--amber);font-size:10px;font-weight:700;letter-spacing:.5px}
+.projbar .perr{color:var(--red);font-size:10px;margin-left:6px}

@@ -6,7 +6,8 @@ import OscPanel from './OscPanel';
 import ProjectBar from './ProjectBar';
 import Inspector from './Inspector';
 
-const FPS = 30;
+// Fallback only: the authoritative rate comes from the core snapshot.
+const DEFAULT_FPS = 30;
 
 export default function App() {
   const [snap, setSnap] = useState<Snapshot>(() => makeMock());
@@ -16,6 +17,11 @@ export default function App() {
   const [audioClips, setAudioClips] = useState<AudioClip[]>([]);
   const [level, setLevel] = useState(0);
   const [audioDiag, setAudioDiag] = useState<{ peak: number; blocks: number; voices: number; device: string } | null>(null);
+  const [rates, setRates] = useState<import('./api').RateOption[]>([]);
+  const fps = useMemo(() => {
+    const n = Number(snap.rate);
+    return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
+  }, [snap.rate]);
   const snapRef = useRef(snap);
   const peakFetchCount = useRef(0);
   snapRef.current = snap;
@@ -27,7 +33,7 @@ export default function App() {
       if (!api.isTauri) {
         // advance the mock so the UI is exercised in a browser too
         setSnap((s) => s.state === 'playing'
-          ? { ...s, frame: s.frame + 1, timecode: tc(s.frame + 1) }
+          ? { ...s, frame: s.frame + 1, timecode: tc(s.frame + 1, fps) }
           : s);
         return;
       }
@@ -73,13 +79,13 @@ export default function App() {
   }, 'stop');
 
   const seek = (frame: number) => act(async () => {
-    if (!api.isTauri) { setSnap((s) => ({ ...s, frame, timecode: tc(frame) })); return; }
+    if (!api.isTauri) { setSnap((s) => ({ ...s, frame, timecode: tc(frame, fps) })); return; }
     await api.seek(frame);
   }, 'seek');
 
   const nudge = (secs: number) => act(async () => {
     if (!api.isTauri) {
-      setSnap((s) => { const f = Math.max(0, s.frame + secs * FPS); return { ...s, frame: f, timecode: tc(f) }; });
+      setSnap((s) => { const f = Math.max(0, s.frame + secs * fps); return { ...s, frame: f, timecode: tc(f, fps) }; });
       return;
     }
     await api.nudge(secs);
@@ -118,6 +124,11 @@ export default function App() {
       }]);
       setStatus(`placed ${clipId} (${peaks.length} peak bins)`);
     } catch (e) { setStatus(`place failed: ${e}`); }
+  }, []);
+
+  useEffect(() => {
+    if (!api.isTauri) return;
+    api.availableRates().then(setRates).catch(() => {});
   }, []);
 
   // audio level meter
@@ -217,13 +228,13 @@ export default function App() {
       <div className="main">
         <section className="tlwrap">
           <Timeline
-            cues={snap.cues} audio={audioClips} frame={snap.frame} fps={FPS}
+            cues={snap.cues} audio={audioClips} frame={snap.frame} fps={fps}
             selected={selected} onSelect={setSelected} onSeek={seek}
             onMoveCue={(id, f) => { if (api.isTauri) api.moveCueToFrame(id, f); }}
           />
         </section>
         <aside className="inspector">
-          <MediaLibrary onPlace={placeAudio} frame={snap.frame} fps={FPS} />
+          <MediaLibrary onPlace={placeAudio} frame={snap.frame} fps={fps} />
           <h3>AUDIO</h3>
           <div className="meter" data-testid="level">
             <div className="fill" style={{ width: `${Math.min(100, level * 100)}%` }} />
@@ -264,9 +275,12 @@ export default function App() {
   );
 }
 
-function tc(frame: number): string {
+// Local timecode for optimistic UI updates only; the core is authoritative and
+// applies the rational rate and drop-frame rules.
+function tc(frame: number, fps: number): string {
+  const nominal = Math.max(1, Math.round(fps));
   const f = Math.max(0, Math.floor(frame));
-  const s = Math.floor(f / FPS);
+  const s = Math.floor(f / nominal);
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(Math.floor(s / 3600) % 100)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}:${pad(f % FPS)}`;
+  return `${pad(Math.floor(s / 3600) % 100)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}:${pad(f % nominal)}`;
 }

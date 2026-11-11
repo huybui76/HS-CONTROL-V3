@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, type ProjectStatus } from './api';
+import { api, type ProjectStatus, type RateOption } from './api';
 
 // Project lifecycle: New / Open / Save / Save As, plus a visible dirty marker and
 // an explicit unsaved-changes guard. The reference app blocks on a modal at quit;
@@ -8,6 +8,8 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
   const [st, setSt] = useState<ProjectStatus | null>(null);
   const [msg, setMsg] = useState('');
   const [recover, setRecover] = useState(false);
+  const [rates, setRates] = useState<RateOption[]>([]);
+  const [rateErr, setRateErr] = useState('');
   // A promise-backed modal. window.confirm() does not block inside a Tauri
   // webview (it resolves immediately), which made the quit guard auto-confirm.
   const [ask, setAsk] = useState<{ text: string; resolve: (ok: boolean) => void } | null>(null);
@@ -22,6 +24,7 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
     try {
       setSt(await api.projectStatus());
       setRecover(await api.recoveryAvailable());
+      if (rates.length === 0) setRates(await api.availableRates());
     } catch { /* core not ready */ }
   }, []);
 
@@ -95,6 +98,22 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
     } catch (e) { setMsg(`save failed: ${e}`); }
   };
 
+  const changeRate = async (label: string) => {
+    const r = rates.find((x) => x.label === label);
+    if (!r || !api.isTauri) return;
+    // drop-frame can only be honoured at 29.97 / 59.94; ask only when it applies
+    let df = false;
+    if (r.drop_frame_capable) {
+      df = await confirmAsync(
+        `Use drop-frame timecode at ${r.label}?\n\n` +
+        `Drop-frame skips frame numbers 00 and 01 each minute so the clock matches ` +
+        `wall time. Choose Cancel for non-drop.`
+      );
+    }
+    try { await api.setRate(r.num, r.den, df); setRateErr(''); onChanged(); await refresh(); }
+    catch (e) { setRateErr(String(e)); }
+  };
+
   const doRecover = async () => {
     if (!api.isTauri) return;
     try { await api.recoverFromAutosave(); setMsg('recovered from autosave'); onChanged(); await refresh(); }
@@ -115,6 +134,16 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
         <button className="recover" onClick={doRecover} data-testid="proj-recover"
                 title="an autosave is newer than the saved file">Recover</button>
       )}
+      <span className="sep" />
+      <label className="rate">RATE</label>
+      <select data-testid="rate-select" value={st?.rate ?? ''}
+              onChange={(e) => changeRate(e.target.value)}>
+        {rates.map((r) => (
+          <option key={r.label} value={r.label}>{r.label}</option>
+        ))}
+      </select>
+      {st?.drop_frame && <span className="df" data-testid="df-on" title="drop-frame">DF</span>}
+      {rateErr && <span className="perr" data-testid="rate-err">{rateErr}</span>}
       {msg && <span className="pmsg" data-testid="proj-msg">{msg}</span>}
       {ask && (
         <div className="modal-backdrop" data-testid="guard-modal">

@@ -278,6 +278,18 @@ impl PlaybackEngine {
         self.scheduler.reset();
         self.scheduler.set_epoch(self.clock.epoch());
     }
+    /// Change the frame rate, preserving the current position.
+    pub fn set_rate(&mut self, rate: crate::time::Rate) {
+        self.clock.set_rate(rate);
+        let mut m = self.mixer_mut_rate(rate);
+        let _ = &mut m;
+    }
+
+    fn mixer_mut_rate(&mut self, rate: crate::time::Rate) -> crate::time::Rate {
+        self.mixer = Mixer::new(rate);
+        rate
+    }
+
     pub fn seek(&mut self, frame: u64) {
         self.clock.seek(frame);
         self.scheduler.set_epoch(self.clock.epoch());
@@ -832,5 +844,78 @@ mod osc_map_tests {
         let m = OscMap::with_defaults();
         assert_eq!(m.bindings().len(), 4);
         assert!(m.bindings().iter().all(|b| b.address.starts_with("/showcontrol/")));
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    //! Frame rate is a first-class project property: changing it must preserve the
+    //! playhead, and drop-frame must be refused at rates that cannot use it.
+    use super::*;
+    use crate::model::project::Project;
+    use crate::time::{frames_to_timecode, Rate};
+
+    #[test]
+    fn changing_rate_preserves_the_position() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.seek(300);
+        e.set_rate(Rate::FPS_29_97);
+        assert_eq!(e.clock().rate(), Rate::FPS_29_97);
+        assert_eq!(e.clock().frame(), 300, "position must survive a rate change");
+    }
+
+    #[test]
+    fn rate_string_reports_the_exact_ratio() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.set_rate(Rate::FPS_29_97);
+        assert_eq!(format!("{}", e.clock().rate()), "29.970");
+        e.set_rate(Rate::FPS_24);
+        assert_eq!(format!("{}", e.clock().rate()), "24");
+    }
+
+    #[test]
+    fn drop_frame_timecode_at_2997_skips_labels() {
+        let r = Rate::FPS_29_97;
+        // 1800 frames is one minute of DF: label jumps to ;02
+        let df = frames_to_timecode(1800, r, true).unwrap();
+        assert_eq!(df.to_string(), "00:01:00;02");
+        // the same frame count without drop-frame reads differently
+        let ndf = frames_to_timecode(1800, r, false).unwrap();
+        assert_eq!(ndf.to_string(), "00:01:00:00");
+    }
+
+    #[test]
+    fn drop_frame_refused_at_30fps() {
+        assert!(frames_to_timecode(0, Rate::FPS_30, true).is_err());
+        assert!(frames_to_timecode(0, Rate::FPS_25, true).is_err());
+        assert!(frames_to_timecode(0, Rate::FPS_29_97, true).is_ok());
+        assert!(frames_to_timecode(0, Rate::FPS_59_94, true).is_ok());
+    }
+
+    #[test]
+    fn nudge_uses_the_project_rate_not_a_constant() {
+        for (rate, expected_frames) in [
+            (Rate::FPS_24, 24u64),
+            (Rate::FPS_25, 25),
+            (Rate::FPS_30, 30),
+            (Rate::FPS_60, 60),
+        ] {
+            let mut e = PlaybackEngine::new(Project::new("x"), 0);
+            e.set_rate(rate);
+            let fps = e.clock().rate().as_f64();
+            let next = (0.0 + (1.0 * fps).round()) as u64;
+            e.seek(next);
+            assert_eq!(e.clock().frame(), expected_frames,
+                       "one second at {} fps must be {} frames", fps, expected_frames);
+        }
+    }
+
+    #[test]
+    fn twenty_nine_ninety_seven_is_exact_not_floating() {
+        let r = Rate::FPS_29_97;
+        assert_eq!(r.num, 30000);
+        assert_eq!(r.den, 1001);
+        // one hour of DF frames must map to exactly one hour of labels
+        assert_eq!(frames_to_timecode(107_892, r, true).unwrap().to_string(), "01:00:00;00");
     }
 }

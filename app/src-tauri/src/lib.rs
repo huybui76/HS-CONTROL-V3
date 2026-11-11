@@ -360,6 +360,41 @@ fn save_project(st: State<AppState>, path: String) -> Result<(), String> {
 }
 
 /// Project state for the UI: which file, and whether it has unsaved edits.
+/// Set the project frame rate. The rate is a *rational*, so 29.97 is stored as
+/// 30000/1001 and never as a float. Changing it preserves the current position.
+#[tauri::command]
+fn set_rate(st: State<AppState>, num: u32, den: u32, drop_frame: bool) -> Result<(), String> {
+    use showcore::time::Rate;
+    let rate = Rate::new(num, den);
+    rate.validate().map_err(|e| e.to_string())?;
+    if drop_frame && !rate.supports_drop_frame() {
+        return Err(format!("drop-frame is not valid at {}/{}", num, den));
+    }
+    let mut g = st.lock();
+    g.project.rate = rate;
+    g.project.drop_frame = drop_frame;
+    g.engine.set_rate(rate);
+    g.dirty = true;
+    Ok(())
+}
+
+/// Available rates, with which ones may use drop-frame labelling.
+#[tauri::command]
+fn available_rates() -> serde_json::Value {
+    use showcore::time::Rate;
+    let rates = [
+        Rate::FPS_23_976, Rate::FPS_24, Rate::FPS_25,
+        Rate::FPS_29_97, Rate::FPS_30, Rate::FPS_50,
+        Rate::FPS_59_94, Rate::FPS_60,
+    ];
+    let rows: Vec<serde_json::Value> = rates.iter().map(|r| serde_json::json!({
+        "num": r.num, "den": r.den,
+        "label": format!("{}", r),
+        "drop_frame_capable": r.supports_drop_frame(),
+    })).collect();
+    serde_json::json!(rows)
+}
+
 /// Quit after the frontend has run its unsaved-changes guard.
 /// Quit after the frontend has run its unsaved-changes guard.
 ///
@@ -810,7 +845,7 @@ pub fn run() {
             transport_seek, transport_nudge, set_output_mode,
             add_cue, remove_cue, move_cue, move_cue_to_frame, set_cue_field,
             save_project, load_project, diagnostics,
-            quit_now, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
+            quit_now, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
