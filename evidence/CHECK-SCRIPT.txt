@@ -1,0 +1,57 @@
+# SINGLE CHECK ENTRY POINT — tools/check.sh
+# date: 2026-11-11T17:06:31+07:00
+
+## Why
+  Two audits now exist because the same bug class kept appearing. Running them
+  by hand means 'it passes' is a list someone can partially run.
+
+## What it runs
+  1. core test suite          (cargo test --release)
+  2. revision + engine audit  (every mutating command notifies the UI)
+  3. UI wiring audit          (every command is exposed and called)
+  4. rust build of the app
+  5. typescript types
+
+## Current output
+  ==> core test suite
+    PASS test result: ok. 216 passed; 0 failed
+  ==> revision + engine sync audit
+  mutating commands checked: 11
+  all mutating commands bump the revision
+  all scheduling-affecting commands refresh the engine
+    PASS all mutating commands notify the UI and refresh the engine
+  ==> UI wiring audit
+  registered commands      : 53
+  api methods              : 53
+  every registered command is exposed and called by the UI
+    PASS every command is exposed and called
+  ==> rust build (app)
+    PASS app builds
+  ==> typescript types
+    PASS no type errors
+  
+  ALL CHECKS PASSED
+
+## A bug in the script itself, found immediately
+  First run printed 'CHECKS FAILED' while every step said PASS.
+  Cause: the script is run non-interactively, so cargo was not on PATH. The
+  step's grep found no 'test result: ok' and marked it failed - correctly -
+  but the reason was invisible.
+  Fixes:
+    - export PATH with ~/.cargo/bin
+    - fail loudly with exit 2 if cargo/python3/npx is missing, instead of
+      reporting 'no tests'
+    - run the suite ONCE and keep its output; the first version ran it twice,
+      which wasted seconds and let the two invocations disagree
+    - distinguish 'tests failed' from 'tests produced no summary (build error)'
+
+## Proved to fail
+  Adding an unused api method -> exit 1
+  Restoring it                -> exit 0
+
+## Not covered yet
+  - No frontend unit tests exist at all; tsc only checks types.
+  - The audits read source text, so indirect mutations and dynamic command
+    names can slip past.
+  - Nothing here exercises the running app; the UI verification in previous
+    rounds was done by hand through the accessibility tree.
