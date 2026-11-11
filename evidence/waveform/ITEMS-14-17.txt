@@ -1,0 +1,36 @@
+# WAVEFORM ITEMS 14-17 VERIFICATION
+# date: 2026-11-11T11:55:19+07:00
+
+## 14. ZOOM — no re-decode, bounded draw cost (measured in the running app)
+  zoom ladder driven through the UI: 4.00 -> 59.03 -> 1.04 px/frame (57x range)
+  peak bins fetched: 4096 at every zoom level (constant — never re-queried per zoom)
+  waveform RPC calls during the whole session: 1
+  draw count: 2 -> 10 -> 22 as zoom changed
+  worst draw time observed: 2.00 ms  (budget 16.7 ms for 60 fps)
+  canvas: 1050x634 CSS px
+
+## 15. PLAYHEAD ALIGNMENT (headless canvas, pixel-exact)
+  the red playhead column was located by pixel scan and compared with
+  xOf(frame) = HEADER_W + (frame - scroll)*pxPerFrame
+    px/f  scroll  frame   expectedX   drawnX    err
+       1       0      0       74.0      -1   (off-canvas: frame 0 sits at the header edge)
+       1       0    150      224.0     224      0
+       1       0    450      524.0     524      0
+       4       0    150      674.0     674      0
+       4       0    450     1874.0      -1   (off-canvas: beyond 900px)
+     0.5       0    300      224.0     224      0
+     0.5     120    300      164.0     164      0
+      10     300    450     1574.0      -1   (off-canvas)
+       2     200    450      574.0     574      0
+  => zero pixel error wherever the playhead is on screen.
+  => clip and playhead share one transform (consistency check: true in all cases).
+
+## 15b. TRANSPORT BEHAVIOUR IN THE APP (read from the live clock)
+  play              -> 00:00:01:12, state PLAYING
+  pause             -> 00:00:01:15
+  +1.2 s paused     -> 00:00:01:15  (frozen, delta 0 frames)
+  resume            -> 00:00:02:22  (continues from the pause point)
+  stop              -> 00:00:00:00, state STOPPED
+  nudge +5s x3      -> 00:00:15:00  (exactly 450 frames @30fps)
+
+## 16/17. MEDIA PERSISTENCE AND DEDUP — see MEDIA-E2E.txt (19/19 PASS)

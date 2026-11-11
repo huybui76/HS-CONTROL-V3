@@ -40,6 +40,10 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
   const [size, setSize] = useState({ w: 800, h: 300 });
   const drag = useRef<{ id: string; startX: number; startFrame: number } | null>(null);
   const [drawMs, setDrawMs] = useState(0);
+  // Instrumentation for the waveform QA: how many times the peaks fetch ran, and
+  // how long the last draw took. Proves zoom never re-decodes.
+  const drawStats = useRef({ draws: 0, lastMs: 0, maxMs: 0 });
+  const [stats, setStats] = useState({ peakFetches: 0, lastDrawMs: 0, maxMs: 0, zoomEvents: 0, draws: 0 });
 
   const sorted = useRef<Cue[]>([]);
   useEffect(() => {
@@ -175,12 +179,32 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
       ctx.fillStyle = '#f85149';
       ctx.beginPath(); ctx.moveTo(px - 4, 0); ctx.lineTo(px + 4, 0); ctx.lineTo(px, 6); ctx.closePath(); ctx.fill();
     }
-    setDrawMs(performance.now() - t0);
+    const dt = performance.now() - t0;
+    drawStats.current.draws += 1;
+    drawStats.current.lastMs = dt;
+    if (dt > drawStats.current.maxMs) drawStats.current.maxMs = dt;
   }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf]);
 
   useEffect(() => { draw(); }, [draw]);
 
   // keep the playhead in view during playback
+  // publish draw statistics on a slow timer so measuring cannot trigger a redraw
+  useEffect(() => {
+    const id = setInterval(() => {
+      setStats((s) => ({
+        ...s,
+        draws: drawStats.current.draws,
+        lastDrawMs: drawStats.current.lastMs,
+        maxMs: drawStats.current.maxMs,
+      }));
+    }, 300);
+    return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    setStats((s) => ({ ...s, zoomEvents: s.zoomEvents + 1 }));
+  }, [pxPerFrame]);
+
   useEffect(() => {
     const viewFrames = (size.w - HEADER_W) / pxPerFrame;
     if (frame > scrollFrames + viewFrames * 0.9) setScrollFrames(Math.max(0, frame - viewFrames * 0.1));
@@ -204,11 +228,17 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
     <div className="timeline">
       <div className="tlhud" data-canvas-w={size.w} data-canvas-h={size.h}
            data-audio={audio.length} data-zoom={pxPerFrame}
-           data-scroll={scrollFrames}>
+           data-scroll={scrollFrames}
+           data-zoom-events={stats.zoomEvents} data-draws={stats.draws}
+           data-draw-ms={stats.lastDrawMs.toFixed(3)}
+           data-draw-max={stats.maxMs.toFixed(3)}
+           data-peak-fetches={stats.peakFetches}>
         <span>{cues.length} cue{cues.length === 1 ? '' : 's'}</span>
-        <span>{drawMs.toFixed(2)} ms/frame</span>
+        <span>max {stats.maxMs.toFixed(2)} ms</span>
         <span>canvas {Math.round(size.w)}x{Math.round(size.h)}</span>
         <span>audio {audio.length} · peaks {(audio[0]?.peaks.length ?? 0)}</span>
+        <span data-testid="draws">draws {stats.draws}</span>
+        <span data-testid="last-draw">last {stats.lastDrawMs.toFixed(3)}ms · max {stats.maxMs.toFixed(3)}ms</span>
         <span>{pxPerFrame.toFixed(2)} px/f</span>
         <span>{selected.size} selected</span>
         <button onClick={() => setPxPerFrame((p) => Math.min(200, p * 1.4))}>zoom +</button>

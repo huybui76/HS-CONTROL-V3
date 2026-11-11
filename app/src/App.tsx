@@ -15,6 +15,7 @@ export default function App() {
   const [level, setLevel] = useState(0);
   const [audioDiag, setAudioDiag] = useState<{ peak: number; blocks: number; voices: number; device: string } | null>(null);
   const snapRef = useRef(snap);
+  const peakFetchCount = useRef(0);
   snapRef.current = snap;
 
   // Poll the core. Deliberately NOT the clock: the core owns time, this only reads it.
@@ -107,6 +108,7 @@ export default function App() {
       // If the show is already running the device is live; register the clip so
       // it becomes audible without restarting the stream.
       try { await api.audioAddClip(clipId); } catch { /* audio not started yet */ }
+      peakFetchCount.current += 1;
       const peaks = await api.waveform(mediaId, 4096);
       setAudioClips((c) => [...c, {
         id: clipId, mediaId, name: clipId, startFrame: snapRef.current.frame,

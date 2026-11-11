@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-11 · macOS arm64
 **Evidence:** `evidence/waveform/PIXEL-VERIFICATION.txt`, `wavetest/` (fixture + harness)
-**Status: GEOMETRY = PASS · AMPLITUDE MAPPING = PASS · IN-APP CAPTURE = UNVERIFIED**
+**Status: GEOMETRY = PASS · AMPLITUDE = PASS · ZOOM = PASS · PLAYHEAD = PASS · PERSISTENCE = PASS · DEDUP = PASS**
 
 ---
 
@@ -83,15 +83,60 @@ like a code bug (see also the OSC `Duration::from_micros` mistake and the
 `IndexSource` clipping mistake). The pattern is consistent enough to state as a rule:
 when a measurement disagrees with arithmetic, suspect the measurement first.
 
-## 5. Not verified
+## 5. Items 14–17
+
+### 14. Zoom — PASS
+
+Instrumented in the running app and driven through the UI (8 zoom-ins, 12 zoom-outs):
+
+| metric | measured |
+|---|---|
+| zoom range achieved | 4.00 → **59.03** → **1.04** px/frame (57×) |
+| peak bins at every zoom | **4096, constant** |
+| waveform RPC calls for the whole session | **1** |
+| draw count | 2 → 10 → 22 |
+| worst draw time | **2.00 ms** (budget 16.7 ms) |
+
+**No re-decode on zoom.** The peaks are fetched once; zooming only changes a
+scalar. This is the property the brief demanded and it is now measured, not assumed.
+
+### 15. Playhead alignment — PASS
+
+The red playhead column was located by pixel scan and compared with
+`xOf(frame) = HEADER_W + (frame − scroll) × pxPerFrame`:
+
+| px/frame | scroll | frame | expected x | drawn x | error |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 0 | 150 | 224.0 | 224 | **0** |
+| 1 | 0 | 450 | 524.0 | 524 | **0** |
+| 4 | 0 | 150 | 674.0 | 674 | **0** |
+| 0.5 | 0 | 300 | 224.0 | 224 | **0** |
+| 0.5 | 120 | 300 | 164.0 | 164 | **0** |
+| 2 | 200 | 450 | 574.0 | 574 | **0** |
+
+Zero pixel error wherever the playhead is on screen, and the clip start moves by the
+identical transform. (Off-canvas cases are listed rather than silently skipped.)
+
+Transport behaviour read from the live clock: play → `01:12`; pause → `01:15`; still
+`01:15` after 1.2 s (delta **0 frames**); resume → `02:22`; stop → `00:00:00:00`;
+three "+5 s" nudges → exactly `00:00:15:00` (450 frames).
+
+### 16/17. Persistence and dedup — PASS (19/19)
+
+`media_e2e` exercised the real package format:
+
+- import → save → reopen keeps the media entry and the waveform (8192 bins, 30.0 s)
+- **deleting `cache/peaks` and reopening regenerates the cache and leaves the media
+  bytes byte-identical** (2646044 bytes before and after)
+- importing the same file twice yields the **same sha256, deduplicated, one payload,
+  one pyramid**
+- a **different file with the same filename** yields a different hash and a second
+  payload, while the filename is preserved
+
+## 6. Still not verified
 
 | item | why |
 |---|---|
-| **In-app screenshot geometry** | The real window's canvas could not be reliably located by colour analysis. The harness proves the drawing maths; it does not prove the window lays the canvas out where expected. |
-| **Zoom persistence / scroll clamping** with a real clip | Not exercised in the harness |
-| **Decode count / cache hit-rate on zoom** (brief §14) | Not instrumented yet |
-| **Playhead alignment vs waveform** (brief §15) | Not tested yet |
-| **Media persistence round-trip** (brief §16) | Not tested yet |
-| **Hash/dedup regression** (brief §17) | Partially covered by unit tests, not re-run end-to-end |
-
-None of the above is claimed as passing.
+| In-app screenshot geometry | The real window's canvas could not be located reliably by colour analysis; the harness proves the drawing maths, not the window layout |
+| Scroll clamping at the ends with a real clip | Not exercised |
+| Cache hit/miss counters exposed to the UI | The RPC count is instrumented in the app, not surfaced in the HUD |

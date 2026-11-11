@@ -1,0 +1,37 @@
+<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#0d1117}canvas{display:block}</style></head>
+<body><canvas id="cv" width="900" height="140"></canvas><script>
+// Verify that the playhead and the waveform share one x-transform.
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d',{willReadFrequently:true});
+const HEADER_W=74, RULER_H=22, ROW_H=26, FPS=30;
+function draw({frame, pxPerFrame, scrollFrames, startFrame, durationFrames, peaks, lane=2}) {
+  ctx.fillStyle='#0d1117'; ctx.fillRect(0,0,cv.width,cv.height);
+  const xOf=f=>HEADER_W+(f-scrollFrames)*pxPerFrame;
+  // clip + wave
+  const y=RULER_H+lane*ROW_H, x0=xOf(startFrame), wpx=durationFrames*pxPerFrame;
+  const cy=y+ROW_H/2, half=(ROW_H-8)/2;
+  ctx.fillStyle='rgba(70,240,176,.14)'; ctx.fillRect(x0,y+3,wpx,ROW_H-6);
+  ctx.strokeStyle='rgba(140,220,255,.85)'; ctx.beginPath();
+  const n=peaks.length;
+  for(let px=0;px<Math.min(wpx,cv.width-x0|0);px++){
+    const t=px/Math.max(1,wpx), bi=Math.min(n-1,Math.floor(t*n));
+    const [lo,hi]=peaks[bi]; ctx.moveTo(x0+px+.5,cy-hi*half); ctx.lineTo(x0+px+.5,cy-lo*half);
+  }
+  ctx.stroke();
+  // playhead
+  const pxh=xOf(frame);
+  if(pxh>HEADER_W&&pxh<cv.width){
+    ctx.strokeStyle='#f85149'; ctx.beginPath();
+    ctx.moveTo(Math.round(pxh)+.5,0); ctx.lineTo(Math.round(pxh)+.5,cv.height); ctx.stroke();
+  }
+  return {x0, wpx, playheadX:pxh, cy, half};
+}
+function findRedColumn(){
+  const img=ctx.getImageData(0,0,cv.width,cv.height).data;
+  for(let x=0;x<cv.width;x++){
+    const i=(60*cv.width+x)*4;
+    if(img[i]>200 && img[i+1]<100 && img[i+2]<100) return x;
+  }
+  return -1;
+}
+window.__p={draw, findRedColumn, cv, HEADER_W, ROW_H, RULER_H};
+</script></body></html>

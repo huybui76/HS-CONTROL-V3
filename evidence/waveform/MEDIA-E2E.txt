@@ -1,0 +1,24 @@
+=== 16. persistence round-trip ===
+  PASS  import reports not duplicated                        
+  PASS  pyramid built on first import                        
+  PASS  manifest exists                                      
+  PASS  media copied into package                            media/242ac42299b3458f0acbacf564bc93198e4b0acc5e47112a8e773d569fa7095e.wav
+  PASS  pyramid cache exists                                 
+  PASS  reopened project keeps media                         1 entries
+  PASS  waveform available after reopen                      8192 bins, 30.0s
+  PASS  cache deleted for the test                           
+  PASS  cache regenerated                                    
+  PASS  cache file present again                             
+  PASS  media bytes unchanged                                2646044 bytes
+  PASS  project intact after cache loss                      
+
+=== 17. hash / dedup regression ===
+  PASS  same file -> same sha256                             242ac42299b3458f
+  PASS  same file -> deduplicated                            
+  PASS  only one payload in media/                           1 files
+  PASS  only one pyramid in cache/                           1 files
+  PASS  same filename, different content -> different id     0ea686caf5722d00
+  PASS  same filename retained in the record                 fixture-30s.wav
+  PASS  two distinct payloads now                            2 files
+
+RESULT: 0 failure(s)
