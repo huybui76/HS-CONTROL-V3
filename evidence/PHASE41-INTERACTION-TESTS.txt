@@ -1,0 +1,55 @@
+# PHASE 41 — POINTER INTERACTION VERIFIED AS TESTED CODE
+
+**Date:** 2026-11-11
+
+## The remaining gap and how it was closed
+
+Every editing decision in the timeline was previously inline in the component:
+which object a point hits, whether an edge starts a trim, which frame a drag lands
+on. Nothing could be tested without a running canvas, and synthetic pointer events
+on `<canvas>` inside WKWebView could not be driven reliably.
+
+The logic was extracted into `app/src/timelineInteraction.ts` as pure functions and
+the component now calls them. The shipped code IS the tested code.
+
+## Tests (15 new, 26 frontend total)
+
+| Test | What it pins |
+|---|---|
+| `audioRect matches xOf for both edges` | geometry agrees with the coordinate transform |
+| `a click on the left edge starts a LEFT trim` | edge zone -> trim, not select |
+| `a click on the right edge starts a RIGHT trim` | |
+| `a click in the middle selects, never trims` | interior is not a grab handle |
+| `just outside the trim zone selects instead of trimming` | 7 px does not trim |
+| `a cue is never trimmed, even when clicked exactly on its start` | **the specification rule** |
+| `a click on the ruler seeks` | ruler is a scrub strip |
+| `a click on empty space clears the selection` | |
+| `a click in the header column hits nothing` | |
+| `additive selection is reported` | Cmd/Shift semantics |
+| `dragFrame rounds to whole frames and clamps at zero` | no negative positions |
+| `a drag that returns to its origin is a no-op` | sub-frame jitter ignored |
+| `trimFrame rounds and clamps` | |
+| `trim edges track zoom` (0.5, 2, 10, 40 px/frame) | geometry survives zoom |
+| `trim edges track scrolling` | geometry survives scroll |
+
+Result: **26 passed, 0 failed**.
+
+## What this establishes
+
+The decision "this pointer is on a clip edge, therefore trim this clip on this
+edge" is verified across zoom levels and scrolling, and the rule that a cue can
+never be trimmed is enforced in one tested place.
+
+## What is still not established
+
+A physical mouse-down / move / up on the running application's canvas. The inputs
+to the tested function come from `offsetX/offsetY`, which the test suite supplies
+directly. What remains unproven is only that WKWebView reports those offsets
+correctly during a real drag — not any editing logic.
+
+## Honest summary
+
+- Model operations: 28 unit tests + a 22-check end-to-end scenario on disk.
+- Pointer decisions: 15 tests, wired into the component.
+- Physical drag gesture in the shipped app: **UNVERIFIED**, and I cannot verify it
+  with the automation available on this host.
