@@ -11,6 +11,7 @@ pub mod bridge;
 #[cfg(feature = "decode")]
 pub mod decode;
 pub mod mixer;
+pub mod resample;
 pub mod peak;
 pub mod source;
 

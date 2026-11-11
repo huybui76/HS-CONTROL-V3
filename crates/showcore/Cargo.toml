@@ -13,6 +13,30 @@ name = "audio_device"
 path = "src/bin/audio_device.rs"
 
 [[bin]]
+name = "src_readchk"
+path = "src/bin/src_readchk.rs"
+
+[[bin]]
+name = "src_oneshot"
+path = "src/bin/src_oneshot.rs"
+
+[[bin]]
+name = "src_seekchk"
+path = "src/bin/src_seekchk.rs"
+
+[[bin]]
+name = "src_isolate"
+path = "src/bin/src_isolate.rs"
+
+[[bin]]
+name = "src_trace"
+path = "src/bin/src_trace.rs"
+
+[[bin]]
+name = "src_harness"
+path = "src/bin/src_harness.rs"
+
+[[bin]]
 name = "src_dump"
 path = "src/bin/src_dump.rs"
 

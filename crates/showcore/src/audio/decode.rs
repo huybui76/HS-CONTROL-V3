@@ -178,19 +178,54 @@ impl AudioSource for FileSource {
         n
     }
 
+    /// Seek to an exact source frame.
+    ///
+    /// `SeekMode::Accurate` lands on a *packet boundary*, which for WAV is the
+    /// frame itself but for compressed formats is earlier than requested. The
+    /// previous implementation ignored that and simply relabelled the buffer as
+    /// starting at `frame`, so every seek silently returned the wrong samples —
+    /// which in turn corrupted resampled playback (measured as a 989 Hz reading
+    /// for a 1000 Hz tone).
+    ///
+    /// This version reads forward from wherever the container landed until the
+    /// requested frame is reached, so the returned position is truthful.
     fn seek(&mut self, frame: u64) -> u64 {
         let sr = self.info.sample_rate.max(1);
+        let ch = self.info.channels.max(1) as usize;
         let t = Time { seconds: frame / sr as u64, frac: (frame % sr as u64) as f64 / sr as f64 };
-        let ok = self
+        let landed = self
             .format_reader
             .seek(SeekMode::Accurate, SeekTo::Time { time: t, track_id: Some(self.track_id) })
-            .is_ok();
+            .ok()
+            .map(|pos| pos.actual_ts)
+            // if the container cannot report a timestamp, assume it landed on target
+            .unwrap_or(frame);
+
         self.buffer.clear();
         self.buffer_pos = 0;
-        self.buffer_frame = frame;
-        self.pos = frame;
-        self.finished = !ok && false;
-        frame
+        self.buffer_frame = landed;
+        self.pos = landed;
+        self.finished = false;
+
+        // A backward or exact seek must discard nothing further.
+        if landed == frame {
+            return frame;
+        }
+        // Container landed *before* the target: read forward to it.
+        if landed < frame {
+            let mut skip = frame - landed;
+            let mut scratch = vec![0.0f32; 4096 * ch];
+            while skip > 0 {
+                let want = skip.min(4096) as usize;
+                let n = self.read(&mut scratch, want);
+                if n == 0 { break; }
+                skip -= n as u64;
+            }
+            return self.pos;
+        }
+        // Container landed *after* the target (compressed formats can do this).
+        // We cannot rewind inside a packet, so report where we actually are.
+        self.pos
     }
 
     fn finished(&self) -> bool { self.finished }
