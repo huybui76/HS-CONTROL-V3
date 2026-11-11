@@ -1,0 +1,38 @@
+# UNDO / REDO VERIFICATION
+# date: 2026-11-11T12:42:42+07:00
+
+## Before this round: no undo existed anywhere in the app.
+
+## Design (mirrors the reference where it is right)
+  404 uses snapshot history with a 900 ms coalescing debounce and only
+  commits when clips/cues/folders actually changed. This implementation keeps
+  that behaviour but compares whole documents, so:
+    - a no-op edit cannot consume an undo slot
+    - a drag is ONE undo entry, not hundreds
+    - history is capped at 200 entries so a long show cannot grow unbounded
+
+## Verified in the running app (driven through the accessibility tree)
+  add 3 cues            -> 3 cues
+  undo (button)         -> 2 cues
+  undo again            -> 1 cue
+  redo (button)         -> 2 cues
+  Cmd+Z                 -> 1 cue
+  Cmd+Shift+Z           -> 2 cues
+  the inspector re-renders the selected cue after each undo/redo
+
+## Unit tests (9)
+  a_single_edit_is_undoable_and_redoable
+  a_noop_edit_does_not_consume_an_undo_slot
+  continuous_gestures_coalesce_into_one_undo
+  edits_outside_the_window_are_separate
+  a_new_edit_clears_the_redo_stack
+  undo_and_redo_on_empty_history_are_none
+  depth_is_capped
+  clear_drops_everything
+  undo_restores_the_exact_document   (byte-identical JSON round trip)
+
+## Bug found
+  The first pass wired remove_cue/move_cue_to_frame through the new edit()
+  helper but NOT add_cue, so undo appeared to do nothing. The buttons
+  reported success while the history was empty. Caught by driving the UI and
+  reading the cue count, not by the unit tests (which never go through Tauri).

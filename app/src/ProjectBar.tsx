@@ -10,6 +10,7 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
   const [recover, setRecover] = useState(false);
   const [rates, setRates] = useState<RateOption[]>([]);
   const [rateErr, setRateErr] = useState('');
+  const [hist, setHist] = useState({ undo: false, redo: false, depth: 0 });
   // A promise-backed modal. window.confirm() does not block inside a Tauri
   // webview (it resolves immediately), which made the quit guard auto-confirm.
   const [ask, setAsk] = useState<{ text: string; resolve: (ok: boolean) => void } | null>(null);
@@ -25,6 +26,7 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
       setSt(await api.projectStatus());
       setRecover(await api.recoveryAvailable());
       if (rates.length === 0) setRates(await api.availableRates());
+      setHist(await api.canUndo());
     } catch { /* core not ready */ }
   }, []);
 
@@ -125,6 +127,13 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
       <button onClick={doNew} data-testid="proj-new">New</button>
       <button onClick={doOpen} data-testid="proj-open">Open…</button>
       <button onClick={() => doSave(false)} data-testid="proj-save">Save</button>
+      <span className="sep" />
+      <button data-testid="undo" disabled={!hist.undo}
+              title={`Undo (${hist.depth})`}
+              onClick={async () => { if (api.isTauri) { await api.undo(); onChanged(); await refresh(); } }}>↶</button>
+      <button data-testid="redo" disabled={!hist.redo}
+              title="Redo"
+              onClick={async () => { if (api.isTauri) { await api.redo(); onChanged(); await refresh(); } }}>↷</button>
       <button onClick={() => doSave(true)} data-testid="proj-saveas">Save As…</button>
       <span className="pname" data-testid="proj-name">
         {st?.package ? st.package.split('/').pop() : 'Untitled'}

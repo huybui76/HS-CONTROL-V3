@@ -1,0 +1,280 @@
+//! Undo/redo built on project snapshots with gesture coalescing.
+//!
+//! The reference coalesces continuous gestures with a 900 ms debounce and only
+//! commits a snapshot when the document actually changed. That behaviour is
+//! preserved here, but the diff test is explicit rather than relying on
+//! reference equality, so a no-op edit cannot consume an undo slot.
+
+use std::time::{Duration, Instant};
+
+use crate::model::project::Project;
+
+/// Default coalescing window, matching the reference's 900 ms.
+pub const COALESCE_MS: u64 = 900;
+
+/// The parts of a project that undo/redo covers. Everything else (rate, offsets,
+/// panel layout) is either not an edit or is restored by the snapshot anyway.
+#[derive(Debug, Clone, PartialEq)]
+struct Snapshot {
+    project: Project,
+}
+
+pub struct History {
+    undo: Vec<Snapshot>,
+    /// Snapshots that were undone, newest last.
+    redo: Vec<Snapshot>,
+    /// Snapshot taken at the start of the current gesture, not yet committed.
+    pending: Option<Snapshot>,
+    last_edit: Option<Instant>,
+    coalesce: Duration,
+    /// Hard cap so a long show session cannot grow memory without bound.
+    max_depth: usize,
+    pub commits: u64,
+    pub coalesced: u64,
+}
+
+impl History {
+    pub fn new() -> Self {
+        History {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            pending: None,
+            last_edit: None,
+            coalesce: Duration::from_millis(COALESCE_MS),
+            max_depth: 200,
+            commits: 0,
+            coalesced: 0,
+        }
+    }
+
+    pub fn with_coalesce_ms(ms: u64) -> Self {
+        let mut h = Self::new();
+        h.coalesce = Duration::from_millis(ms);
+        h
+    }
+
+    pub fn set_max_depth(&mut self, n: usize) { self.max_depth = n.max(1); }
+
+    pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
+    pub fn can_redo(&self) -> bool { !self.redo.is_empty() }
+    pub fn depth(&self) -> usize { self.undo.len() }
+
+    /// Begin a gesture. The first call captures the pre-edit state; subsequent
+    /// calls inside the coalescing window reuse it, so a drag becomes one undo.
+    pub fn begin_edit(&mut self, before: &Project) {
+        let now = Instant::now();
+        let within = self
+            .last_edit
+            .map(|t| now.duration_since(t) < self.coalesce)
+            .unwrap_or(false);
+        if self.pending.is_none() {
+            self.pending = Some(Snapshot { project: before.clone() });
+        } else if within {
+            self.coalesced += 1;
+        }
+        self.last_edit = Some(now);
+    }
+
+    /// Commit the gesture if the project actually changed.
+    ///
+    /// Returns true when a new undo entry was pushed.
+    pub fn commit(&mut self, after: &Project) -> bool {
+        self.last_edit = Some(Instant::now());
+        let Some(before) = self.pending.take() else { return false };
+        if before.project == *after {
+            // a no-op edit must not consume an undo slot
+            return false;
+        }
+        self.undo.push(before);
+        if self.undo.len() > self.max_depth {
+            let excess = self.undo.len() - self.max_depth;
+            self.undo.drain(0..excess);
+        }
+        self.redo.clear();
+        self.commits += 1;
+        true
+    }
+
+    /// True when a gesture is still open (a commit is expected).
+    pub fn has_pending(&self) -> bool { self.pending.is_some() }
+
+    /// Swap the current project for the previous state.
+    ///
+    /// `current` is pushed onto the redo stack so the operation is reversible.
+    /// The caller supplies its current project and receives the one to adopt.
+    pub fn undo(&mut self, current: &Project) -> Option<Project> {
+        let prev = self.undo.pop()?;
+        self.redo.push(Snapshot { project: current.clone() });
+        self.pending = None;
+        self.last_edit = None;
+        Some(prev.project)
+    }
+
+    pub fn redo(&mut self, current: &Project) -> Option<Project> {
+        let next = self.redo.pop()?;
+        self.undo.push(Snapshot { project: current.clone() });
+        self.pending = None;
+        self.last_edit = None;
+        Some(next.project)
+    }
+
+    /// Drop all history (new project / open project).
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.pending = None;
+        self.last_edit = None;
+    }
+}
+
+impl Default for History {
+    fn default() -> Self { Self::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::cue::Cue;
+
+    fn project_with_cue(id: &str) -> Project {
+        let mut p = Project::new("t");
+        p.add_cue(Cue::new(id, id)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_single_edit_is_undoable_and_redoable() {
+        let mut h = History::new();
+        let p0 = project_with_cue("a");
+        h.begin_edit(&p0);
+        let mut p1 = p0.clone();
+        p1.add_cue(Cue::new("b", "b")).unwrap();
+        assert!(h.commit(&p1));
+
+        let restored = h.undo(&p1).expect("undo");
+        assert_eq!(restored.cues.len(), 1);
+        let redone = h.redo(&restored).expect("redo");
+        assert_eq!(redone.cues.len(), 2);
+    }
+
+    #[test]
+    fn a_noop_edit_does_not_consume_an_undo_slot() {
+        let mut h = History::new();
+        let p = project_with_cue("a");
+        h.begin_edit(&p);
+        assert!(!h.commit(&p), "unchanged project must not commit");
+        assert!(!h.can_undo());
+        assert_eq!(h.depth(), 0);
+    }
+
+    #[test]
+    fn continuous_gestures_coalesce_into_one_undo() {
+        // Two edits inside the window must produce a single undo entry whose
+        // 'before' is the state before the FIRST edit.
+        let mut h = History::with_coalesce_ms(1000);
+        let p0 = project_with_cue("a");
+        h.begin_edit(&p0);
+        let mut p1 = p0.clone();
+        p1.add_cue(Cue::new("b", "b")).unwrap();
+        h.begin_edit(&p1);            // same gesture continues
+        let mut p2 = p1.clone();
+        p2.add_cue(Cue::new("c", "c")).unwrap();
+        assert!(h.commit(&p2));
+        assert_eq!(h.depth(), 1, "a gesture must be one entry");
+        let back = h.undo(&p2).unwrap();
+        assert_eq!(back.cues.len(), 1, "undo must return to before the gesture");
+        assert!(h.coalesced >= 1);
+    }
+
+    #[test]
+    fn edits_outside_the_window_are_separate() {
+        let mut h = History::with_coalesce_ms(0);
+        let p0 = project_with_cue("a");
+        h.begin_edit(&p0);
+        let mut p1 = p0.clone();
+        p1.add_cue(Cue::new("b", "b")).unwrap();
+        h.commit(&p1);
+        h.begin_edit(&p1);
+        let mut p2 = p1.clone();
+        p2.add_cue(Cue::new("c", "c")).unwrap();
+        h.commit(&p2);
+        assert_eq!(h.depth(), 2);
+        let back = h.undo(&p2).unwrap();
+        assert_eq!(back.cues.len(), 2);
+        let back2 = h.undo(&back).unwrap();
+        assert_eq!(back2.cues.len(), 1);
+    }
+
+    #[test]
+    fn a_new_edit_clears_the_redo_stack() {
+        let mut h = History::new();
+        let p0 = project_with_cue("a");
+        h.begin_edit(&p0);
+        let mut p1 = p0.clone();
+        p1.add_cue(Cue::new("b", "b")).unwrap();
+        h.commit(&p1);
+        let back = h.undo(&p1).unwrap();
+        assert!(h.can_redo());
+        // now make a different edit
+        h.begin_edit(&back);
+        let mut p2 = back.clone();
+        p2.add_cue(Cue::new("z", "z")).unwrap();
+        h.commit(&p2);
+        assert!(!h.can_redo(), "a divergent edit must drop the redo stack");
+    }
+
+    #[test]
+    fn undo_and_redo_on_empty_history_are_none() {
+        let mut h = History::new();
+        let p = Project::new("t");
+        assert!(h.undo(&p).is_none());
+        assert!(h.redo(&p).is_none());
+    }
+
+    #[test]
+    fn depth_is_capped() {
+        let mut h = History::new();
+        h.set_max_depth(3);
+        let mut p = project_with_cue("a");
+        for i in 0..6 {
+            h.begin_edit(&p);
+            p.add_cue(Cue::new(format!("c{i}"), format!("c{i}"))).unwrap();
+            h.commit(&p);
+        }
+        assert_eq!(h.depth(), 3, "history must be bounded");
+    }
+
+    #[test]
+    fn clear_drops_everything() {
+        let mut h = History::new();
+        let p0 = project_with_cue("a");
+        h.begin_edit(&p0);
+        let mut p1 = p0.clone();
+        p1.add_cue(Cue::new("b", "b")).unwrap();
+        h.commit(&p1);
+        h.undo(&p1);
+        h.clear();
+        assert!(!h.can_undo() && !h.can_redo());
+        assert!(!h.has_pending());
+    }
+
+    #[test]
+    fn undo_restores_the_exact_document() {
+        // The whole point: undo must return a byte-identical document, not a
+        // best-effort reconstruction.
+        let mut h = History::new();
+        let mut p0 = project_with_cue("a");
+        p0.rate = crate::time::Rate::FPS_29_97;
+        p0.drop_frame = true;
+        h.begin_edit(&p0);
+        let mut p1 = p0.clone();
+        p1.cues.get_mut("a").unwrap().name = "renamed".into();
+        h.commit(&p1);
+        let back = h.undo(&p1).unwrap();
+        assert_eq!(
+            serde_json::to_string(&back).unwrap(),
+            serde_json::to_string(&p0).unwrap(),
+            "undo must restore the document exactly"
+        );
+    }
+}

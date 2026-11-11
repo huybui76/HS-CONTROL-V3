@@ -166,6 +166,14 @@ export default function App() {
       else if (e.key === 'Home') { e.preventDefault(); seek(0); }
       else if (e.key === 'ArrowRight') { e.preventDefault(); nudge(e.shiftKey ? 5 : 1); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); nudge(e.shiftKey ? -5 : -1); }
+      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (api.isTauri) { (e.shiftKey ? api.redo() : api.undo()).then(() => setStatus('history')); }
+      }
+      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        if (api.isTauri) api.redo().then(() => setStatus('redo'));
+      }
       else if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
         selected.forEach((id) => { if (api.isTauri) api.removeCue(id); });

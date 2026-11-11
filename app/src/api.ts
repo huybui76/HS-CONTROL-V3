@@ -128,6 +128,9 @@ export const api = {
   recoveryAvailable: () => call<boolean>('recovery_available'),
   recoverFromAutosave: () => call<void>('recover_from_autosave'),
   quitNow: () => call<void>('quit_now'),
+  canUndo: () => call<{ undo: boolean; redo: boolean; depth: number }>('can_undo'),
+  undo: () => call<boolean>('undo'),
+  redo: () => call<boolean>('redo'),
   setRate: (num: number, den: number, dropFrame: boolean) =>
     call<void>('set_rate', { num, den, dropFrame }),
   availableRates: () => call<RateOption[]>('available_rates'),
