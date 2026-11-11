@@ -11,6 +11,7 @@ pub mod audio;
 pub mod clock;
 pub mod engine;
 pub mod ltc;
+pub mod ltc_input;
 pub mod media;
 pub mod osc_in;
 pub mod osc_map;

@@ -1,0 +1,36 @@
+# LTC THROUGH REAL AUDIO HARDWARE
+# date: 2026-11-11T16:00:41+07:00
+
+## Why this test exists
+  The 242/242 round trip proved the decoder is self-consistent against an
+  encoder written by the same author. That is not the same as decoding a
+  signal that has passed through a device's sample format conversion,
+  buffering and clock. This test renders LTC out and captures it back.
+
+## Device path
+  output: Loopback Audio  48000 Hz 2 ch
+  input : Loopback Audio  48000 Hz 2 ch
+  CoreAudio does the format conversion and buffering in between.
+
+## Signal
+  60 consecutive frames, 00:00:10:00 .. 00:00:10:59
+  96000 samples = 2.00 s at 48 kHz
+
+## Result
+  captured 115200 samples (2.40 s, includes pre/post roll)
+  decoded  60 frames  -- every frame, in order
+    00:00:10:00, 00:00:10:01, 00:00:10:02, ... 00:00:10:59
+  RESULT: PASS
+
+## Important limitation
+  Loopback Audio is a virtual device: the signal is routed internally, not
+  through a microphone or a physical cable. It exercises CoreAudio's buffer
+  path and sample conversion, but NOT acoustic transmission, ground-loop
+  noise, level mismatch, or a real LTC generator's timing.
+  Decoding LTC from an external hardware generator remains UNVERIFIED.
+
+## Devices present on this host
+  inputs : Huy Microphone 1ch/48k, Enco Buds 1ch/16k, NDI Audio 2ch/44.1k,
+           MacBook Pro Microphone 1ch/48k, Loopback Audio 2ch/48k
+  outputs: Enco Buds 2ch/44.1k, Loopback Audio 2ch/48k
+  (No external LTC hardware is attached to this machine.)

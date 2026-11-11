@@ -1,7 +1,7 @@
 # PHASE 11 — LTC / TIMECODE INPUT
 
 **Date:** 2026-11-11 · macOS arm64
-**Status: DECODER = PASS (242/242 frames) · AUDIO CAPTURE = NOT STARTED · TRANSPORT CHASE = NOT STARTED**
+**Status: DECODER = PASS · REAL-DEVICE CAPTURE = PASS (60/60 frames) · TRANSPORT CHASE = NOT STARTED**
 
 ---
 
@@ -84,23 +84,41 @@ not `29.97 × 80`. Deriving the half-cell from `as_f64()` gave 10.01 samples ins
 
 Suite total: **193 passing, 0 failing, 0 ignored.**
 
-## 4. What this does NOT prove
+## 4. Real-device capture — PASS
+
+`ltc_loopback` renders LTC into an audio output and captures it back through an
+input, so the signal passes through CoreAudio's format conversion and buffering.
+
+```
+output: Loopback Audio  48000 Hz 2 ch
+input : Loopback Audio  48000 Hz 2 ch
+signal: 60 frames, 00:00:10:00 .. 00:00:10:59, 2.00 s
+captured 115200 samples (2.40 s with pre/post roll)
+decoded  60 frames — every frame, in order
+RESULT: PASS
+```
+
+`ltc_input::LtcState` provides the runtime surface: latest frame, a monotonic
+sequence number, a live/stale flag, total and rejected counters, and a peak meter.
+Three unit tests cover it with synthetic signals.
+
+## 5. What this does NOT prove
 
 | claim | status |
 |---|---|
-| Decodes a **real** LTC stream from hardware | **UNVERIFIED** — only synthetic signals tested |
-| Audio capture wired to the decoder | **not started** |
+| Decodes LTC from an **external hardware generator** | **UNVERIFIED** — no LTC device on this host |
+| Survives acoustic transmission / ground-loop noise / level mismatch | **UNVERIFIED** — Loopback is virtual, not acoustic |
 | Transport can chase incoming timecode | **not started** |
-| Handles jitter, dropouts, partial frames from a real device | **UNVERIFIED** |
-| Correct on a signal with DC offset or different amplitude | **UNVERIFIED** (gate is fixed at 0.02) |
+| Handles dropouts and partial frames from a real device | **UNVERIFIED** |
+| Correct with DC offset or a different amplitude | **UNVERIFIED** (gate is fixed at 0.02) |
 
 The round trip uses one encoder written by the same author as the decoder. That is
 weaker than an external reference: it proves the *implementation is self-consistent*,
 not that it matches SMPTE 12M. The bit layout in §2.4 was checked against the standard,
 which is the one place an external source was used.
 
-## 5. Next
+## 6. Next
 
-1. Wire a real audio input device to the decoder
-2. Capture a real LTC signal (or a file produced by another tool) and decode it
-3. Only then connect timecode to the transport (chase mode)
+1. Connect incoming timecode to the transport (chase mode) — the actual Phase 11 goal
+2. Test against an external LTC generator when hardware is available
+3. Auto-detect which input channel carries LTC (currently folds to the loudest)

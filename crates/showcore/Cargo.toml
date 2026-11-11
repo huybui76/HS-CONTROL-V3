@@ -33,6 +33,18 @@ name = "src_trace"
 path = "src/bin/src_trace.rs"
 
 [[bin]]
+name = "list_outputs"
+path = "src/bin/list_outputs.rs"
+
+[[bin]]
+name = "list_inputs"
+path = "src/bin/list_inputs.rs"
+
+[[bin]]
+name = "ltc_loopback"
+path = "src/bin/ltc_loopback.rs"
+
+[[bin]]
 name = "clock_verify"
 path = "src/bin/clock_verify.rs"
 
