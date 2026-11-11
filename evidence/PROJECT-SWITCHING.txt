@@ -1,0 +1,33 @@
+# PROJECT SWITCHING: rate and LTC device follow the loaded show
+# date: 2026-11-11T16:46:15+07:00
+
+## Why
+  Last round I fixed two bugs that made loading a show update nothing:
+  load_project never bumped revision, and the device pick ignored the saved
+  value. Both fixes need proof under repeated switching, not a single load.
+
+## Verified: rate follows the project
+  before load          FPS 30      timecode 00:00:00:00
+  open 29.97 DF show   FPS 29.970  DF badge present
+                       timecode 00:00:00;00   (semicolon = drop-frame)
+
+## Verified: alternating two shows with different rate AND device
+  ntsc-2997 (29.97 DF, Loopback Audio)  -> FPS 29.970  dev Loopback Audio
+  other-25  (25,       Huy Microphone)  -> FPS 25      dev Huy Microphone
+  ntsc-2997 again                       -> FPS 29.970  dev Loopback Audio
+  Three transitions, all correct. The engine rate, the drop-frame flag and the
+  LTC device all move with the document.
+
+## A third bug found by this test (now fixed)
+  load_project did not call engine.set_rate at all. Loading a 29.97 show into
+  an app running at 30 would have kept the engine at 30 while the UI displayed
+  29.970 - the transport would have advanced at the wrong speed. Caught by the
+  borrow checker while adding the revision bump, then confirmed here.
+
+## Empty-device case behaves correctly
+  A project with ltc.device = '' falls back to the first available device
+  rather than leaving the picker unset.
+
+## Not verified
+  - Switching shows while a capture is RUNNING (only tested stopped)
+  - Switching with unsaved changes to the outgoing show
