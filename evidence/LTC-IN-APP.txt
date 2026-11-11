@@ -1,0 +1,48 @@
+# LTC REACHABLE FROM THE APP (Phase 11 UI + wiring)
+# date: 2026-11-11T16:28:50+07:00
+
+## The gap
+  The LTC decoder, chase state machine and slew trim all worked and were
+  tested — but the app layer had ZERO ltc/chase commands and the UI had no
+  reference to them. Fifth time this pattern appeared (after save/load,
+  set_cue_field, set_rate, undo).
+
+## Added
+  showcore::ltc_capture  - capture thread owning the cpal stream (!Send),
+                           publishes decoded frames through LtcState
+  commands: ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_status
+  UI: TIMECODE IN panel — device picker, Start/Stop, live timecode,
+      chase checkbox, frames/rejected/peak/chase-state readout
+
+## Verified in the running app (accessibility tree)
+  device dropdown : 'Huy Microphone · 1ch · 48000Hz' (populated from CoreAudio)
+  selected        : 'Loopback Audio · 2ch · 48000Hz'
+  Start           : header shows 'TIMECODE IN no signal'
+  LTC playing in  : header shows 'TIMECODE IN LIVE', readout 00:00:02:18
+  chase enabled   : transport state STOPPED -> PLAYING
+                    transport timecode advanced to 00:00:02:28
+
+## Two real bugs found by driving the UI
+
+### 1. Commands were never registered
+  ltc_devices / ltc_start / ltc_stop / ltc_set_chase / ltc_status existed as
+  #[tauri::command] functions but were missing from generate_handler!. The
+  invoke then never resolves: no result, no error, and the UI silently showed
+  '(no input devices)'. Adding a spinner and error text did not reveal it —
+  the promise simply never settled.
+
+### 2. Chase was nested inside the 'if playing' guard
+  The tick thread only ran the chase block when the transport was already
+  PLAYING. But incoming timecode is what must START playback, so chase was
+  dead code from a stopped transport — exactly the state it is meant to
+  handle. Hoisting it above the guard fixed it.
+
+## Also changed
+  ltc_devices is now async + spawn_blocking: CoreAudio enumeration has hung
+  on this host before, and blocking the IPC thread made the reply never
+  arrive (which looked identical to 'no devices').
+
+## Not proven
+  - Chase from external hardware LTC (still no generator on this host)
+  - Chase across a long show (minutes, not seconds)
+  - The UI chase checkbox is not persisted in the project file

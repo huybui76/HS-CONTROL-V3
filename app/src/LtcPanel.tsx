@@ -1,0 +1,94 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api, type LtcDevice, type LtcStatus } from './api';
+
+// Timecode input. Off by default: a show-control app must never silently start
+// listening to an input device or let an unknown timecode source move the show.
+export default function LtcPanel() {
+  const [devices, setDevices] = useState<LtcDevice[]>([]);
+  const [pick, setPick] = useState('');
+  const [st, setSt] = useState<LtcStatus | null>(null);
+  const [err, setErr] = useState('');
+
+  const refresh = useCallback(async () => {
+    if (!api.isTauri) return;
+    try { setSt(await api.ltcStatus()); } catch (e) { setErr(String(e)); }
+  }, []);
+
+  useEffect(() => {
+    if (!api.isTauri) return;
+    let cancelled = false;
+    let tries = 0;
+    const load = async () => {
+      try {
+        const d = await api.ltcDevices();
+        if (cancelled) return;
+        setDevices(d);
+        if (d.length) { if (!pick) setPick(d[0].name); return; }
+      } catch (e) { setErr(`device list: ${e}`); }
+      if (tries++ < 10 && !cancelled) setTimeout(load, 400);
+    };
+    load();
+    refresh();
+    const id = setInterval(refresh, 200);
+    return () => clearInterval(id);
+  }, [refresh]);
+
+  const start = async () => {
+    if (!api.isTauri || !pick) return;
+    try { await api.ltcStart(pick, false); setErr(''); await refresh(); }
+    catch (e) { setErr(String(e)); }
+  };
+
+  const running = st?.running ?? false;
+  const live = st?.live ?? false;
+
+  return (
+    <section className="insp" data-testid="ltc-panel">
+      <h3>
+        TIMECODE IN{' '}
+        <span className={live ? 'ok' : 'dim'} data-testid="ltc-live">
+          {running ? (live ? 'LIVE' : 'no signal') : 'off'}
+        </span>
+      </h3>
+
+      <label>INPUT DEVICE</label>
+      <select data-testid="ltc-device" value={pick} onChange={(e) => setPick(e.target.value)}>
+        {devices.length === 0 && <option value="">(no input devices)</option>}
+        {devices.map((d) => (
+          <option key={d.name} value={d.name}>
+            {d.name} · {d.channels}ch · {d.sample_rate}Hz
+          </option>
+        ))}
+      </select>
+
+      <div className="row2">
+        <button data-testid="ltc-start" disabled={running} onClick={start}>Start</button>
+        <button data-testid="ltc-stop" disabled={!running}
+                onClick={async () => { await api.ltcStop(); await refresh(); }}>Stop</button>
+      </div>
+
+      <label>TIMECODE</label>
+      <div className="ltc-tc" data-testid="ltc-timecode">
+        {st?.timecode ?? '--:--:--:--'}
+      </div>
+
+      <label className="chk">
+        <input type="checkbox" data-testid="ltc-chase" checked={st?.chase ?? false}
+               disabled={!running}
+               onChange={async (e) => { await api.ltcSetChase(e.target.checked); await refresh(); }} />
+        chase transport from timecode
+      </label>
+      {st?.chase && running && (
+        <div className="msg warn" data-testid="ltc-chase-warn">
+          incoming timecode can now move the show
+        </div>
+      )}
+
+      <div className="ltc-stats" data-testid="ltc-stats">
+        frames {st?.frames ?? 0} · rejected {st?.rejected ?? 0} · peak{' '}
+        {((st?.peak ?? 0) * 100).toFixed(0)}% · {st?.chase_state ?? 'Idle'}
+      </div>
+      {err && <div className="msg err" data-testid="ltc-err">{err}</div>}
+    </section>
+  );
+}

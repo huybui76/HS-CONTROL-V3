@@ -49,6 +49,14 @@ export interface TransportSnap {
   transport_mode: 'safe' | 'live'; revision: number;
 }
 
+export interface LtcDevice { name: string; channels: number; sample_rate: number; }
+
+export interface LtcStatus {
+  running: boolean; chase: boolean; device?: string; sample_rate?: number;
+  channels?: number; timecode?: string | null; frames: number; rejected: number;
+  live: boolean; peak: number; chase_state: string;
+}
+
 export interface ProjectStatus {
   package: string | null;
   dirty: boolean;
@@ -137,6 +145,12 @@ export const api = {
   recoveryAvailable: () => call<boolean>('recovery_available'),
   recoverFromAutosave: () => call<void>('recover_from_autosave'),
   quitNow: () => call<void>('quit_now'),
+  ltcDevices: () => call<LtcDevice[]>('ltc_devices'),
+  ltcStart: (device: string, chase?: boolean) =>
+    call<{ device: string; sample_rate: number; channels: number }>('ltc_start', { device, chase }),
+  ltcStop: () => call<void>('ltc_stop'),
+  ltcSetChase: (enabled: boolean) => call<void>('ltc_set_chase', { enabled }),
+  ltcStatus: () => call<LtcStatus>('ltc_status'),
   canUndo: () => call<{ undo: boolean; redo: boolean; depth: number }>('can_undo'),
   undo: () => call<boolean>('undo'),
   miniToggle: (show?: boolean) => call<boolean>('mini_toggle', { show }),

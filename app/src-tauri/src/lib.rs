@@ -80,6 +80,10 @@ pub struct Inner {
     pub package: Option<std::path::PathBuf>,
     /// Cached waveform pyramids for the UI, keyed by media id.
     pub pyramids: std::collections::HashMap<String, PeakPyramid>,
+    /// Running LTC capture, if the operator started one.
+    pub ltc_capture: Option<showcore::ltc_capture::LtcCapture>,
+    /// True when incoming timecode is allowed to drive the transport.
+    pub chase_enabled: bool,
     /// Monotonic document revision; the UI refetches the cue list when it changes.
     pub revision: u64,
     /// Undo/redo with gesture coalescing.
@@ -124,6 +128,20 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     g.engine.pump_osc_and_apply(64);
                     if let Some(b) = &g.audio_bridge {
                         b.publish(g.engine.clock_position_for_audio());
+                    }
+                    // Chase runs BEFORE the playing check: incoming timecode is what
+                    // starts the transport in the first place. Nesting this inside
+                    // "if playing" made chase dead code from a stopped state.
+                    if g.chase_enabled {
+                        if let Some(cap) = &g.ltc_capture {
+                            if cap.state.seq() != 0 && cap.state.is_live(500) {
+                                if let Some(f) = cap.state.latest() {
+                                    let nominal = g.project.rate.nominal().max(1);
+                                    let incoming = f.total_frames(nominal);
+                                    let _ = g.engine.chase_from_timecode(incoming, 0);
+                                }
+                            }
+                        }
                     }
                     if g.engine.clock().state() == showcore::TransportState::Playing {
                         let _ = g.engine.tick(&mut sink);
@@ -515,6 +533,82 @@ fn mini_set_pinned(app: tauri::AppHandle, pinned: bool) {
 /// The exit veto in `run()` refuses to exit while the project is dirty, so this
 /// must clear the flag first — otherwise "Close anyway" would veto itself and
 /// the app could never be quit.
+/// List audio input devices. Never call this on the show thread.
+#[tauri::command]
+async fn ltc_devices() -> Result<serde_json::Value, String> {
+    // Device enumeration touches CoreAudio and can block for seconds (it has hung
+    // outright on this host with a Bluetooth default output). It must not run on
+    // the IPC thread, otherwise the reply never arrives and the UI shows an empty
+    // device list with no error.
+    let list = tauri::async_runtime::spawn_blocking(|| {
+        showcore::ltc_capture::devices()
+    })
+    .await
+    .map_err(|e| format!("enumeration task failed: {e}"))?;
+    Ok(serde_json::json!(list
+        .into_iter()
+        .map(|(n, ch, sr)| serde_json::json!({
+            "name": n, "channels": ch, "sample_rate": sr
+        }))
+        .collect::<Vec<_>>()))
+}
+
+/// Start listening for LTC on an input device.
+#[tauri::command]
+fn ltc_start(st: State<AppState>, device: String, chase: Option<bool>) -> Result<serde_json::Value, String> {
+    let rate = { st.lock().project.rate };
+    let mut g = st.lock();
+    if let Some(mut c) = g.ltc_capture.take() { c.stop(); }
+    let cap = showcore::ltc_capture::LtcCapture::start(&device, rate)?;
+    let info = serde_json::json!({
+        "device": cap.device_name, "sample_rate": cap.sample_rate, "channels": cap.channels,
+    });
+    g.ltc_capture = Some(cap);
+    g.chase_enabled = chase.unwrap_or(false);
+    Ok(info)
+}
+
+#[tauri::command]
+fn ltc_stop(st: State<AppState>) {
+    let mut g = st.lock();
+    if let Some(mut c) = g.ltc_capture.take() { c.stop(); }
+    g.chase_enabled = false;
+}
+
+#[tauri::command]
+fn ltc_set_chase(st: State<AppState>, enabled: bool) {
+    st.lock().chase_enabled = enabled;
+}
+
+/// Current timecode state for the UI.
+#[tauri::command]
+fn ltc_status(st: State<AppState>) -> serde_json::Value {
+    let g = st.lock();
+    match &g.ltc_capture {
+        Some(c) => {
+            let latest = c.state.latest();
+            serde_json::json!({
+                "running": true,
+                "chase": g.chase_enabled,
+                "device": c.device_name,
+                "sample_rate": c.sample_rate,
+                "channels": c.channels,
+                "timecode": latest.as_ref().map(|f| f.to_string_tc()),
+                "frames": c.state.total(),
+                "rejected": c.state.rejected(),
+                "live": c.state.is_live(500),
+                "peak": c.state.peak(),
+                "chase_state": format!("{:?}", g.engine.chase_state()),
+            })
+        }
+        None => serde_json::json!({
+            "running": false, "chase": false,
+            "timecode": null, "frames": 0, "rejected": 0, "live": false, "peak": 0.0,
+            "chase_state": "Idle",
+        }),
+    }
+}
+
 #[tauri::command]
 fn can_undo(st: State<AppState>) -> serde_json::Value {
     let g = st.lock();
@@ -977,7 +1071,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {
@@ -999,7 +1093,8 @@ pub fn run() {
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
-            osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions
+            osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
+            ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_status
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

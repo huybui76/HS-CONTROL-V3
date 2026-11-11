@@ -33,12 +33,24 @@ name = "src_trace"
 path = "src/bin/src_trace.rs"
 
 [[bin]]
+name = "ltc_play"
+path = "src/bin/ltc_play.rs"
+
+[[bin]]
+name = "devcheck"
+path = "src/bin/devcheck.rs"
+
+[[bin]]
 name = "list_outputs"
 path = "src/bin/list_outputs.rs"
 
 [[bin]]
 name = "list_inputs"
 path = "src/bin/list_inputs.rs"
+
+[[bin]]
+name = "ltc_app_path"
+path = "src/bin/ltc_app_path.rs"
 
 [[bin]]
 name = "slew_e2e"

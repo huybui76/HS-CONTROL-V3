@@ -3,6 +3,7 @@ import { api, makeMock, type Cue, type Snapshot } from './api';
 import Timeline, { type AudioClip } from './Timeline';
 import MediaLibrary from './MediaLibrary';
 import OscPanel from './OscPanel';
+import LtcPanel from './LtcPanel';
 import ProjectBar from './ProjectBar';
 import Inspector from './Inspector';
 
@@ -289,6 +290,7 @@ export default function App() {
               : 'audio not started'}
           </div>
           <Inspector cue={inspectedCue} onChanged={() => setStatus('cue edited')} />
+          <LtcPanel />
           <OscPanel />
           <h3>SELECTION</h3>
           <div className="k">{selected.size} selected</div>
