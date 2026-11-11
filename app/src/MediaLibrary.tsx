@@ -47,7 +47,6 @@ export default function MediaLibrary({ onPlace, frame, fps }: Props) {
   return (
     <section className="library" data-testid="media-library">
       <header>
-        <h3>MEDIA</h3>
         <button onClick={pick} disabled={busy} data-testid="import-media">
           {busy ? 'importing…' : '+ Add audio'}
         </button>

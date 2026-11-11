@@ -27,17 +27,21 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
                   color:var(--fg);border-radius:4px;cursor:pointer;font-size:12px}
 .transport button:hover{border-color:var(--blue)}
 .hint{color:var(--dim);font-size:10px;margin-left:10px}
-.main{flex:1;display:flex;min-height:0}
+.main{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr) 250px;min-height:0}
+.side-l{border-right:1px solid var(--line);background:var(--panel);overflow:auto;padding:8px}
+.side-r{border-left:1px solid var(--line);background:var(--panel);overflow:auto;padding:8px}
+.center{display:flex;flex-direction:column;min-width:0;min-height:0}
 .tlwrap{flex:1;min-width:0;position:relative}
 .timeline{position:absolute;inset:0;display:flex;flex-direction:column}
-.tlhud{display:flex;gap:14px;align-items:center;padding:3px 8px;background:var(--panel);
-       border-bottom:1px solid var(--line);font-size:10px;color:var(--dim);
-       font-variant-numeric:tabular-nums}
+.tlhud{display:flex;gap:10px;align-items:center;padding:2px 8px;background:var(--panel);
+       border-bottom:1px solid var(--line);font-size:9px;color:var(--dim);
+       font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;
+       height:18px;flex:none}
+.tlhud>span{white-space:nowrap}
 .tlhud button{font-size:10px;padding:2px 7px;border:1px solid var(--line);background:#1c2128;
               color:var(--fg);border-radius:3px;cursor:pointer}
 .timeline canvas{flex:1;min-height:0}
-.inspector{width:230px;border-left:1px solid var(--line);background:var(--panel);
-           padding:8px 10px;overflow:auto}
+
 .inspector h3{margin:12px 0 5px;font-size:10px;letter-spacing:1px;color:var(--dim);font-weight:600}
 .inspector h3:first-child{margin-top:0}
 .k{font-size:11px;font-variant-numeric:tabular-nums}
@@ -82,8 +86,8 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .oscin .row .addr{flex:1;min-width:0}
 .remotes{font-size:10px;color:var(--amber);margin-top:3px}
 .dim{color:var(--dim)}
-.projbar{display:flex;align-items:center;gap:6px;padding:5px 10px;background:#11161d;
-         border-bottom:1px solid var(--line);font-size:11px}
+.projbar{display:flex;align-items:center;gap:5px;padding:3px 10px;background:#11161d;
+         border-bottom:1px solid var(--line);font-size:10px;white-space:nowrap;overflow:hidden}
 .projbar button{font-size:11px;padding:3px 9px;border:1px solid var(--line);
                 background:#1c2128;color:var(--fg);border-radius:4px;cursor:pointer}
 .projbar button:hover{border-color:var(--blue)}
@@ -169,3 +173,58 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .ctxmenu button:disabled{color:var(--dim);cursor:default;opacity:.45}
 .ctxmenu button.danger{color:var(--red)}
 .ctxmenu .sep{height:1px;background:var(--line);margin:4px 2px}
+
+/* ---- reference-style shell ---- */
+.menubar{display:flex;gap:2px;align-items:center;padding:0 8px;height:26px;
+  background:var(--panel);border-bottom:1px solid var(--line);font-size:11px}
+.menubar button{background:transparent;border:0;color:var(--fg);font-size:11px;
+  padding:3px 9px;border-radius:3px;cursor:pointer}
+.menubar button:hover{background:#21262d}
+.chips{display:flex;gap:6px;align-items:center;margin-left:auto}
+.chip{font-size:10px;padding:3px 8px;border:1px solid var(--line);border-radius:3px;
+  background:#0d1117;color:var(--dim);white-space:nowrap}
+.chip b{color:var(--fg)}
+.chip.on{border-color:var(--green);color:var(--green)}
+
+.pane{background:#11161d;border:1px solid var(--line);border-radius:5px;
+  padding:6px 8px;margin-bottom:8px}
+.pane h4{margin:0 0 6px;font-size:9px;letter-spacing:1px;color:var(--dim);
+  font-weight:600;display:flex;align-items:center;gap:6px}
+.pane h4 .spacer{flex:1}
+
+/* big transport readout, like the reference's HIỆN TẠI / CÒN LẠI / CUE TIẾP THEO */
+.readouts{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;padding:8px;
+  background:#0d1117;border-bottom:1px solid var(--line)}
+.readout{background:#11161d;border:1px solid var(--line);border-radius:5px;
+  padding:6px 8px;text-align:center}
+.readout .lbl{font-size:8px;letter-spacing:1.4px;color:var(--dim);font-weight:600}
+.readout .val{font:600 19px ui-monospace;font-variant-numeric:tabular-nums;
+  color:var(--green);letter-spacing:1px;margin-top:2px}
+.readout .val.small{font-size:13px}
+.readout .sub{font-size:9px;color:var(--dim);margin-top:2px}
+
+/* cue list rows */
+.cuelist{list-style:none;margin:0;padding:0;font-size:11px}
+.cuelist li{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;
+  cursor:pointer;border:1px solid transparent}
+.cuelist li:hover{background:#1c2128}
+.cuelist li.sel{background:#1f6feb33;border-color:var(--blue)}
+.cuelist .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cuelist .fr{color:var(--dim);font-variant-numeric:tabular-nums;font-size:10px}
+.cuelist .dot{width:6px;height:6px;border-radius:50%;background:var(--green);flex:none}
+.search{width:100%;font-size:11px;padding:4px 7px;background:#0d1117;
+  border:1px solid var(--line);border-radius:4px;color:var(--fg)}
+.btnrow{display:flex;gap:5px;margin-top:6px}
+.btnrow button{flex:1;font-size:10px;padding:4px 0;border:1px solid var(--line);
+  background:#1c2128;color:var(--fg);border-radius:4px;cursor:pointer}
+.btnrow button:hover{border-color:var(--blue)}
+
+/* ---- closer to the reference's visual weight ---- */
+.pane{background:#12171e}
+.pane h4{color:#9aa4af;font-size:9px;letter-spacing:1.2px}
+.readout{background:#12171e;border-radius:6px}
+.readout .val{font-size:20px}
+.menubar{background:#161b22;border-bottom:1px solid #21262d}
+.menubar button{color:#c9d1d9}
+.cuelist li.sel{background:#1f6feb26;border-color:#1f6feb}
+.chip{background:#0d1117;border-color:#21262d}

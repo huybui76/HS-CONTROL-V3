@@ -297,7 +297,7 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
            data-draw-max={stats.maxMs.toFixed(3)}
            data-peak-fetches={stats.peakFetches}>
         <span>{cues.length} cue{cues.length === 1 ? '' : 's'}</span>
-        <span data-testid="clip-geometry">
+        <span data-testid="clip-geometry" style={{overflow:'hidden',textOverflow:'ellipsis',maxWidth:280}}>
           {audio.length === 0 ? 'no clips'
             : audio.map((a) => {
                 const r = audioRect(a.id);
@@ -305,11 +305,9 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
               }).join(' | ')}
         </span>
         <span data-testid="fps">{stats.fps > 0 ? stats.fps.toFixed(0) + ' fps' : '— fps'}</span>
-        <span>max {stats.maxMs.toFixed(2)} ms</span>
-        <span>canvas {Math.round(size.w)}x{Math.round(size.h)}</span>
-        <span>audio {audio.length} · peaks {(audio[0]?.peaks.length ?? 0)}</span>
+        <span>audio {audio.length}</span>
         <span data-testid="draws">draws {stats.draws}</span>
-        <span data-testid="last-draw">last {stats.lastDrawMs.toFixed(3)}ms · max {stats.maxMs.toFixed(3)}ms</span>
+        <span data-testid="last-draw">max {stats.maxMs.toFixed(2)}ms</span>
         <span>{pxPerFrame.toFixed(2)} px/f</span>
         <span>{selected.size} selected</span>
         <button onClick={() => setPxPerFrame((p) => Math.min(200, p * 1.4))}>zoom +</button>

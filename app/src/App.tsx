@@ -22,6 +22,8 @@ export default function App() {
   const [rates, setRates] = useState<import('./api').RateOption[]>([]);
   const [diag, setDiag] = useState<{ sent: number; held: number; epoch: number; uptime_s: number } | null>(null);
   const [clipboardCount, setClipboardCount] = useState(0);
+  // left panel: cue search, mirroring the reference's "Tìm cue" box
+  const [cueFilter, setCueFilter] = useState('');
   const fps = useMemo(() => {
     const n = Number(snap.rate);
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
@@ -298,6 +300,19 @@ export default function App() {
     return nextCue;
   }, [selected, snap.cues, nextCue]);
 
+  // Remaining time = distance to the last enabled cue, like the reference's CÒN LẠI.
+  const remaining = useMemo(() => {
+    const last = snap.cues.filter((c) => c.enabled)
+      .reduce((m, c) => Math.max(m, c.trigger_frame), 0);
+    return Math.max(0, last - snap.frame);
+  }, [snap.cues, snap.frame]);
+
+  const shownCues = useMemo(() => {
+    const q = cueFilter.trim().toLowerCase();
+    const list = q ? snap.cues.filter((c) => c.name.toLowerCase().includes(q)) : snap.cues;
+    return [...list].sort((a, b) => a.trigger_frame - b.trigger_frame);
+  }, [snap.cues, cueFilter]);
+
   const upcoming = useMemo(
     () => snap.cues.filter((c) => c.enabled && c.trigger_frame > snap.frame)
       .sort((a, b) => a.trigger_frame - b.trigger_frame).slice(0, 5),
@@ -305,123 +320,163 @@ export default function App() {
 
   return (
     <div className="app">
-      <header className="topbar">
-        <div className="brand">SHOW<span>CONTROL</span></div>
-        <div className="field">PROJECT <b>Untitled</b></div>
-        <div className="field">FPS <b>{snap.rate}</b></div>
+      {/* menu bar: the reference puts the document actions here, not in the toolbar */}
+      <div className="menubar">
+        <button onClick={addCue}>Cue</button>
+        <button onClick={() => void doCopy()}>Copy</button>
+        <button onClick={() => void doPaste()}>Paste</button>
+        <button onClick={() => void doCut()}>Cut</button>
+        <button onClick={() => void doDuplicate()}>Duplicate</button>
+        <button onClick={() => void doDelete()}>Delete</button>
+        <ProjectBar onChanged={() => setStatus('project changed')} />
         <div className="spacer" />
-        <button className={`mode ${snap.transport_mode}`} onClick={setMode}
-                title="SAFE sends nothing. LIVE sends real output.">
-          {snap.transport_mode === 'safe' ? '◼ SAFE' : '● LIVE'}
-        </button>
-        <div className="status" data-testid="status">{status}</div>
-      </header>
-
-      <div className="clockline">
-        <div className="tc" data-testid="timecode">{snap.timecode}</div>
-        <div className="fsm" data-testid="state">{snap.state}</div>
-        <div className="spacer" />
-        <div className="field">FWD <b data-testid="forwarded">{snap.forwarded}</b></div>
-        <div className="field">SAFE-DROP <b data-testid="dropped">{snap.dropped_safe}</b></div>
-        <div className="field">HELD <b data-testid="held">{snap.held}</b></div>
+        <div className="chips">
+          <span className="chip">FPS <b>{snap.rate}</b></span>
+          <span className="chip"><b data-testid="timecode">{snap.timecode}</b></span>
+          <span className="chip" data-testid="state">{snap.state}</span>
+          <span className="chip">FWD <b>{snap.forwarded}</b></span>
+          <span className="chip">HELD <b>{snap.held}</b></span>
+          <button className={`mode ${snap.transport_mode}`} onClick={setMode}
+                  title="SAFE sends nothing. LIVE sends real output.">
+            {snap.transport_mode === 'safe' ? '◼ SAFE' : '● LIVE'}
+          </button>
+        </div>
       </div>
 
-      <ProjectBar onChanged={() => setStatus('project changed')} />
-
-      <nav className="transport">
-        <button onClick={() => nudge(-5)} title="-5 s">«</button>
-        <button onClick={() => nudge(-1)} title="-1 s">‹</button>
-        <button onClick={play} data-testid="play" title="Play (Space)">▶</button>
-        <button onClick={pause} data-testid="pause" title="Pause (Space)">❚❚</button>
-        <button onClick={stop} data-testid="stop" title="Stop">■</button>
-        <button onClick={() => nudge(1)} title="+1 s">›</button>
-        <button onClick={() => nudge(5)} title="+5 s">»</button>
-        <button onClick={addCue} data-testid="add-cue" title="Add cue at playhead">+ Cue</button>
-        <span className="hint">space · home · ←/→ (±1 s) · shift ±5 s</span>
-      </nav>
-
       <div className="main">
-        <section className="tlwrap">
-          <Timeline
-            cues={snap.cues} audio={audioClips} frame={snap.frame} fps={fps}
-            selected={selected} onSelect={setSelected} onSeek={seek}
-            clipboardCount={clipboardCount}
-            onTrim={async (id, edge, frame) => {
-              if (!api.isTauri) return;
-              try { await api.trimClip(id, edge, frame); await refreshCues(); }
-              catch (e2) { setStatus(`trim failed: ${e2}`); }
-            }}
-            onContextAction={(a) => {
-              if (a === 'copy') void doCopy();
-              else if (a === 'paste') void doPaste();
-              else if (a === 'cut') void doCut();
-              else if (a === 'duplicate') void doDuplicate();
-              else if (a === 'delete') void doDelete();
-              else if (a === 'addCue') void addCue();
-            }}
-            onMoveCue={(id, f) => { if (api.isTauri) api.moveCueToFrame(id, f); }}
-          />
+        {/* ---------- LEFT: folders, cue list, media ---------- */}
+        <aside className="side-l">
+          <div className="pane">
+            <h4>DANH SÁCH CUE<span className="spacer" />
+              <button className="chip" onClick={addCue} data-testid="add-cue">+ Cue</button>
+            </h4>
+            <input className="search" placeholder="Tìm cue…" value={cueFilter}
+                   onChange={(e) => setCueFilter(e.target.value)} data-testid="cue-search" />
+            <ul className="cuelist" data-testid="cue-list">
+              {shownCues.map((c) => (
+                <li key={c.id} className={selected.has(c.id) ? 'sel' : ''}
+                    onClick={() => setSelected(new Set([c.id]))}
+                    onDoubleClick={() => seek(c.trigger_frame)}>
+                  <span className={`dot ${c.mode}`} />
+                  <span className="nm">{c.name}</span>
+                  <span className="fr">{c.trigger_frame}f</span>
+                </li>
+              ))}
+              {shownCues.length === 0 && <li><span className="nm" style={{ color: 'var(--dim)' }}>
+                chưa có cue — nhấn + Cue</span></li>}
+            </ul>
+          </div>
+
+          <div className="pane">
+            <h4>FOLDERS</h4>
+            <ul className="cuelist">
+              {snap.folders.map((f) => (
+                <li key={f.id}><span className="nm">{f.name}</span>
+                  <span className="fr">{f.cue_count}</span></li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="pane">
+            <h4>MEDIA</h4>
+            <MediaLibrary onPlace={placeAudio} frame={snap.frame} fps={fps} />
+          </div>
+        </aside>
+
+        {/* ---------- CENTER: readouts, transport, timeline ---------- */}
+        <section className="center">
+          <div className="readouts">
+            <div className="readout">
+              <div className="lbl">HIỆN TẠI</div>
+              <div className="val" data-testid="tc-big">{snap.timecode}</div>
+            </div>
+            <div className="readout">
+              <div className="lbl">CÒN LẠI</div>
+              <div className="val" data-testid="remaining">{formatTimecode(remaining, fps)}</div>
+            </div>
+            <div className="readout">
+              <div className="lbl">CUE TIẾP THEO</div>
+              <div className="val small" data-testid="next-cue">
+                {nextCue ? nextCue.name : '—'}
+              </div>
+              <div className="sub">{nextCue ? `${nextCue.trigger_frame}f` : 'không có cue nào'}</div>
+            </div>
+          </div>
+
+          <nav className="transport">
+            <button onClick={() => nudge(-5)} title="-5 s">«</button>
+            <button onClick={() => nudge(-1)} title="-1 s">‹</button>
+            <button onClick={play} data-testid="play" title="Play (Space)">▶</button>
+            <button onClick={pause} data-testid="pause" title="Pause (Space)">❚❚</button>
+            <button onClick={stop} data-testid="stop" title="Stop">■</button>
+            <button onClick={() => nudge(1)} title="+1 s">›</button>
+            <button onClick={() => nudge(5)} title="+5 s">»</button>
+            <button onClick={addCue} title="Add cue at playhead">+ Cue</button>
+            <span className="hint">space · home · ←/→ (±1 s) · shift ±5 s</span>
+            <span className="spacer" />
+            <span className="hint" data-testid="status">{status}</span>
+          </nav>
+
+          <div className="tlwrap">
+            <Timeline
+              cues={snap.cues} audio={audioClips} frame={snap.frame} fps={fps}
+              selected={selected} onSelect={setSelected} onSeek={seek}
+              clipboardCount={clipboardCount}
+              onTrim={async (id, edge, frame) => {
+                if (!api.isTauri) return;
+                try { await api.trimClip(id, edge, frame); await refreshCues(); }
+                catch (e2) { setStatus(`trim failed: ${e2}`); }
+              }}
+              onContextAction={(a) => {
+                if (a === 'copy') void doCopy();
+                else if (a === 'paste') void doPaste();
+                else if (a === 'cut') void doCut();
+                else if (a === 'duplicate') void doDuplicate();
+                else if (a === 'delete') void doDelete();
+                else if (a === 'addCue') void addCue();
+              }}
+              onMoveCue={(id, f) => { if (api.isTauri) api.moveCueToFrame(id, f); }}
+            />
+          </div>
         </section>
-        <aside className="inspector">
-          <MediaLibrary onPlace={placeAudio} frame={snap.frame} fps={fps} />
-          <h3>DIAGNOSTICS</h3>
-          <div className="k" data-testid="diag">
-            {diag
-              ? `sent ${diag.sent} · held ${diag.held} · epoch ${diag.epoch} · up ${Math.round(diag.uptime_s)}s`
-              : '—'}
+
+        {/* ---------- RIGHT: cue inspector, OSC, LTC, system ---------- */}
+        <aside className="side-r">
+          <div className="pane"><Inspector cue={inspectedCue} onChanged={() => setStatus('cue edited')} /></div>
+          <div className="pane"><OscPanel /></div>
+          <div className="pane"><LtcPanel /></div>
+          <div className="pane">
+            <h4>AUDIO</h4>
+            <div className="meter" data-testid="level">
+              <div className="fill" style={{ width: `${Math.min(100, level * 100)}%` }} />
+            </div>
+            <div className="k" data-testid="audio-diag">
+              {audioDiag
+                ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · voices ${audioDiag.voices}`
+                : 'audio not started'}
+            </div>
+            <div className="btnrow">
+              <button data-testid="audio-start" onClick={() => act(async () => {
+                if (!api.isTauri) return; await api.audioStart(); setStatus('audio started');
+              }, 'audio start')}>Bật</button>
+              <button data-testid="audio-stop" onClick={() => act(async () => {
+                if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
+              }, 'audio stop')}>Tắt</button>
+            </div>
           </div>
-          <h3>AUDIO</h3>
-          <div className="meter" data-testid="level">
-            <div className="fill" style={{ width: `${Math.min(100, level * 100)}%` }} />
+          <div className="pane">
+            <h4>HỆ THỐNG</h4>
+            <div className="k" data-testid="diag">
+              {diag
+                ? `sent ${diag.sent} · held ${diag.held} · epoch ${diag.epoch} · up ${Math.round(diag.uptime_s)}s`
+                : '—'}
+            </div>
+            <div className="k" style={{ marginTop: 4 }}>{selected.size} selected</div>
           </div>
-          <div className="k" data-testid="audio-diag">
-            {audioDiag
-              ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · voices ${audioDiag.voices}`
-              : 'audio not started'}
-          </div>
-          <div className="row2" style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-            <button data-testid="audio-start" style={{ flex: 1 }}
-                    onClick={() => act(async () => {
-                      if (!api.isTauri) return;
-                      await api.audioStart();
-                      setStatus('audio started');
-                    }, 'audio start')}>Audio On</button>
-            <button data-testid="audio-stop" style={{ flex: 1 }}
-                    onClick={() => act(async () => {
-                      if (!api.isTauri) return;
-                      await api.audioStop();
-                      setStatus('audio stopped');
-                    }, 'audio stop')}>Audio Off</button>
-          </div>
-          <Inspector cue={inspectedCue} onChanged={() => setStatus('cue edited')} />
-          <LtcPanel />
-          <OscPanel />
-          <h3>SELECTION</h3>
-          <div className="k">{selected.size} selected</div>
-          <h3>NEXT CUE</h3>
-          <div className="k" data-testid="next-cue">
-            {nextCue ? `${nextCue.name} @ ${nextCue.trigger_frame}f` : '—'}
-          </div>
-          <h3>UPCOMING</h3>
-          <ul className="up">
-            {upcoming.map((c) => (
-              <li key={c.id} onClick={() => seek(c.trigger_frame)}>
-                <span className={`dot ${c.mode}`} />
-                <span className="n">{c.name}</span>
-                <span className="f">{c.trigger_frame}f</span>
-              </li>
-            ))}
-            {upcoming.length === 0 && <li className="none">no upcoming cues</li>}
-          </ul>
-          <h3>FOLDERS</h3>
-          <ul className="up">
-            {snap.folders.map((f) => (
-              <li key={f.id}><span className="n">{f.name}</span><span className="f">{f.cue_count}</span></li>
-            ))}
-          </ul>
         </aside>
       </div>
     </div>
   );
+
 }
 
