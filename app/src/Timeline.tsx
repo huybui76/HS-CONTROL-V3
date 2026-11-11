@@ -42,8 +42,8 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
   const [drawMs, setDrawMs] = useState(0);
   // Instrumentation for the waveform QA: how many times the peaks fetch ran, and
   // how long the last draw took. Proves zoom never re-decodes.
-  const drawStats = useRef({ draws: 0, lastMs: 0, maxMs: 0 });
-  const [stats, setStats] = useState({ peakFetches: 0, lastDrawMs: 0, maxMs: 0, zoomEvents: 0, draws: 0 });
+  const drawStats = useRef({ draws: 0, lastMs: 0, maxMs: 0, frames: [] as number[], lastAt: 0 });
+  const [stats, setStats] = useState({ peakFetches: 0, lastDrawMs: 0, maxMs: 0, zoomEvents: 0, draws: 0, fps: 0 });
 
   const sorted = useRef<Cue[]>([]);
   useEffect(() => {
@@ -180,9 +180,18 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
       ctx.beginPath(); ctx.moveTo(px - 4, 0); ctx.lineTo(px + 4, 0); ctx.lineTo(px, 6); ctx.closePath(); ctx.fill();
     }
     const dt = performance.now() - t0;
-    drawStats.current.draws += 1;
-    drawStats.current.lastMs = dt;
-    if (dt > drawStats.current.maxMs) drawStats.current.maxMs = dt;
+    const d = drawStats.current;
+    d.draws += 1;
+    d.lastMs = dt;
+    if (dt > d.maxMs) d.maxMs = dt;
+    // frame pacing: time between consecutive draws (only meaningful while the UI
+    // is actually redrawing, i.e. during a scroll/zoom/playback)
+    const now = performance.now();
+    if (d.lastAt) {
+      d.frames.push(now - d.lastAt);
+      if (d.frames.length > 240) d.frames.shift();
+    }
+    d.lastAt = now;
   }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf]);
 
   useEffect(() => { draw(); }, [draw]);
@@ -196,6 +205,12 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
         draws: drawStats.current.draws,
         lastDrawMs: drawStats.current.lastMs,
         maxMs: drawStats.current.maxMs,
+        fps: (() => {
+          const f = drawStats.current.frames;
+          if (f.length < 10) return 0;
+          const avg = f.reduce((a, b) => a + b, 0) / f.length;
+          return avg > 0 ? 1000 / avg : 0;
+        })(),
       }));
     }, 300);
     return () => clearInterval(id);
@@ -234,6 +249,7 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
            data-draw-max={stats.maxMs.toFixed(3)}
            data-peak-fetches={stats.peakFetches}>
         <span>{cues.length} cue{cues.length === 1 ? '' : 's'}</span>
+        <span data-testid="fps">{stats.fps > 0 ? stats.fps.toFixed(0) + ' fps' : '— fps'}</span>
         <span>max {stats.maxMs.toFixed(2)} ms</span>
         <span>canvas {Math.round(size.w)}x{Math.round(size.h)}</span>
         <span>audio {audio.length} · peaks {(audio[0]?.peaks.length ?? 0)}</span>
