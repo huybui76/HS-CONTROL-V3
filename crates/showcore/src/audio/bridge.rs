@@ -148,6 +148,7 @@ impl<M: MixerHandle> AudioSink for BridgeSink<M> {
             }
         }
         self.last_callback = Some(now);
+        self.last_pos = pos;
         self.bridge.callbacks.fetch_add(1, Ordering::Relaxed);
         self.mixer.render_block(pos, out, channels, sample_rate);
         self.bridge.blocks.fetch_add(1, Ordering::Relaxed);

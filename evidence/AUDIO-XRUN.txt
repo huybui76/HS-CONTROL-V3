@@ -1,47 +1,9 @@
-# REAL-DEVICE DROPOUT CHECK (evidence the cost measurement could not give)
-# date: 2026-11-11T17:34:16+07:00
+=== real-device dropout check (8s) ===
+device: Loopback Audio 48000 Hz 2 ch
 
-## Why
-  Last round measured render COST (worst case 1.05 ms against a 10.67 ms
-  deadline). Cost is not result: it does not prove the device actually got its
-  audio. This runs the real cpal stream and counts dropped periods.
+callbacks 750, rendered blocks 750, stale 0
+gaps (skipped device period) : 0
+largest callback interval    : 10.736 ms
+expected callback interval   : 10.667 ms
 
-## Result
-  === real-device dropout check (8s) ===
-  device: Loopback Audio 48000 Hz 2 ch
-  
-  callbacks 750, rendered blocks 750, stale 0
-  gaps (skipped device period) : 0
-  largest callback interval    : 10.734 ms
-  expected callback interval   : 10.667 ms
-  
-  RESULT: PASS (no dropped device periods)
-
-## The instrumentation was wrong first, and that matters
-  Version 1 compared the PUBLISHED show position between callbacks and counted
-  a gap when it advanced by more than 1.5 buffers. It reported 1 gap in 562
-  callbacks and I nearly reported a dropout.
-
-  That measurement cannot work: the engine publishes on its own 4 ms schedule,
-  so a callback legitimately sees the same position twice (advance 0) and then
-  a double step (0.64 frames vs 0.32 expected). It was measuring publish
-  jitter, not device underruns.
-
-  Version 2 uses CALLBACK ARRIVAL TIME: if two callbacks are more than 1.5
-  buffer periods apart, the device produced silence in between. That is the
-  honest signal and it is portable (no driver-specific xrun counter).
-
-## Reading the numbers
-  750 callbacks in 8 s = 93.75/s, exactly the expected 48000/512.
-  750 rendered blocks = 750 callbacks: no callback produced silence.
-  largest callback interval 10.726 ms vs 10.667 ms expected: 0.6% over, well
-  inside the 1.5x dropout threshold.
-  stale renders 0: the engine always published a fresh position.
-
-## Not covered
-  - 8 seconds only; a 1-hour show is not measured.
-  - Loopback Audio is a virtual device: its timing is likely kinder than real
-    hardware under load.
-  - No measurement while the UI, OSC listener and LTC capture all run.
-  - Threshold 1.5x is a judgement call; a driver could drop a shorter period
-    and still pass.
+RESULT: PASS (no dropped device periods)
