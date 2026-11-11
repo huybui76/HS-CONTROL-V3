@@ -1,0 +1,64 @@
+# MULTI-VOICE AUDIO — and a real mixer bug
+# date: 2026-11-11T17:18:04+07:00
+
+## Why this test
+  Every previous audio measurement used ONE voice. A single voice cannot
+  expose summation bugs, per-voice gating errors, or whether a seek moves all
+  voices together. Real shows play several clips at once.
+
+## Method
+  Three pure tones (440 / 1000 / 2500 Hz) at different start frames, mixed,
+  then measured with an independently written Goertzel filter, so the analysis
+  does not share code with the mixer under test.
+
+## The bug it found
+  First run: voices starting at frame 3 and 6 measured magnitude 0.0000 while
+  the one starting at frame 0 measured 0.1500.
+
+  Cause: render_at() gated every voice with is_active_at(show_frame) - the
+  buffer START only. A voice beginning inside the buffer was skipped for the
+  ENTIRE buffer. The mixer documents itself as "a pure function of show_frame"
+  but the output depended on the caller's buffer size.
+
+  Practical impact: with a large buffer a clip that starts just after a buffer
+  boundary is silent until the next buffer - up to a full device buffer of
+  missing audio. With the current 512-frame device buffer that is ~10 ms, which
+  is why it had never been noticed.
+
+## Fix
+  render_at now splits the buffer at every voice start/end boundary inside it
+  and renders each slice at its own show position, accumulating into the right
+  offset. Slices are contiguous, so the result matches a per-sample
+  implementation. The inner loop is unchanged (render_flat).
+
+## Result after the fix
+  === three voices, distinct pitches ===
+    [PASS] voice 440 Hz present                           magnitude 0.1500
+    [PASS] voice 1000 Hz present                          magnitude 0.1500
+    [PASS] voice 2500 Hz present                          magnitude 0.1125
+    [PASS] no clipping with three voices                  peak 0.444
+  
+  === seeking repositions every voice ===
+      440 Hz after seek: magnitude 0.1500
+      1000 Hz after seek: magnitude 0.1500
+      2500 Hz after seek: magnitude 0.1500
+    [PASS] all voices survive a jump to 5 s               
+  
+  === a paused voice contributes nothing ===
+    [PASS] zero-gain voice is silent                      peak 0.000000
+  
+  === mixing is time-deterministic ===
+    [PASS] same show frame -> identical samples           
+  
+  RESULT: PASS
+  (0 failure(s))
+
+## Regression check
+  full suite: 216 passed
+  single-voice sync harness: within 1 frame, within 10 ms, resyncs=0
+
+## Not covered
+  - No test with voices at DIFFERENT source sample rates mixed together
+  - No test of clip end boundaries (a clip stopping mid-buffer)
+  - The split path allocates a temporary buffer per slice; not measured for
+    allocation cost under a real device callback

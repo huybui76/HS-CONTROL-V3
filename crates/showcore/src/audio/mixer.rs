@@ -125,6 +125,67 @@ impl Mixer {
         for s in out.iter_mut() { *s = 0.0; }
         if frames == 0 { return show_frame; }
 
+        // Split the buffer at any voice boundary that falls inside it.
+        let frames_per_show = device_sr as f64 / self.rate.as_f64();
+        let span_show = frames as f64 / frames_per_show;
+        let mut cuts: Vec<f64> = vec![show_frame, show_frame + span_show];
+        for v in self.voices.iter() {
+            let start = v.start_frame as f64;
+            let end = if v.duration_frames > 0 {
+                start + v.duration_frames as f64
+            } else {
+                // unknown length: the source end still bounds playback
+                let n = v.source.frame_count();
+                if n > 0 {
+                    let sf = n as f64 / (v.source.format().sample_rate as f64
+                        / self.rate.as_f64());
+                    start + sf - v.source_offset as f64 / (v.source.format().sample_rate
+                        as f64 / self.rate.as_f64())
+                } else {
+                    f64::INFINITY
+                }
+            };
+            for b in [start, end] {
+                if b > show_frame && b < show_frame + span_show { cuts.push(b); }
+            }
+        }
+        cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        cuts.dedup();
+
+        if cuts.len() > 2 {
+            // Render each slice at its own position, into the right offset.
+            let mut acc_frame = show_frame;
+            for w in cuts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let f0 = ((a - show_frame) * frames_per_show).round() as usize;
+                let f1 = ((b - show_frame) * frames_per_show).round() as usize;
+                let n = f1.saturating_sub(f0).min(frames - f0.min(frames));
+                if n > 0 {
+                    let mut tmp = vec![0.0f32; n * ch];
+                    self.render_flat(a, &mut tmp, channels, device_sr);
+                    let dst = &mut out[f0 * ch..(f0 + n) * ch];
+                    for (d, s) in dst.iter_mut().zip(tmp.iter()) { *d += *s; }
+                }
+                acc_frame = b;
+            }
+            let _ = acc_frame;
+            return show_frame + span_show;
+        }
+
+        self.render_flat(show_frame, out, channels, device_sr);
+        show_frame + span_show
+    }
+
+    /// Render one buffer without splitting at voice boundaries.
+    ///
+    /// Callers should use `render_at`; this exists so the split path can recurse
+    /// into a plain render for each slice.
+    fn render_flat(&mut self, show_frame: f64, out: &mut [f32], channels: u16, device_sr: u32) {
+        let ch = channels as usize;
+        let frames = if ch == 0 { 0 } else { out.len() / ch };
+        for s in out.iter_mut() { *s = 0.0; }
+        if frames == 0 { return; }
+
         let frames_per_show_frame = device_sr as f64 / self.rate.as_f64();
         let show_frames_in_buffer = frames as f64 / frames_per_show_frame;
         let mut mixed = 0u32;
@@ -252,7 +313,7 @@ impl Mixer {
 
         self.stats.frames_rendered += frames as u64;
         self.stats.voices_mixed_max = self.stats.voices_mixed_max.max(mixed);
-        show_frame + show_frames_in_buffer
+        let _ = show_frame + show_frames_in_buffer;
     }
 }
 

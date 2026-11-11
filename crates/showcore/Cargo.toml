@@ -49,6 +49,10 @@ name = "list_inputs"
 path = "src/bin/list_inputs.rs"
 
 [[bin]]
+name = "audio_multi"
+path = "src/bin/audio_multi.rs"
+
+[[bin]]
 name = "ltc_app_path"
 path = "src/bin/ltc_app_path.rs"
 
