@@ -170,6 +170,9 @@ export const api = {
   setRate: (num: number, den: number, dropFrame: boolean) =>
     call<void>('set_rate', { num, den, dropFrame }),
   availableRates: () => call<RateOption[]>('available_rates'),
+  // test-only: open by path, bypassing the native panel
+  debugOpenProject: (path: string) =>
+    call<{ clips: number; cues: number; media: number }>('debug_open_project', { path }),
   save: (path: string) => call<void>('save_project', { path }),
   load: (path: string) => call<void>('load_project', { path }),
 };

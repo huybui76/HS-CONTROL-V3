@@ -440,6 +440,31 @@ fn set_cue_field(st: State<AppState>, id: String, field: String, value: serde_js
     Ok(())
 }
 
+/// Open a project by absolute path without the native file panel.
+///
+/// The macOS open sheet could not be driven reliably from automation, which made
+/// end-to-end verification of a loaded project impossible. This exists so tests can
+/// exercise the real load path; it is not part of the operator UI.
+#[tauri::command]
+fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::Value, String> {
+    let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+    let mut g = st.lock();
+    g.project = l.project;
+    g.package = Some(std::path::PathBuf::from(&path));
+    g.history.clear();
+    g.dirty = false;
+    g.revision = g.revision.wrapping_add(1);
+    let r = g.project.rate;
+    g.engine.set_rate(r);
+    let snapshot = g.project.clone();
+    g.engine.replace_project(snapshot);
+    Ok(serde_json::json!({
+        "clips": g.project.clips.len(),
+        "cues": g.project.cues.len(),
+        "media": g.project.media.len(),
+    }))
+}
+
 #[tauri::command]
 fn save_project(st: State<AppState>, path: String) -> Result<(), String> {
     let mut g = st.lock();
@@ -1220,7 +1245,7 @@ pub fn run() {
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
-            trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
+            debug_open_project, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
         .build(tauri::generate_context!())

@@ -49,6 +49,14 @@ name = "list_inputs"
 path = "src/bin/list_inputs.rs"
 
 [[bin]]
+name = "app_load_big"
+path = "src/bin/app_load_big.rs"
+
+[[bin]]
+name = "edit_stress"
+path = "src/bin/edit_stress.rs"
+
+[[bin]]
 name = "edit_e2e"
 path = "src/bin/edit_e2e.rs"
 

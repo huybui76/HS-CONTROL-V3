@@ -11,6 +11,7 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
   const [rates, setRates] = useState<RateOption[]>([]);
   const [rateErr, setRateErr] = useState('');
   const [hist, setHist] = useState({ undo: false, redo: false, depth: 0 });
+  const [debugPath, setDebugPath] = useState('');
   // A promise-backed modal. window.confirm() does not block inside a Tauri
   // webview (it resolves immediately), which made the quit guard auto-confirm.
   const [ask, setAsk] = useState<{ text: string; resolve: (ok: boolean) => void } | null>(null);
@@ -128,6 +129,18 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
       <button onClick={doOpen} data-testid="proj-open">Open…</button>
       <button onClick={() => doSave(false)} data-testid="proj-save">Save</button>
       <span className="sep" />
+      <input data-testid="debug-path" placeholder="/path/to.showproj"
+             value={debugPath} onChange={(e) => setDebugPath(e.target.value)}
+             style={{ width: 210, fontSize: 11 }} />
+      <button data-testid="debug-open" title="open by path (test affordance)"
+              onClick={async () => {
+                if (!debugPath || !api.isTauri) return;
+                try {
+                  const r = await api.debugOpenProject(debugPath);
+                  setMsg(`opened ${r.clips} clips, ${r.cues} cues`);
+                  onChanged(); await refresh();
+                } catch (e) { setMsg(`open failed: ${e}`); }
+              }}>Open path</button>
       <button data-testid="autosave-now" title="write the autosave mirror now"
               onClick={async () => {
                 if (!api.isTauri) return;

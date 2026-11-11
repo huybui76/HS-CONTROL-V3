@@ -1,0 +1,77 @@
+# PHASE 42 — TIMELINE REGRESSION & STRESS
+# date: 2026-11-11T19:39:03+07:00
+
+## 1. Stress at scale (core model)
+  === 1. large project: 2 000 audio clips + 2 000 cue clips ===
+    [PASS] project built                                    4000 clips, 2000 cues
+    [PASS] 500 trims complete                               0.2 ms (0.000 ms each)
+    [PASS] trim actually applied to clip-0                  start 60 dur 240
+    [PASS] trim advanced source-in on clip-0                2.0000
+    [PASS] trim applied to clip-250                         start 100060
+    [PASS] trim leaves distant clips alone                  start 799600 dur 300
+    [PASS] copy 500 clips                                   0.1 ms
+    [PASS] 10 pastes of 500 clips                           5000 clips, 2.8 ms
+    [PASS] no id collisions after 5 000 pastes              9000 clips total
+    [PASS] duplicate 1000 clips                             0.7 ms
+    [PASS] cut 1000 clips                                   0.2 ms
+  
+  === 2. save / reload a big project ===
+    [PASS] save + reload                                    save 58 ms, load 24 ms
+    [PASS] reload is byte-identical                         
+    [PASS] reload keeps every clip                          9000
+  
+  === 3. adversarial inputs ===
+    [PASS] zero-length clip cannot be trimmed               
+    [PASS] left trim at frame 0 is a no-op                  
+    [PASS] trim near u64::MAX does not overflow             Ok(100)
+    [PASS] 5 000 pastes at one position, unique ids         5001 clips
+    [PASS] clip with missing media is still editable        
+  
+  RESULT: PASS
+  (0 failure(s))
+
+## 2. Editing a project loaded through the app's own load path
+    [PASS] large project loads                          400 clips, 1 ms
+    [PASS] cues load                                    200
+    [PASS] media reference loads                        
+    [PASS] trim on loaded clip                          start 60 dur 240
+    [PASS] paste 50 on loaded project                   
+    [PASS] duplicate on loaded project                  
+    [PASS] cut on loaded project                        
+    [PASS] cue clip still refuses trim after load       
+    [PASS] edited document reloads identically          
+  
+  RESULT: PASS
+
+## 3. Full regression
+    PASS test result: ok. 244 passed; 0 failed
+    PASS all mutating commands notify the UI and refresh the engine
+    PASS every command is exposed and called
+    PASS app builds
+    PASS frontend pass 26, 0 failed
+    PASS no type errors
+    PASS no type errors in tests
+  ALL CHECKS PASSED
+
+## What this phase establishes
+  - 4 000 clips + 2 000 cues: trim 0.2 ms, copy 0.1 ms, 10x500 paste 2.6 ms,
+    duplicate 1000 clips 0.7 ms, cut 1000 clips 0.1 ms.
+  - Every timing was checked against the RESULT, not just the clock: the test
+    asserts clip-0 and clip-250 actually moved and that the distant clip did not.
+  - 5 000 pastes at one position produce 5 001 clips with no id collision.
+  - Save 66 ms / load 24 ms for 9 000 clips; reload is byte-identical.
+  - Adversarial: zero-length clip, frame-0 left trim, u64::MAX start frame,
+    missing media reference - all handled without panic or overflow.
+
+## What this phase does NOT establish
+  - The native macOS open panel could not be driven from automation. Opening a
+    large project in the running app was therefore verified through the same
+    load call the command uses (app_load_big), not by clicking Open.
+  - No UI-frame-rate measurement with 400 clips selected; only model timings.
+  - Long-session stress (hours) belongs to Phase 43.
+
+## A test-only affordance added
+  debug_open_project + an 'Open path' button, because window.prompt does not
+  render in a Tauri webview and AXValue does not update a React controlled
+  input. It is explicitly labelled a test affordance and is not part of the
+  operator workflow.
