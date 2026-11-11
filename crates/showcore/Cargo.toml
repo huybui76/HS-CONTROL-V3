@@ -33,6 +33,14 @@ name = "src_trace"
 path = "src/bin/src_trace.rs"
 
 [[bin]]
+name = "cue_osc_e2e"
+path = "src/bin/cue_osc_e2e.rs"
+
+[[bin]]
+name = "load_check"
+path = "src/bin/load_check.rs"
+
+[[bin]]
 name = "media_e2e"
 path = "src/bin/media_e2e.rs"
 

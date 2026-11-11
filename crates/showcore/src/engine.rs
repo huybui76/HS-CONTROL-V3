@@ -309,7 +309,17 @@ impl PlaybackEngine {
                 SchedAction::HoldEnd { cue_id, epoch } => (cue_id.clone(), EmissionKind::HoldEnd, *epoch),
             };
             let (address, args) = match project.cues.get(&cue_id) {
-                Some(c) => (c.osc_address.clone(), c.args.clone()),
+                Some(c) => {
+                    // Hold cues encode their asserted value as an int (1 down, 0 up).
+                    // Every other cue ships its own arguments verbatim.
+                    let args = if c.mode == crate::model::cue::CueMode::Hold {
+                        let v = if matches!(kind, EmissionKind::HoldEnd) { 0 } else { 1 };
+                        vec![crate::model::cue::OscArg::Int(v)]
+                    } else {
+                        c.args.clone()
+                    };
+                    (c.osc_address.clone(), args)
+                }
                 None => continue,
             };
             // Route to every enabled OSC output configured on the project.

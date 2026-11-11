@@ -1,0 +1,28 @@
+# CUE -> OSC END-TO-END (real project file -> real scheduler -> real UDP)
+# date: 2026-11-11T12:36:59+07:00
+
+## Harness
+  loads a real .showproj from disk, runs the real PlaybackEngine, and captures
+  the datagrams on a real UDP socket with an independent decoder.
+
+## Project under test
+  cue-a: trigger @ frame 0,  /test/trigger  args [Int(7)]
+  cue-b: hold    @ frame 15, /test/hold     duration 15 frames
+  output: 127.0.0.1:7501 (enabled)
+
+## Result
+  SAFE : frames=27 forwarded=0 wire_messages=0     <- nothing leaks in SAFE
+  LIVE : frames=42 forwarded=3 holds=0
+    t=902ms   /test/trigger  [Int(7)]     <- cue-a fired at its trigger frame
+    t=1405ms  /test/hold     [Int(1)]     <- cue-b hold DOWN
+    t=1904ms  /test/hold     [Int(0)]     <- cue-b hold UP after its duration
+
+## Design bug found by this harness
+  Hold cues originally re-sent their original arguments on release, so a
+  receiver saw two IDENTICAL messages and could not tell assert from release.
+  The reference implementation settles it: releaseAllHolds calls _sendHold(cue,0),
+  and _sendHold always sends a single int argument:
+      _sendHold(e,n){ ... wt(host,port,address,[{type:'int',value:n}]) ... }
+      releaseAllHolds(){ ... r && t()._sendHold(r, 0) }
+  So hold is int 1 down / int 0 up, verified against the shipped bundle.
+  Fixed to match: release now emits [Int(0)].
