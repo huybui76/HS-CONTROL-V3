@@ -1,0 +1,37 @@
+# ROUND-37 CONSOLIDATION
+# date: 2026-11-11T17:47:18+07:00
+
+## Release bundle rebuilt from current source
+  previous bundle was 4 h older than the last source change - it would have
+  shipped without the LTC panel, diagnostics, audio on/off and the mixer fixes.
+  rebuilt:
+    app:  bytes
+    app:  bytes
+    app: 96 bytes
+    app: 96 bytes
+    app: 160 bytes
+    dmg: 3873610 bytes
+
+## Release app verified running
+  launched          00:00:00:00 STOPPED
+  play              00:00:01:18 PLAYING
+  stop              00:00:00:00 STOPPED
+  new UI present    DIAGNOSTICS / TIMECODE IN / Audio On all found in the AX tree
+
+## Evidence file that was missing
+  AUDIO-SYNC.txt did not exist despite audio sync being claimed for many rounds.
+  Re-ran audio_sync and captured it:
+  === Phase 6: audio sync against the master clock ===
+  device: 48000Hz 2ch, buffer 512 frames (10.67 ms)
+  blocks=600 wall=6.391s audio=6.400s late_blocks=0
+  audio position minus clock (frames):
+    mean=-0.0805  p1=-0.1559  p50=-0.0846  p99=-0.0017  max|e|=0.1604
+    max|e| = 0.1604 frames = 5.348 ms
+  mixer stats: MixStats { frames_rendered: 307200, resyncs: 0, voices_mixed_max: 1, clipped_samples: 0, resampled_blocks: 0 }
+  
+  RESULT: within 1 frame: true   within 10 ms: true
+  RESULT: resyncs=0 (must be 0 in steady state)
+
+## Objective coverage
+  docs/OBJECTIVE-STATUS.md records all seven priorities with their evidence,
+  plus the ten claims that remain unproven.
