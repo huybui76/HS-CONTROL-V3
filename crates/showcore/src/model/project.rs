@@ -6,7 +6,7 @@ use super::timeline::{Clip, Folder};
 use crate::time::Rate;
 
 /// Current schema version. Bump on any breaking model change and add a migration.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// A media reference. Media bytes never live in this document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

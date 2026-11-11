@@ -1,0 +1,28 @@
+# PHASE 48 — VERSIONING AND MIGRATION
+
+## A real data-loss bug, found by writing the migration test
+
+  Phase 41 added `placed: bool` to Cue with `#[serde(default)]`. A v1 document
+  has no such field, so serde defaulted it to false - which means EVERY existing
+  cue from an older project would silently vanish from the timeline on open.
+  Nothing caught it because no test loaded a v1 document.
+
+## Fixes
+  1. SCHEMA_VERSION 1 -> 2, with an explicit v1 -> v2 migration: a cue that had a
+     clip reference, sat at a non-zero trigger frame, or was not confined to a
+     folder is marked placed.
+  2. Protocol now accepts lower-case "osc"/"midi" as aliases. A hand-edited or
+     older document with different capitalisation was refused outright.
+
+## Tests: 8, all passing
+  test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 289 filtered out; finished in 0.00s
+
+## What each test pins
+  - a v1 document still loads in a v2 app
+  - migrated_from reports Some(1) so the UI can tell the operator
+  - re-migrating an already-current document reports no migration
+  - a v1 cue is still visible on the timeline  <- the bug above
+  - a v1 cue at frame 300 counts as placed
+  - the written document carries the current schema version
+  - a document from a NEWER app version is refused, not guessed at
+  - a v0 document has its top-level tracks lifted into a folder

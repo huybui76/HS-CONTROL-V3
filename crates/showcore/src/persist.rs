@@ -64,6 +64,45 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
         value["schema_version"] = serde_json::json!(1);
     }
 
+    // v1 -> v2: `placed` and `folder_id` were added to Cue. A v1 document has
+    // neither, and serde would default `placed` to false, silently removing every
+    // existing cue from the timeline. Any cue that already carried a trigger frame
+    // or a clip was, by definition, on the timeline.
+    if found < 2 {
+        let clip_cues: std::collections::HashSet<String> = value
+            .get("clips")
+            .and_then(|c| c.as_object())
+            .map(|m| m.values()
+                .filter_map(|c| c.get("cue_id").and_then(|v| v.as_str()).map(str::to_string))
+                .collect())
+            .unwrap_or_default();
+
+        let in_folder: std::collections::HashSet<String> = value
+            .get("folders")
+            .and_then(|f| f.as_array())
+            .map(|folders| folders.iter()
+                .flat_map(|f| f.get("children").and_then(|c| c.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>())
+                    .unwrap_or_default())
+                .collect())
+            .unwrap_or_default();
+
+        if let Some(cues) = value.get_mut("cues").and_then(|c| c.as_object_mut()) {
+            for (id, cue) in cues.iter_mut() {
+                if let Some(o) = cue.as_object_mut() {
+                    if !o.contains_key("placed") {
+                        // placed unless it lives only inside a folder with no clip
+                        let on_timeline = clip_cues.contains(id)
+                            || in_folder.contains(id) == false
+                            || o.get("trigger_frame").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
+                        o.insert("placed".into(), serde_json::json!(on_timeline));
+                    }
+                }
+            }
+        }
+        value["schema_version"] = serde_json::json!(2);
+    }
+
     let project: Project = serde_json::from_value(value)
         .map_err(|e| ProjectError::Malformed(e.to_string()))?;
     project.validate()?;
@@ -284,5 +323,103 @@ mod tests {
         assert_eq!(l.project.rate, Rate::FPS_29_97);
         assert!(l.project.drop_frame);
         std::fs::remove_dir_all(&d).ok();
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    /// A v1 document as it was actually written before `placed` existed.
+    fn v1_doc(cue_on_timeline: bool) -> serde_json::Value {
+        let cue = serde_json::json!({
+            "id": "cue-1", "name": "Cue 1", "protocol": "osc", "mode": "trigger",
+            "osc_address": "/x", "args": [{"type": "int", "value": 1}],
+            "enabled": true, "duration_frames": 90,
+            "trigger_frame": if cue_on_timeline { 0 } else { 300 },
+            "color": "#46f0b0"
+        });
+        serde_json::json!({
+            "schema_version": 1,
+            "name": "old",
+            "rate": {"num": 30, "den": 1},
+            "drop_frame": false,
+            "offset_frames": 0,
+            "active_folder_id": "main",
+            "folders": [{ "id": "main", "name": "Chính", "color": "",
+                          "offset_frames": 0, "children": [], "tracks": [] }],
+            "cues": { "cue-1": cue },
+            "clips": {},
+            "media": []
+        })
+    }
+
+    #[test]
+    fn a_v1_document_still_loads() {
+        let loaded = migrate(v1_doc(true)).expect("a v1 file must open in a v2 app");
+        assert_eq!(loaded.project.cues.len(), 1);
+    }
+
+    #[test]
+    fn v1_is_reported_as_migrated_from() {
+        let loaded = migrate(v1_doc(true)).unwrap();
+        assert_eq!(loaded.migrated_from, Some(1), "the caller must be able to say which version it came from");
+    }
+
+    #[test]
+    fn a_fresh_document_reports_no_migration() {
+        let loaded = migrate(v1_doc(true)).unwrap();
+        let fresh = serde_json::to_value(&loaded.project).unwrap();
+        let again = migrate(fresh).unwrap();
+        assert_eq!(again.migrated_from, None);
+    }
+
+    #[test]
+    fn migration_keeps_existing_cues_visible_on_the_timeline() {
+        // THE BUG THIS FIXES: `placed` defaults to false, so without the migration
+        // every cue from a v1 file disappears from the timeline.
+        let loaded = migrate(v1_doc(true)).unwrap();
+        let cue = &loaded.project.cues["cue-1"];
+        assert!(cue.placed, "a v1 cue must not silently leave the timeline");
+    }
+
+    #[test]
+    fn a_v1_cue_with_a_nonzero_trigger_is_placed() {
+        let loaded = migrate(v1_doc(false)).unwrap();
+        assert!(loaded.project.cues["cue-1"].placed,
+                "a cue at frame 300 was placed by definition");
+    }
+
+    #[test]
+    fn a_v1_document_gets_the_current_schema_version_written_back() {
+        let loaded = migrate(v1_doc(true)).unwrap();
+        let json = to_json(&loaded.project).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schema_version"], serde_json::json!(crate::model::project::SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn a_document_newer_than_the_app_is_refused_not_guessed() {
+        let mut doc = v1_doc(true);
+        doc["schema_version"] = serde_json::json!(999);
+        assert!(matches!(migrate(doc), Err(ProjectError::SchemaTooNew { .. })));
+    }
+
+    #[test]
+    fn a_v0_document_is_lifted_into_a_folder() {
+        let v0 = serde_json::json!({
+            "name": "ancient",
+            "rate": {"num": 25, "den": 1},
+            "drop_frame": false,
+            "cues": {},
+            "clips": {},
+            "tracks": [{"id": "v1", "name": "V1", "kind": "video",
+                        "locked": false, "muted": false, "gain_db": 0.0}]
+        });
+        let loaded = migrate(v0).expect("a v0 file must still open");
+        assert_eq!(loaded.project.folders.len(), 1);
+        assert_eq!(loaded.project.folders[0].tracks.len(), 1,
+                   "top-level tracks must move into the folder, not be lost");
+        assert_eq!(loaded.migrated_from, Some(0));
     }
 }

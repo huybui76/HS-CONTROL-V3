@@ -38,7 +38,9 @@ impl CueMode {
 #[serde(rename_all = "UPPERCASE")]
 pub enum Protocol {
     #[default]
+    #[serde(alias = "osc")]
     Osc,
+    #[serde(alias = "midi")]
     Midi,
 }
 
