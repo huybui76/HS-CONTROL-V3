@@ -10,6 +10,7 @@ use crate::audio::mixer::{Mixer, Voice};
 use crate::audio::source::AudioSource;
 use crate::audio::{AudioBackend, AudioClockRef, AudioSink};
 use crate::clock::{ShowClock, TransportState};
+use crate::osc_in::{ListenerStatus, OscEvent, OscListener};
 use crate::model::project::Project;
 use crate::router::{Destination, OutputMode, OutputRouter, RouteDecision};
 use crate::scheduler::{CueScheduler, SchedAction};
@@ -67,6 +68,10 @@ pub struct PlaybackEngine {
     stats: Arc<Mutex<(u64, u64)>>,
     mixer: Mixer,
     backend: Option<Box<dyn AudioBackend>>,
+    /// OSC listener. `None` unless explicitly started by the operator.
+    osc_listener: Option<OscListener>,
+    /// Rolling log of inbound OSC, bounded.
+    osc_in_log: Vec<OscEvent>,
 }
 
 impl PlaybackEngine {
@@ -82,11 +87,55 @@ impl PlaybackEngine {
             stats: Arc::new(Mutex::new((0, 0))),
             mixer: Mixer::new(rate),
             backend: None,
+            osc_listener: None,
+            osc_in_log: Vec::new(),
         }
     }
 
     pub fn clock(&self) -> &ShowClock { &self.clock }
     pub fn router(&self) -> &OutputRouter { &self.router }
+
+    // ---- OSC input ---------------------------------------------------------
+
+    /// Start listening. Explicit only: nothing in this engine ever starts the
+    /// listener on its own, and a failure is returned rather than asserted.
+    pub fn start_osc_listener(&mut self, host: &str, port: u16) -> Result<(), String> {
+        if self.osc_listener.is_some() {
+            return Ok(());
+        }
+        let l = OscListener::bind(host, port, 4096)?;
+        self.osc_listener = Some(l);
+        Ok(())
+    }
+
+    pub fn stop_osc_listener(&mut self) {
+        if let Some(mut l) = self.osc_listener.take() {
+            l.stop();
+        }
+    }
+
+    pub fn osc_listener_status(&self) -> Option<ListenerStatus> {
+        self.osc_listener.as_ref().map(|l| l.status())
+    }
+
+    /// Drain received OSC into the bounded log. Called from the tick loop; never
+    /// blocks and never allocates unboundedly.
+    pub fn pump_osc_input(&mut self, max: usize) -> usize {
+        let Some(l) = self.osc_listener.as_mut() else { return 0 };
+        let evs = l.drain(max);
+        let n = evs.len();
+        self.osc_in_log.extend(evs);
+        if self.osc_in_log.len() > 1000 {
+            let drop_n = self.osc_in_log.len() - 1000;
+            self.osc_in_log.drain(0..drop_n);
+        }
+        n
+    }
+
+    pub fn osc_in_log(&self) -> &[OscEvent] {
+        &self.osc_in_log
+    }
+    pub fn clear_osc_in_log(&mut self) { self.osc_in_log.clear(); }
 
     // ---- audio -------------------------------------------------------------
 
@@ -516,5 +565,78 @@ mod audio_tests {
         frames.store(48_000, Ordering::SeqCst); // device now 1s ahead
         let d2 = e.audio_drift().unwrap();
         assert!(d2 > d, "device progress must move drift upward");
+    }
+}
+
+#[cfg(test)]
+mod osc_in_tests {
+    use super::*;
+    use crate::model::project::Project;
+    use crate::osc_in::{encode, OscArgValue};
+    use std::net::UdpSocket;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn listener_is_off_until_explicitly_started() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        assert!(e.osc_listener_status().is_none(), "must not auto-listen");
+        e.start_osc_listener("127.0.0.1", 0).unwrap();
+        assert!(e.osc_listener_status().is_some());
+        e.stop_osc_listener();
+        assert!(e.osc_listener_status().is_none());
+    }
+
+    #[test]
+    fn start_twice_is_idempotent() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.start_osc_listener("127.0.0.1", 0).unwrap();
+        let port = e.osc_listener_status().unwrap().bind_addr.unwrap().port();
+        e.start_osc_listener("127.0.0.1", port).unwrap(); // must not error
+        assert!(e.osc_listener_status().is_some());
+        e.stop_osc_listener();
+    }
+
+    #[test]
+    fn pump_collects_datagrams_into_the_log() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.start_osc_listener("127.0.0.1", 0).unwrap();
+        let port = e.osc_listener_status().unwrap().bind_addr.unwrap().port();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&encode("/cue/1", &[OscArgValue::Int(7)]), ("127.0.0.1", port)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while e.pump_osc_input(64) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let log = e.osc_in_log();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].address, "/cue/1");
+        assert_eq!(log[0].args, vec![OscArgValue::Int(7)]);
+        e.stop_osc_listener();
+    }
+
+    #[test]
+    fn pump_is_a_noop_without_a_listener() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        assert_eq!(e.pump_osc_input(64), 0);
+        assert!(e.osc_in_log().is_empty());
+    }
+
+    #[test]
+    fn log_is_bounded() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.start_osc_listener("127.0.0.1", 0).unwrap();
+        let port = e.osc_listener_status().unwrap().bind_addr.unwrap().port();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for i in 0..1200 {
+            let _ = tx.send_to(&encode("/flood", &[OscArgValue::Int(i)]), ("127.0.0.1", port));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && e.osc_in_log().len() < 1000 {
+            e.pump_osc_input(256);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(e.osc_in_log().len() <= 1000, "log must stay bounded, got {}", e.osc_in_log().len());
+        e.stop_osc_listener();
     }
 }

@@ -18,6 +18,17 @@ export interface AudioDiag {
   voices: number; resyncs: number; device: string;
 }
 
+export interface OscStatus {
+  state: 'off' | 'stopped' | 'starting' | 'listening' | 'failed';
+  bind?: string | null;
+  received?: number;
+  dropped?: number;
+  decode_errors?: number;
+  last_error?: string | null;
+}
+
+export interface OscInEvent { t: number; address: string; args: string[]; }
+
 export interface Snapshot {
   frame: number; state: 'stopped' | 'playing' | 'paused';
   epoch: number; timecode: string; rate: string;
@@ -76,6 +87,10 @@ export const api = {
   placeAudio: (mediaId: string, track: string, startFrame: number) =>
     call<string>('place_audio', { mediaId, track, startFrame }),
   audioStart: () => call<boolean>('audio_start'),
+  oscStart: (host: string, port: number) => call<void>('osc_listen_start', { host, port }),
+  oscStop: () => call<void>('osc_listen_stop'),
+  oscStatus: () => call<OscStatus>('osc_listen_status'),
+  oscLog: () => call<{ count: number; recent: OscInEvent[] }>('osc_in_log'),
   audioAddClip: (clipId: string) => call<void>('audio_add_clip', { clipId }),
   audioStop: () => call<void>('audio_stop'),
   audioLevel: () => call<AudioDiag>('audio_level'),

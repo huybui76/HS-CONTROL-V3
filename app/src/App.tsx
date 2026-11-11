@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, makeMock, type Cue, type Snapshot } from './api';
 import Timeline, { type AudioClip } from './Timeline';
 import MediaLibrary from './MediaLibrary';
+import OscPanel from './OscPanel';
 
 const FPS = 30;
 
@@ -220,6 +221,7 @@ export default function App() {
               ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · voices ${audioDiag.voices}`
               : 'audio not started'}
           </div>
+          <OscPanel />
           <h3>SELECTION</h3>
           <div className="k">{selected.size} selected</div>
           <h3>NEXT CUE</h3>

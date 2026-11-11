@@ -1,0 +1,20 @@
+# Phase 9 (OSC input) — real app, real datagrams
+# date: 2026-11-11T10:55:49+07:00
+
+## listener bound by the app process
+Arena     42596  huy   39u  IPv4 0xd69e166ff653c18e       0t0                 UDP *:7001
+showcontr 44902  huy    7u  IPv4 0xaf86f88f01cd9fed       0t0                 UDP *:7002
+hs-contro 65945  huy    3u  IPv4 0xf6b07b3d4bb0cdca       0t0                 UDP *:7000
+
+## panel state + received messages (AX tree)
+/0/0/0/0/9/7|AXButton|t=● listening|v=|d= @1586,405 72x20 c=1622,415
+/0/0/0/0/9/8/1|AXStaticText|t=|v= · rx |d= @1518,425 24x13 c=1530,431
+/0/0/0/0/9/11/0/2|AXStaticText|t=|v=/td/trigger|d= @1501,466 68x12 c=1535,472
+/0/0/0/0/9/11/1/2|AXStaticText|t=|v=/td/note|d= @1501,481 50x12 c=1526,487
+/0/0/0/0/9/11/1/3|AXStaticText|t=|v="hello"|d= @1614,481 44x12 c=1636,487
+/0/0/0/0/9/11/2/2|AXStaticText|t=|v=/composition/layers/2/video/opacity|d= @1501,496 117x12 c=1559,502
+/0/0/0/0/9/11/2/3|AXStaticText|t=|v=0.750|d= @1627,496 31x12 c=1642,502
+/0/0/0/0/9/11/3/2|AXStaticText|t=|v=/composition/layers/1/clips/1/connect|d= @1501,511 141x12 c=1571,517
+
+## port-conflict behaviour: 7000 and 7001 were busy (hs-control, Arena),
+## the listener probed upward and bound 7002, reported inline (no modal).

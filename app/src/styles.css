@@ -50,3 +50,22 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .dot{width:6px;height:6px;border-radius:50%;background:var(--green)}
 .dot.hold{background:var(--amber)}
 .dot.float{background:var(--blue)}
+.oscin header{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.oscin header h3{margin:0}
+.oscin button{font-size:10px;padding:3px 8px;border:1px solid var(--line);background:#1c2128;
+              color:var(--fg);border-radius:4px;cursor:pointer}
+.oscin button.on{border-color:var(--green);color:var(--green)}
+.oscin .row{display:flex;align-items:center;gap:6px;margin:4px 0}
+.oscin .row input{width:70px;background:#0d1117;border:1px solid var(--line);color:var(--fg);
+                  border-radius:3px;padding:2px 5px;font-size:11px}
+.msg.err{color:var(--red);font-size:10px;margin:4px 0;word-break:break-word}
+.k.dim{color:var(--dim)}
+.osclog{list-style:none;margin:4px 0 0;padding:0;max-height:110px;overflow:auto;font-size:10px;
+        font-family:ui-monospace}
+.osclog li{display:flex;gap:6px;padding:1px 0;border-bottom:1px solid #1c2128}
+.osclog .t{color:var(--dim);min-width:46px;text-align:right}
+.osclog .a{color:var(--green);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.osclog .v{color:var(--blue)}
+.osclog li.none{color:var(--dim);font-family:inherit}
+.oscin .row{width:100%;overflow:visible}
+.oscin .row button{min-width:26px;padding:2px 6px}

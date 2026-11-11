@@ -112,6 +112,8 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                         .collect();
                     // Only advance the show while actually playing; a paused or
                     // stopped transport must not consume scheduler passes.
+                    // drain inbound OSC every tick; non-blocking
+                    g.engine.pump_osc_input(64);
                     if let Some(b) = &g.audio_bridge {
                         b.publish(g.engine.clock_position_for_audio());
                     }
@@ -480,6 +482,60 @@ fn audio_add_clip(st: State<AppState>, clip_id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Start the OSC listener. Explicit operator action only; a failure is returned
+/// as an error string, never as a blocking dialog.
+#[tauri::command]
+fn osc_listen_start(st: State<AppState>, host: String, port: u16) -> Result<(), String> {
+    let mut g = st.lock();
+    g.engine.start_osc_listener(&host, port)
+}
+
+#[tauri::command]
+fn osc_listen_stop(st: State<AppState>) {
+    st.lock().engine.stop_osc_listener();
+}
+
+#[tauri::command]
+fn osc_listen_status(st: State<AppState>) -> serde_json::Value {
+    let g = st.lock();
+    match g.engine.osc_listener_status() {
+        Some(s) => serde_json::json!({
+            "state": match s.state {
+                showcore::osc_in::ListenerState::Stopped => "stopped",
+                showcore::osc_in::ListenerState::Starting => "starting",
+                showcore::osc_in::ListenerState::Listening => "listening",
+                showcore::osc_in::ListenerState::Failed => "failed",
+            },
+            "bind": s.bind_addr.map(|a| a.to_string()),
+            "received": s.received,
+            "dropped": s.dropped,
+            "decode_errors": s.decode_errors,
+            "last_error": s.last_error,
+        }),
+        None => serde_json::json!({ "state": "off" }),
+    }
+}
+
+#[tauri::command]
+fn osc_in_log(st: State<AppState>) -> serde_json::Value {
+    let g = st.lock();
+    let events: Vec<serde_json::Value> = g.engine.osc_in_log().iter().rev().take(50).map(|e| {
+        let args: Vec<String> = e.args.iter().map(|a| match a {
+            showcore::osc_in::OscArgValue::Int(v) => format!("{v}"),
+            showcore::osc_in::OscArgValue::Float(v) => format!("{v:.3}"),
+            showcore::osc_in::OscArgValue::Str(v) => format!("\"{v}\""),
+            showcore::osc_in::OscArgValue::Bool(v) => format!("{v}"),
+            showcore::osc_in::OscArgValue::Nil => "nil".into(),
+        }).collect();
+        serde_json::json!({
+            "t": (e.at_secs * 1000.0).round() / 1000.0,
+            "address": e.address,
+            "args": args,
+        })
+    }).collect();
+    serde_json::json!({ "count": g.engine.osc_in_log().len(), "recent": events })
+}
+
 #[tauri::command]
 fn audio_stop(st: State<AppState>) {
     if let Some(b) = st.lock().audio_bridge.take() { b.set_running(false); }
@@ -552,7 +608,8 @@ pub fn run() {
             add_cue, remove_cue, move_cue, move_cue_to_frame, set_cue_field,
             save_project, load_project, diagnostics,
             library, import_media, waveform, place_audio,
-            audio_start, audio_stop, audio_level
+            audio_start, audio_stop, audio_level, audio_add_clip,
+            osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
