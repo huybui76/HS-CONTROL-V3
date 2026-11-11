@@ -12,6 +12,7 @@ pub mod clock;
 pub mod engine;
 pub mod media;
 pub mod osc_in;
+pub mod osc_map;
 pub mod model;
 pub mod persist;
 pub mod router;

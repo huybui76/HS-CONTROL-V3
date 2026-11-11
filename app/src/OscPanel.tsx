@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, type OscInEvent, type OscStatus } from './api';
+import { api, type OscBinding, type OscInEvent, type OscStatus, type RemoteAction } from './api';
 
 // OSC input panel. Deliberately manual: the listener starts only when the
 // operator presses the button. A bind failure is shown inline, never as a modal.
@@ -8,6 +8,10 @@ export default function OscPanel() {
   const [events, setEvents] = useState<OscInEvent[]>([]);
   const [port, setPort] = useState(7000);
   const [err, setErr] = useState('');
+  const [bindings, setBindings] = useState<OscBinding[]>([]);
+  const [remotes, setRemotes] = useState<RemoteAction[]>([]);
+  const [newAddr, setNewAddr] = useState('/showcontrol/play');
+  const [newAction, setNewAction] = useState('play');
 
   const refresh = async () => {
     if (!api.isTauri) return;
@@ -15,6 +19,8 @@ export default function OscPanel() {
       setStatus(await api.oscStatus());
       const l = await api.oscLog();
       setEvents(l.recent);
+      setBindings(await api.oscBindings());
+      setRemotes(await api.remoteActions());
     } catch { /* core not ready */ }
   };
 
@@ -91,6 +97,52 @@ export default function OscPanel() {
         {!listening && (
           <button data-testid="osc-start-port" title="start on this port"
             onClick={() => startAt(port)}>▶</button>
+        )}
+      </div>
+
+      <div className="bind">
+        <h4>BINDINGS <span className="dim">({bindings.length})</span></h4>
+        {bindings.length === 0 && (
+          <div className="k dim" data-testid="no-bindings">
+            none — inbound OSC cannot move the show
+          </div>
+        )}
+        <ul className="bindlist" data-testid="osc-bindings">
+          {bindings.map((b) => (
+            <li key={b.address}>
+              <span className="a">{b.address}</span>
+              <span className="act">{b.action}</span>
+              <button title="remove" onClick={async () => {
+                if (api.isTauri) await api.oscUnbind(b.address);
+                await refresh();
+              }}>×</button>
+            </li>
+          ))}
+        </ul>
+        <div className="row">
+          <input className="addr" value={newAddr} onChange={(e) => setNewAddr(e.target.value)}
+                 data-testid="bind-address" placeholder="/address" />
+          <select value={newAction} onChange={(e) => setNewAction(e.target.value)}
+                  data-testid="bind-action">
+            <option value="play">play</option>
+            <option value="pause">pause</option>
+            <option value="stop">stop</option>
+            <option value="toggle">toggle</option>
+          </select>
+          <button data-testid="bind-add" onClick={async () => {
+            if (api.isTauri) {
+              try { await api.oscBind(newAddr, newAction); setErr(''); }
+              catch (e) { setErr(String(e)); }
+            }
+            await refresh();
+          }}>+</button>
+          <button title="install /showcontrol/{play,pause,stop,toggle}" data-testid="bind-defaults"
+            onClick={async () => { if (api.isTauri) await api.oscBindDefaults(); await refresh(); }}>defaults</button>
+        </div>
+        {remotes.length > 0 && (
+          <div className="remotes" data-testid="remote-actions">
+            last: {remotes[0].action}
+          </div>
         )}
       </div>
 

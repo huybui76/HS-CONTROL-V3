@@ -69,3 +69,16 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .osclog li.none{color:var(--dim);font-family:inherit}
 .oscin .row{width:100%;overflow:visible}
 .oscin .row button{min-width:26px;padding:2px 6px}
+.oscin .bind{margin-top:6px;border-top:1px solid var(--line);padding-top:6px}
+.oscin .bind h4{margin:0 0 4px;font-size:9px;letter-spacing:1px;color:var(--dim);font-weight:600}
+.bindlist{list-style:none;margin:0 0 4px;padding:0;font-size:10px;font-family:ui-monospace}
+.bindlist li{display:flex;gap:5px;align-items:center;padding:1px 0}
+.bindlist .a{color:var(--green);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bindlist .act{color:var(--blue)}
+.bindlist button{padding:0 4px;line-height:1;border:1px solid var(--line);background:#1c2128;
+                 color:var(--dim);border-radius:3px;cursor:pointer}
+.oscin .row select{background:#0d1117;border:1px solid var(--line);color:var(--fg);
+                   font-size:10px;border-radius:3px;padding:1px 3px}
+.oscin .row .addr{flex:1;min-width:0}
+.remotes{font-size:10px;color:var(--amber);margin-top:3px}
+.dim{color:var(--dim)}

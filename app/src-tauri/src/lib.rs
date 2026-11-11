@@ -113,7 +113,7 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     // Only advance the show while actually playing; a paused or
                     // stopped transport must not consume scheduler passes.
                     // drain inbound OSC every tick; non-blocking
-                    g.engine.pump_osc_input(64);
+                    g.engine.pump_osc_and_apply(64);
                     if let Some(b) = &g.audio_bridge {
                         b.publish(g.engine.clock_position_for_audio());
                     }
@@ -536,6 +536,70 @@ fn osc_in_log(st: State<AppState>) -> serde_json::Value {
     serde_json::json!({ "count": g.engine.osc_in_log().len(), "recent": events })
 }
 
+#[derive(serde::Serialize)]
+struct BindingDto {
+    address: String,
+    action: String,
+    trigger: String,
+    enabled: bool,
+}
+
+fn bindings_of(g: &Inner) -> Vec<BindingDto> {
+    g.engine.osc_map().bindings().iter().map(|b| BindingDto {
+        address: b.address.clone(),
+        action: b.action.label(),
+        trigger: match b.trigger {
+            showcore::osc_map::TriggerOn::EveryMessage => "every",
+            showcore::osc_map::TriggerOn::FirstArgTruthy => "truthy",
+            showcore::osc_map::TriggerOn::Once => "once",
+        }.to_string(),
+        enabled: b.enabled,
+    }).collect()
+}
+
+#[tauri::command]
+fn osc_bindings(st: State<AppState>) -> Vec<BindingDto> {
+    let g = st.lock();
+    bindings_of(&g)
+}
+
+/// Bind an OSC address to a transport action. The map is empty by default, so
+/// this is the only way inbound OSC can affect the show.
+#[tauri::command]
+fn osc_bind(st: State<AppState>, address: String, action: String) -> Result<(), String> {
+    use showcore::osc_map::{OscAction, OscBinding};
+    let act = match action.as_str() {
+        "play" => OscAction::Play,
+        "pause" => OscAction::Pause,
+        "stop" => OscAction::Stop,
+        "toggle" => OscAction::TogglePlay,
+        other => return Err(format!("unknown action {other}")),
+    };
+    let mut g = st.lock();
+    g.engine.osc_map_mut().bind(OscBinding::new(address, act));
+    Ok(())
+}
+
+#[tauri::command]
+fn osc_unbind(st: State<AppState>, address: String) {
+    st.lock().engine.osc_map_mut().unbind(&address);
+}
+
+#[tauri::command]
+fn osc_bind_defaults(st: State<AppState>) {
+    let mut g = st.lock();
+    let d = showcore::osc_map::OscMap::with_defaults();
+    for b in d.bindings().to_vec() { g.engine.osc_map_mut().bind(b); }
+}
+
+#[tauri::command]
+fn remote_actions(st: State<AppState>) -> Vec<serde_json::Value> {
+    let g = st.lock();
+    g.engine.remote_actions().iter().rev().take(20).map(|(t, l)| {
+        serde_json::json!({ "t": t, "action": l })
+    }).collect()
+}
+
 #[tauri::command]
 fn audio_stop(st: State<AppState>) {
     if let Some(b) = st.lock().audio_bridge.take() { b.set_running(false); }
@@ -609,7 +673,8 @@ pub fn run() {
             save_project, load_project, diagnostics,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
-            osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log
+            osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
+            osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

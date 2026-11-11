@@ -11,6 +11,7 @@ use crate::audio::source::AudioSource;
 use crate::audio::{AudioBackend, AudioClockRef, AudioSink};
 use crate::clock::{ShowClock, TransportState};
 use crate::osc_in::{ListenerStatus, OscEvent, OscListener};
+use crate::osc_map::{MapResult, OscAction, OscMap};
 use crate::model::project::Project;
 use crate::router::{Destination, OutputMode, OutputRouter, RouteDecision};
 use crate::scheduler::{CueScheduler, SchedAction};
@@ -72,6 +73,11 @@ pub struct PlaybackEngine {
     osc_listener: Option<OscListener>,
     /// Rolling log of inbound OSC, bounded.
     osc_in_log: Vec<OscEvent>,
+    /// Address -> action policy. Empty by default: inbound OSC cannot move the
+    /// show until something is explicitly bound.
+    osc_map: OscMap,
+    /// Recently executed remote actions, for the diagnostics panel.
+    remote_actions: Vec<(f64, String)>,
 }
 
 impl PlaybackEngine {
@@ -89,6 +95,8 @@ impl PlaybackEngine {
             backend: None,
             osc_listener: None,
             osc_in_log: Vec::new(),
+            osc_map: OscMap::new(),
+            remote_actions: Vec::new(),
         }
     }
 
@@ -134,6 +142,57 @@ impl PlaybackEngine {
 
     pub fn osc_in_log(&self) -> &[OscEvent] {
         &self.osc_in_log
+    }
+
+    pub fn osc_map(&self) -> &OscMap { &self.osc_map }
+    pub fn osc_map_mut(&mut self) -> &mut OscMap { &mut self.osc_map }
+
+    /// Recently executed remote actions (time, label), most recent last.
+    pub fn remote_actions(&self) -> &[(f64, String)] { &self.remote_actions }
+
+    /// Drain inbound OSC *and apply the mapping*. This is the call the tick loop
+    /// uses; `pump_osc_input` only logs, which is what the diagnostics view wants.
+    pub fn pump_osc_and_apply(&mut self, max: usize) -> usize {
+        let n = self.pump_osc_input(max);
+        if n == 0 { return 0; }
+        let start = self.osc_in_log.len().saturating_sub(n);
+        let events: Vec<OscEvent> = self.osc_in_log[start..].to_vec();
+        let mut fired = 0usize;
+        for ev in &events {
+            match self.osc_map.apply(ev) {
+                MapResult::Fired(m) => {
+                    self.perform_remote(&m.action, m.at_secs);
+                    fired += 1;
+                }
+                MapResult::Suppressed { .. } | MapResult::Unmapped => {}
+            }
+        }
+        fired
+    }
+
+    /// Execute one remote action. Kept separate so it can be unit-tested and so
+    /// every remote effect passes through exactly one place.
+    pub fn perform_remote(&mut self, action: &OscAction, at_secs: f64) {
+        match action {
+            OscAction::Play => self.play(),
+            OscAction::Pause => self.pause(),
+            OscAction::Stop => self.stop(),
+            OscAction::TogglePlay => {
+                if self.clock.state() == TransportState::Playing { self.pause() } else { self.play() }
+            }
+            OscAction::SeekFrame(f) => self.seek(*f),
+            OscAction::NudgeSeconds(s) => {
+                let cur = self.clock.frame() as i64;
+                let fps = self.clock.rate().as_f64();
+                let next = (cur + (*s as f64 * fps).round() as i64).max(0) as u64;
+                self.seek(next);
+            }
+        }
+        self.remote_actions.push((at_secs, action.label()));
+        if self.remote_actions.len() > 200 {
+            let drop_n = self.remote_actions.len() - 200;
+            self.remote_actions.drain(0..drop_n);
+        }
     }
     pub fn clear_osc_in_log(&mut self) { self.osc_in_log.clear(); }
 
@@ -638,5 +697,140 @@ mod osc_in_tests {
         }
         assert!(e.osc_in_log().len() <= 1000, "log must stay bounded, got {}", e.osc_in_log().len());
         e.stop_osc_listener();
+    }
+}
+
+#[cfg(test)]
+mod osc_map_tests {
+    use super::*;
+    use crate::model::project::Project;
+    use crate::osc_in::{encode, OscArgValue, OscEvent};
+    use crate::osc_map::{OscBinding, OscMap, TriggerOn};
+    use std::net::UdpSocket;
+    use std::time::{Duration, Instant};
+
+    fn ev(addr: &str) -> OscEvent {
+        OscEvent { address: addr.into(), args: vec![], at_secs: 0.5, from: None }
+    }
+
+    #[test]
+    fn inbound_osc_cannot_move_the_show_until_bound() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        assert!(e.osc_map().is_empty());
+        e.perform_remote(&crate::osc_map::OscAction::Play, 0.0); // direct call still works
+        assert_eq!(e.clock().state(), TransportState::Playing);
+
+        // but an unmapped address does nothing
+        let mut e2 = PlaybackEngine::new(Project::new("x"), 0);
+        e2.osc_map_mut(); // empty
+        let r = e2.osc_map_mut().apply(&ev("/anything"));
+        assert!(matches!(r, crate::osc_map::MapResult::Unmapped));
+        assert_eq!(e2.clock().state(), TransportState::Stopped);
+    }
+
+    #[test]
+    fn bound_play_pauses_and_stops_work() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.osc_map_mut().bind(OscBinding::new("/sc/play", crate::osc_map::OscAction::Play));
+        e.osc_map_mut().bind(OscBinding::new("/sc/pause", crate::osc_map::OscAction::Pause));
+        e.osc_map_mut().bind(OscBinding::new("/sc/stop", crate::osc_map::OscAction::Stop));
+
+        let m = e.osc_map_mut().apply(&ev("/sc/play"));
+        if let crate::osc_map::MapResult::Fired(a) = m { e.perform_remote(&a.action, a.at_secs); }
+        assert_eq!(e.clock().state(), TransportState::Playing);
+
+        let m = e.osc_map_mut().apply(&ev("/sc/pause"));
+        if let crate::osc_map::MapResult::Fired(a) = m { e.perform_remote(&a.action, a.at_secs); }
+        assert_eq!(e.clock().state(), TransportState::Paused);
+
+        let m = e.osc_map_mut().apply(&ev("/sc/stop"));
+        if let crate::osc_map::MapResult::Fired(a) = m { e.perform_remote(&a.action, a.at_secs); }
+        assert_eq!(e.clock().state(), TransportState::Stopped);
+        assert_eq!(e.clock().frame(), 0);
+    }
+
+    #[test]
+    fn seek_and_nudge_actions_move_the_playhead() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.perform_remote(&crate::osc_map::OscAction::SeekFrame(120), 0.0);
+        assert_eq!(e.clock().frame(), 120);
+        e.perform_remote(&crate::osc_map::OscAction::NudgeSeconds(2), 0.0); // +2s @30fps
+        assert_eq!(e.clock().frame(), 180);
+        e.perform_remote(&crate::osc_map::OscAction::NudgeSeconds(-1), 0.0);
+        assert_eq!(e.clock().frame(), 150);
+    }
+
+    #[test]
+    fn toggle_is_state_dependent() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        let t = crate::osc_map::OscAction::TogglePlay;
+        e.perform_remote(&t, 0.0);
+        assert_eq!(e.clock().state(), TransportState::Playing);
+        e.perform_remote(&t, 0.0);
+        assert_eq!(e.clock().state(), TransportState::Paused);
+    }
+
+    #[test]
+    fn remote_actions_are_logged_and_bounded() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        for i in 0..250 {
+            e.perform_remote(&crate::osc_map::OscAction::SeekFrame(i), i as f64);
+        }
+        assert!(e.remote_actions().len() <= 200, "got {}", e.remote_actions().len());
+        assert_eq!(e.remote_actions().last().unwrap().1, "seek 249");
+    }
+
+    #[test]
+    fn end_to_end_over_udp_a_bound_address_moves_the_transport() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.osc_map_mut().bind(OscBinding::new("/sc/play", crate::osc_map::OscAction::Play));
+        e.osc_map_mut().bind(OscBinding::new("/sc/stop", crate::osc_map::OscAction::Stop));
+        e.start_osc_listener("127.0.0.1", 0).unwrap();
+        let port = e.osc_listener_status().unwrap().bind_addr.unwrap().port();
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&encode("/sc/play", &[]), ("127.0.0.1", port)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && e.clock().state() != TransportState::Playing {
+            e.pump_osc_and_apply(64);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.clock().state(), TransportState::Playing, "bound OSC must start the show");
+
+        tx.send_to(&encode("/sc/stop", &[]), ("127.0.0.1", port)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && e.clock().state() != TransportState::Stopped {
+            e.pump_osc_and_apply(64);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.clock().state(), TransportState::Stopped, "bound OSC must stop the show");
+        e.stop_osc_listener();
+    }
+
+    #[test]
+    fn end_to_end_unbound_address_is_inert_over_udp() {
+        let mut e = PlaybackEngine::new(Project::new("x"), 0);
+        e.start_osc_listener("127.0.0.1", 0).unwrap();
+        let port = e.osc_listener_status().unwrap().bind_addr.unwrap().port();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for a in ["/sc/play", "/showcontrol/play", "/composition/layers/1/clips/1/connect"] {
+            tx.send_to(&encode(a, &[OscArgValue::Int(1)]), ("127.0.0.1", port)).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            e.pump_osc_and_apply(64);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.clock().state(), TransportState::Stopped,
+                   "an empty map must never start the show");
+        assert!(!e.osc_in_log().is_empty(), "events are still logged for diagnostics");
+        e.stop_osc_listener();
+    }
+
+    #[test]
+    fn default_map_is_private_and_documented() {
+        let m = OscMap::with_defaults();
+        assert_eq!(m.bindings().len(), 4);
+        assert!(m.bindings().iter().all(|b| b.address.starts_with("/showcontrol/")));
     }
 }

@@ -29,6 +29,9 @@ export interface OscStatus {
 
 export interface OscInEvent { t: number; address: string; args: string[]; }
 
+export interface OscBinding { address: string; action: string; trigger: string; enabled: boolean; }
+export interface RemoteAction { t: number; action: string; }
+
 export interface Snapshot {
   frame: number; state: 'stopped' | 'playing' | 'paused';
   epoch: number; timecode: string; rate: string;
@@ -91,6 +94,11 @@ export const api = {
   oscStop: () => call<void>('osc_listen_stop'),
   oscStatus: () => call<OscStatus>('osc_listen_status'),
   oscLog: () => call<{ count: number; recent: OscInEvent[] }>('osc_in_log'),
+  oscBindings: () => call<OscBinding[]>('osc_bindings'),
+  oscBind: (address: string, action: string) => call<void>('osc_bind', { address, action }),
+  oscUnbind: (address: string) => call<void>('osc_unbind', { address }),
+  oscBindDefaults: () => call<void>('osc_bind_defaults'),
+  remoteActions: () => call<RemoteAction[]>('remote_actions'),
   audioAddClip: (clipId: string) => call<void>('audio_add_clip', { clipId }),
   audioStop: () => call<void>('audio_stop'),
   audioLevel: () => call<AudioDiag>('audio_level'),
