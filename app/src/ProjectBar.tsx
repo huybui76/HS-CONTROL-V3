@@ -141,6 +141,12 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
                   onChanged(); await refresh();
                 } catch (e) { setMsg(`open failed: ${e}`); }
               }}>Open path</button>
+      <button data-testid="clip-debug" title="show clipboard contents"
+              onClick={async () => {
+                if (!api.isTauri) return;
+                const c = await api.debugClipboard();
+                setMsg(`clipboard: ${c.count} item(s) anchor ${c.anchor}`);
+              }}>Clip</button>
       <button data-testid="pointer-probe" title="open the pointer probe window"
               onClick={() => { if (api.isTauri) void api.debugPointerProbe(); }}>Probe</button>
       <button data-testid="autosave-now" title="write the autosave mirror now"

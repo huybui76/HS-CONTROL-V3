@@ -387,16 +387,36 @@ pub struct Clipboard {
 impl Clipboard {
     pub fn is_empty(&self) -> bool { self.clips.is_empty() }
 
-    /// Capture the given clips, preserving their relative offsets.
+    /// Capture the given objects, preserving their relative offsets.
+    ///
+    /// An id may name a clip OR a cue. A bare cue has no clip entry (the UI creates
+    /// cues directly), so one is synthesised for the clipboard. Without this the
+    /// timeline showed cue bars that no editing operation could reach.
     pub fn capture(p: &Project, ids: &[String]) -> Result<Clipboard, EditError> {
         if ids.is_empty() { return Err(EditError::EmptySelection); }
         let mut clips = Vec::with_capacity(ids.len());
         for id in ids {
-            let c = p.clips.get(id).ok_or_else(|| EditError::UnknownClip(id.clone()))?;
-            clips.push(c.clone());
+            if let Some(c) = p.clips.get(id) {
+                clips.push(c.clone());
+            } else if let Some(cue) = p.cues.get(id) {
+                // synthesise a timeline object for the bare cue
+                let mut c = Clip::new(id.clone(), "v1", cue.trigger_frame, 0);
+                c.cue_id = Some(cue.id.clone());
+                clips.push(c);
+            } else {
+                return Err(EditError::UnknownClip(id.clone()));
+            }
         }
         let anchor = clips.iter().map(|c| c.start_frame).min().unwrap_or(0);
         Ok(Clipboard { clips, anchor_frame: anchor })
+    }
+
+    /// Resolve an id to the clip that represents it, if the document has one.
+    ///
+    /// Used by operations that mutate the document rather than the clipboard: a
+    /// bare cue is moved through `trigger_frame`, not through a clip entry.
+    pub fn resolve_clip_id<'a>(p: &'a Project, id: &str) -> Option<&'a Clip> {
+        p.clips.get(id)
     }
 }
 

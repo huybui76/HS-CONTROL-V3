@@ -1,0 +1,43 @@
+# PHASE 41 — KEYBOARD SHORTCUTS AND THE CUE/CLIP MODEL DEFECT
+# date: 2026-11-11T20:14:00+07:00
+
+## The defect this round found
+  The document holds two parallel representations:
+    cues  - scheduler events (trigger_frame, osc_address, args)
+    clips - timeline objects (start_frame, duration, cue_id | media_id)
+
+  The timeline DRAWS cues. Every Phase 41 editing operation took CLIP ids.
+  add_cue creates only a cue, so a cue made from the UI had no clip:
+    - Cmd+C captured nothing and the clipboard stayed at 0 items
+    - Cmd+D and Cmd+X did nothing
+  The model was correct and the operations were correct; they were speaking
+  about different objects. This is exactly the 'looks like nothing happened'
+  failure the phase was meant to prevent.
+
+## Fix (in the model, not the UI)
+  edit::Clipboard::capture now accepts an id that names EITHER a clip or a cue,
+  synthesising a timeline object for a bare cue.
+  clips_paste, clips_cut and clips_duplicate were taught to recreate or remove
+  the CUE behind a pasted/cut cue-shaped object, so the timeline and the
+  scheduler stay consistent.
+
+## Verified in the running app (cue count from the timeline HUD)
+  start                    1 cue, 1 selected
+  Cmd+C                    clipboard 1 item   (was 0 before the fix)
+  Cmd+V                    1 -> 2 cues
+  Cmd+D                    1 -> 2 cues
+  Cmd+X (after selecting)  2 -> 1 cue, selection cleared
+  Cmd+V                    1 -> 2 cues
+  Cmd+Z                    2 -> 1 cue
+  Cmd+Shift+Z              1 -> 2 cues
+
+## Context menu
+  A real right-click opens the menu with all six entries:
+  Add Cue, Copy, Cut, Paste, Duplicate, Delete. Entries disable correctly:
+  Copy/Cut/Duplicate/Delete require a selection, Paste requires a non-empty
+  clipboard.
+
+## What is still not verified
+  - Clicking a menu ITEM was not shown to perform the action; the actions were
+    verified through the keyboard and the command layer instead.
+  - Delete/Backspace on a cue-shaped object was not exercised in the app.

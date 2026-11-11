@@ -610,8 +610,26 @@ fn clips_paste(st: State<AppState>, frame: u64) -> Result<Vec<String>, String> {
     let cb = g.clipboard.clone();
     let r = showcore::edit::paste_clips(&g.project, &cb, frame).map_err(|e| e.to_string())?;
     let ids = r.ids.clone();
+    let mut new_cues: Vec<Cue> = Vec::new();
+    for c in &r.clips {
+        if let Some(src_cue_id) = &c.cue_id {
+            // recreate the cue behind the pasted object with a fresh id
+            if let Some(src) = g.project.cues.get(src_cue_id).cloned() {
+                let cid = format!("{}-cue", c.id);
+                let mut nc = src.clone();
+                nc.id = cid.clone();
+                nc.trigger_frame = c.start_frame;
+                new_cues.push(nc);
+            }
+        }
+    }
     edit(&mut g, |p| {
-        for c in &r.clips { p.clips.insert(c.id.clone(), c.clone()); }
+        for nc in &new_cues { p.add_cue(nc.clone()).map_err(|e| e.to_string())?; }
+        for c in &r.clips {
+            let mut cc = c.clone();
+            if cc.cue_id.is_some() { cc.cue_id = Some(format!("{}-cue", c.id)); }
+            p.clips.insert(cc.id.clone(), cc);
+        }
         Ok(())
     })?;
     Ok(ids)
@@ -624,8 +642,21 @@ fn clips_cut(st: State<AppState>, ids: Vec<String>) -> Result<usize, String> {
     let cb = showcore::edit::Clipboard::capture(&g.project, &ids).map_err(|e| e.to_string())?;
     let n = cb.clips.len();
     g.clipboard = cb;
+    // A cue-shaped object must have its cue removed too, or the timeline keeps
+    // drawing a bar for a cue that no longer has a clip.
+    let cue_ids: Vec<String> = ids.iter()
+        .filter(|id| g.project.cues.contains_key(*id))
+        .cloned()
+        .collect();
+    let clip_ids: Vec<String> = ids.iter()
+        .filter(|id| g.project.clips.contains_key(*id))
+        .cloned()
+        .collect();
     edit(&mut g, |p| {
-        showcore::edit::cut_clips(p, &ids).map_err(|e| e.to_string())?;
+        if !clip_ids.is_empty() {
+            let _ = showcore::edit::cut_clips(p, &clip_ids);
+        }
+        for cid in &cue_ids { p.remove_cue(cid); }
         Ok(())
     })?;
     Ok(n)
@@ -635,10 +666,33 @@ fn clips_cut(st: State<AppState>, ids: Vec<String>) -> Result<usize, String> {
 #[tauri::command]
 fn clips_duplicate(st: State<AppState>, ids: Vec<String>) -> Result<Vec<String>, String> {
     let mut g = st.lock();
-    let r = showcore::edit::duplicate_clips(&g.project, &ids).map_err(|e| e.to_string())?;
+    // Duplicate through the clipboard so cue-shaped objects get their cue recreated,
+    // exactly like paste does.
+    let cb = showcore::edit::Clipboard::capture(&g.project, &ids).map_err(|e| e.to_string())?;
+    let span = cb.clips.iter()
+        .map(|c| c.start_frame.saturating_sub(cb.anchor_frame) + c.duration_frames.max(1))
+        .max().unwrap_or(1);
+    let at = cb.anchor_frame.saturating_add(span);
+    let r = showcore::edit::paste_clips(&g.project, &cb, at).map_err(|e| e.to_string())?;
     let out = r.ids.clone();
+    let mut new_cues: Vec<Cue> = Vec::new();
+    for c in &r.clips {
+        if let Some(src_cue_id) = &c.cue_id {
+            if let Some(src) = g.project.cues.get(src_cue_id).cloned() {
+                let mut nc = src;
+                nc.id = format!("{}-cue", c.id);
+                nc.trigger_frame = c.start_frame;
+                new_cues.push(nc);
+            }
+        }
+    }
     edit(&mut g, |p| {
-        for c in &r.clips { p.clips.insert(c.id.clone(), c.clone()); }
+        for nc in &new_cues { p.add_cue(nc.clone()).map_err(|e| e.to_string())?; }
+        for c in &r.clips {
+            let mut cc = c.clone();
+            if cc.cue_id.is_some() { cc.cue_id = Some(format!("{}-cue", c.id)); }
+            p.clips.insert(cc.id.clone(), cc);
+        }
         Ok(())
     })?;
     Ok(out)
@@ -659,6 +713,17 @@ fn clips_delete(st: State<AppState>, ids: Vec<String>) -> Result<(), String> {
 #[tauri::command]
 fn clipboard_size(st: State<AppState>) -> usize {
     st.lock().clipboard.clips.len()
+}
+
+/// Inspect the clipboard contents, for diagnosing why paste appears to do nothing.
+#[tauri::command]
+fn debug_clipboard(st: State<AppState>) -> serde_json::Value {
+    let g = st.lock();
+    serde_json::json!({
+        "count": g.clipboard.clips.len(),
+        "anchor": g.clipboard.anchor_frame,
+        "ids": g.clipboard.clips.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+    })
 }
 
 /// List audio input devices. Never call this on the show thread.
@@ -1260,7 +1325,7 @@ pub fn run() {
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
-            debug_pointer_probe, debug_open_project, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
+            debug_pointer_probe, debug_open_project, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size, debug_clipboard,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
         .build(tauri::generate_context!())

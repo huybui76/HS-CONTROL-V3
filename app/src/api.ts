@@ -125,6 +125,7 @@ export const api = {
   clipsDuplicate: (ids: string[]) => call<string[]>('clips_duplicate', { ids }),
   clipsDelete: (ids: string[]) => call<void>('clips_delete', { ids }),
   clipboardSize: () => call<number>('clipboard_size'),
+  debugClipboard: () => call<{ count: number; anchor: number; ids: string[] }>('debug_clipboard'),
   moveCueToFrame: (id: string, frame: number) => call<void>('move_cue_to_frame', { id, frame }),
   setCueField: (id: string, field: string, value: unknown) =>
     call<void>('set_cue_field', { id, field, value }),
