@@ -48,7 +48,7 @@
   The scan window was already correct (the code only touches cues inside
   [from, to]); the cost was entirely this staleness check.
 
-  Fix: Project gained a  bumped by every mutation, and the
+  Fix: Project gained a `revision: u64` bumped by every mutation, and the
   scheduler compares (len, revision) instead. After the fix the steady-state
   tick measures 0.0 us at every scale tested, i.e. below the timer's
   resolution.
