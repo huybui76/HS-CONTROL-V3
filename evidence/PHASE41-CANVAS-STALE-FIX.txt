@@ -11,7 +11,7 @@
   Timeline.draw() read the cue list through a ref (sorted.current) that was
   filled by a SEPARATE effect. The draw effect's dependency array was
       [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf]
-  - it did not include  or . So when the cue list changed, draw()
+  - it did not include cues or audio. So when the cue list changed, draw()
   was never rebuilt, and the canvas kept whatever was last painted until an
   unrelated input (zoom, scroll, playhead) happened to trigger a redraw.
 
@@ -19,8 +19,8 @@
   whole time; only the picture was stale.
 
 ## Fix
-  - the sorted view is now a useMemo over 
-  - the draw effect depends on  and 
+  - the sorted view is now a useMemo over the cue list
+  - the draw effect depends on cues and audio
 
 ## Verified in the running app
   add 6 cues      HUD 6, canvas 6
