@@ -1,0 +1,45 @@
+# AUDIT EXTENDED: engine synchronization, and a flaw in the audit itself
+# date: 2026-11-11T16:56:48+07:00
+
+## Why extend it
+  Last round I added a guard that every mutating command bumps `revision`.
+  But revision only tells the UI to re-read data. The ENGINE holds its own copy
+  of the project for scheduling: if a command changes cue addresses or trigger
+  frames without calling engine.replace_project, the scheduler keeps firing the
+  OLD document while the UI shows the new one.
+
+  That exact bug was already found once: load_project never called set_rate, so
+  a 29.97 show would have played at 30.
+
+## Audit now checks two invariants
+  1. every document mutation bumps revision        (11 commands)
+  2. every scheduling-affecting mutation refreshes the engine
+
+  Scheduling-affecting = cue add/remove, cue address/trigger/mode/args/enabled/
+  duration edits, and rate changes.
+
+## It caught a flaw in itself
+  First version treated the presence of `edit(&mut g` as proof that the engine
+  was refreshed. I broke edit() by removing engine.replace_project, and the
+  audit still reported PASS:
+      mutating commands checked: 11
+      all scheduling-affecting commands refresh the engine
+      exit=0            <- wrong, edit() no longer synced anything
+
+  The audit was checking the CALL, not the IMPLEMENTATION. Fixed by parsing the
+  body of edit() and only honouring the call site when that body really calls
+  replace_project. Re-broken, it now reports:
+      ENGINE STALE (change scheduling data but never refresh the engine):
+        - add_cue
+        - remove_cue
+        - move_cue_to_frame
+      exit=1
+
+## Current state
+mutating commands checked: 11
+all mutating commands bump the revision
+all scheduling-affecting commands refresh the engine
+
+## Lesson
+  A guard must be proved to fail. The first version of this audit would have
+  given false confidence forever, which is worse than having no audit.
