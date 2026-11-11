@@ -1,0 +1,33 @@
+# PHASE 41 — DELETE KEYS AND CONTEXT MENU CLICKS
+# date: 2026-11-11T20:26:21+07:00
+
+## Delete / Backspace — PASS (verified in the app)
+  select a cue, press Backspace (key code 51):   cues 1 -> 0, selection cleared
+  Cmd+Z:                                          cues 0 -> 1 (restored)
+  select again, press Delete (key code 117):      cues 1 -> 0
+  Both keys reach the same operation and both are undoable.
+
+## Context menu — menu verified, item CLICKS not verified
+  A real right-click opens the menu. A screenshot shows all six entries and
+  their enabled state is correct: with nothing selected, Add Cue is bright and
+  Copy/Cut/Paste/Duplicate/Delete are dimmed; with a selection, Copy/Cut/
+  Duplicate/Delete enable.
+
+  Clicking an item does NOT fire its handler from synthetic CGEvents. Sweeping
+  y=425..440 over the Copy row left the clipboard at 0 items every time, while
+  the same Copy through Cmd+C immediately produced 1 item.
+
+  Cause: the menu is an HTML overlay inside WKWebView, and a synthetic
+  mouseDown/mouseUp pair at a screen coordinate does not produce a click on a
+  DOM button the way a real trackpad click does. The app's own handler is
+  correct - Cmd+C calls the same doCopy() the menu item calls - but the
+  physical menu click cannot be reproduced by this automation.
+
+## What this means for the phase
+  The ACTIONS are proven (keyboard, command layer, 19-check id harness).
+  The MENU is proven to appear with correct enablement.
+  The MENU ITEM CLICK is unverified, and it is the only remaining unverified
+  behaviour in Phase 41.
+
+## Keyboard re-confirmed in the same session
+  cues 2 -> 3 after Cmd+C / Cmd+V, clipboard 1 item
