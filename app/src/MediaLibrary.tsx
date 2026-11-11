@@ -44,27 +44,45 @@ export default function MediaLibrary({ onPlace, frame, fps }: Props) {
     }
   };
 
+  const fmt = (name: string) => (name.split('.').pop() || '').toUpperCase();
+  const mmss = (secs: number) => {
+    const s = Math.max(0, Math.floor(secs));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  };
+
   return (
-    <section className="library" data-testid="media-library">
-      <header>
-        <button onClick={pick} disabled={busy} data-testid="import-media">
-          {busy ? 'importing…' : '+ Add audio'}
-        </button>
-      </header>
+    <section className="library lc-lib" data-testid="media-library">
+      <div className="lc-drop" onClick={pick} data-testid="import-media"
+           role="button" tabIndex={0}
+           onKeyDown={(e) => { if (e.key === 'Enter') void pick(); }}>
+        <div className="lc-plus">+</div>
+        <div>
+          <b>{busy ? 'đang nhập…' : 'Thêm nhạc hoặc kéo vào'}</b>
+          <small>MP3 · WAV · FLAC · M4A · AIFF</small>
+        </div>
+      </div>
+
       {msg && <div className="msg" data-testid="media-msg">{msg}</div>}
-      <ul>
-        {items.map((m) => (
-          <li key={m.id} data-testid="media-item">
-            <span className="nm" title={m.name}>{m.name}</span>
-            <span className="du">{m.duration_secs.toFixed(1)}s</span>
-            <button
-              title={`Place at frame ${frame}`}
-              data-testid={`place-${m.name}`}
-              onClick={() => onPlace(m.id, Math.round(m.duration_secs * fps))}
-            >+A1</button>
+
+      <ul className="lc-songs">
+        {items.map((m, i) => (
+          <li key={m.id} className="lc-song" data-testid="media-item">
+            <span className="lc-idx">{i + 1}.</span>
+            <div className="lc-sinfo">
+              <div className="lc-sname" title={m.name}>{m.name}</div>
+              <div className="lc-smeta">
+                <span className={`lc-fmt ${fmt(m.name).toLowerCase()}`}>{fmt(m.name)}</span>
+                <span className="lc-len">
+                  {mmss(m.duration_secs)} · {(m.sample_rate / 1000).toFixed(1)} kHz
+                </span>
+              </div>
+            </div>
+            <button className="lc-place" title={`đặt tại frame ${frame}`}
+                    data-testid={`place-${m.name}`}
+                    onClick={() => onPlace(m.id, Math.round(m.duration_secs * fps))}>+A1</button>
           </li>
         ))}
-        {items.length === 0 && <li className="none">no audio yet — add a file</li>}
+        {items.length === 0 && <li className="lc-none">chưa có nhạc — thêm một file</li>}
       </ul>
     </section>
   );

@@ -5,6 +5,7 @@ import Timeline, { type AudioClip } from './Timeline';
 import MediaLibrary from './MediaLibrary';
 import OscPanel from './OscPanel';
 import LtcPanel from './LtcPanel';
+import LeftColumn, { type LeftView } from './LeftColumn';
 import ProjectBar from './ProjectBar';
 import Inspector from './Inspector';
 
@@ -24,6 +25,7 @@ export default function App() {
   const [clipboardCount, setClipboardCount] = useState(0);
   // left panel: cue search, mirroring the reference's "Tìm cue" box
   const [cueFilter, setCueFilter] = useState('');
+  const [leftView, setLeftView] = useState<LeftView>('bai');
   const [machine] = useState(() =>
     typeof navigator !== 'undefined' ? (navigator.platform || 'macOS') : 'macOS');
   const fps = useMemo(() => {
@@ -347,57 +349,13 @@ export default function App() {
 
       <div className="main">
         {/* ---------- LEFT: folders, cue list, media ---------- */}
-        <aside className="side-l">
-          <div className="pane">
-            <h4>DANH SÁCH CUE<span className="spacer" />
-              <button className="chip" onClick={addCue} data-testid="add-cue">+ Cue</button>
-            </h4>
-            <input className="search" placeholder="Tìm cue — tên hoặc số…" value={cueFilter}
-                   onChange={(e) => setCueFilter(e.target.value)} data-testid="cue-search" />
-            <div className="btnrow">
-              <button onClick={() => setSelected(new Set(shownCues.map((c) => c.id)))}
-                      data-testid="select-all">1 đá chọn</button>
-              <button onClick={() => void doCopy()} data-testid="list-copy">Sao chép</button>
-              <button onClick={() => void doCut()} data-testid="list-cut">Cắt</button>
-            </div>
-            <div className="btnrow">
-              <button onClick={() => void doPaste()} data-testid="list-paste">Dán</button>
-              <button onClick={addCue} data-testid="list-add">+</button>
-              <button onClick={() => void doDelete()} data-testid="list-del">Xoá</button>
-            </div>
-            <ul className="cuelist" data-testid="cue-list">
-              {shownCues.map((c) => (
-                <li key={c.id} className={selected.has(c.id) ? 'sel' : ''}
-                    onClick={() => setSelected(new Set([c.id]))}
-                    onDoubleClick={() => seek(c.trigger_frame)}>
-                  <span className={`dot ${c.mode}`} />
-                  <span className="nm">{c.name}</span>
-                  <span className="fr">{c.trigger_frame}f</span>
-                  <button className="rowdel" title="xoá cue"
-                          onClick={(e) => { e.stopPropagation(); setSelected(new Set([c.id])); void doDelete(); }}
-                          data-testid={`cue-del-${c.id}`}>×</button>
-                </li>
-              ))}
-              {shownCues.length === 0 && <li><span className="nm" style={{ color: 'var(--dim)' }}>
-                chưa có cue — nhấn + Cue</span></li>}
-            </ul>
-          </div>
-
-          <div className="pane">
-            <h4>FOLDERS</h4>
-            <ul className="cuelist">
-              {snap.folders.map((f) => (
-                <li key={f.id}><span className="nm">{f.name}</span>
-                  <span className="fr">{f.cue_count}</span></li>
-              ))}
-            </ul>
-          </div>
-
-          <div className="pane">
-            <h4>NHẠC</h4>
-            <MediaLibrary onPlace={placeAudio} frame={snap.frame} fps={fps} />
-          </div>
-        </aside>
+        <LeftColumn
+          snap={snap} fps={fps} view={leftView} onView={setLeftView}
+          selected={selected} onSelect={setSelected} onSeek={seek}
+          onAddCue={addCue} onCopy={() => void doCopy()} onCut={() => void doCut()}
+          onPaste={() => void doPaste()} onDelete={() => void doDelete()}
+          onPlaceAudio={placeAudio}
+        />
 
         {/* ---------- CENTER: readouts, transport, timeline ---------- */}
         <section className="center">

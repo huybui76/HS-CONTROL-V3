@@ -263,3 +263,108 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   background:var(--panel2);color:var(--fg);border-radius:3px;cursor:pointer}
 .tltools button:hover{border-color:var(--blue)}
 .tltools .hint{color:var(--dim);font-size:9px}
+
+/* ============ LEFT COLUMN (user's design) ============ */
+/* colours sampled from the design screenshots, not guessed */
+.lc{background:#16151a;padding:0;display:flex;flex-direction:column;overflow:hidden}
+.lc-brand{padding:8px 9px 6px;border-bottom:1px solid #2a2930;background:#121116;flex:none}
+.lc-logo{font-size:14px;font-weight:800;letter-spacing:.4px;color:#fff;line-height:1}
+.lc-logo span{color:#f3921d}
+.lc-tag{font-size:6px;letter-spacing:2px;color:#6c6b70;margin-top:4px;font-weight:700}
+
+.lc-tp{display:flex;gap:4px;padding:6px 7px;border-bottom:1px solid #2a2930;
+  background:#121116;flex:none}
+.lc-tp button{flex:1;height:25px;border:1px solid #3a3942;background:#1b1a21;
+  color:#c9d1d9;border-radius:5px;cursor:pointer;font-size:11px;line-height:1;padding:0}
+.lc-tp button.play{background:#20202a}
+.lc-tp button.stop{background:#2a1517;border-color:#5a2a2c;color:#f24d45}
+.lc-tp button.speed{font-size:9px;font-weight:700}
+
+.lc-tabs{display:flex;gap:3px;padding:5px;flex:none;
+  background:linear-gradient(180deg,#241705,#3a2408 60%,#54330b);
+  border-bottom:2px solid #fe8020}
+.lc-tabs button{flex:1;height:25px;border:1px solid #6b4410;background:#2c1d09;
+  color:#e6a35a;border-radius:4px;cursor:pointer;font-size:9px;font-weight:700;
+  padding:0 1px;white-space:nowrap}
+.lc-tabs button.on{background:linear-gradient(180deg,#ffa64d,#ff8a26);
+  color:#2a1503;border-color:#ffc07a}
+.lc-tabs button:disabled{opacity:.75;cursor:default;
+  background:#241705;color:#b98a52}
+
+.lc-tools{display:flex;gap:3px;padding:5px 6px;border-bottom:1px solid #2a2930;
+  flex:none;flex-wrap:wrap}
+.lc-tools button{height:21px;border:1px solid #3a3942;background:#1b1a21;color:#c9d1d9;
+  border-radius:4px;cursor:pointer;font-size:8px;padding:0 5px;
+  white-space:nowrap;flex:0 0 auto}
+.lc-tools button.primary{border-color:#3a5fa8;color:#cee2ff}
+.lc-tools button:hover{border-color:#58a6ff}
+
+.lc-body{flex:1 1 auto;min-height:0;overflow:auto;padding:5px 5px 8px;
+  display:flex;flex-direction:column;gap:5px}
+
+.lc-folder{border:1px solid #2a2930;border-radius:6px;background:#17161d;overflow:hidden;flex:none}
+.lc-folder.sel{border-color:#2f415d;box-shadow:0 0 0 1px #2f415d inset}
+.lc-fhead{display:flex;align-items:center;gap:4px;padding:4px 5px;
+  background:#1c1f2b;border-bottom:1px solid #2a2930}
+.lc-tri{font-size:7px;color:#8b949e;cursor:pointer;width:8px}
+.lc-fname{font-size:9.5px;font-weight:700;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lc-pill{background:#2f4c77;color:#dbe9ff;font-size:7px;font-weight:800;
+  border-radius:8px;padding:1px 5px;line-height:1.5}
+.lc-ico{font-size:9px;color:#8b949e;cursor:pointer;opacity:.75}
+.lc-ico:hover{opacity:1}
+
+.lc-offset{display:flex;align-items:center;gap:4px;padding:3px 5px;
+  border-bottom:1px solid #2a2930}
+.lc-olbl{font-size:6px;letter-spacing:1px;color:#6c6b70;font-weight:800;
+  background:#1a1922;border:1px solid #2a2930;border-radius:3px;padding:2px 4px}
+.lc-oval{flex:1;text-align:center;font:700 11px ui-monospace;
+  font-variant-numeric:tabular-nums;color:#ff963a;background:#0b0a0f;
+  border:1px solid #2a2930;border-radius:4px;padding:1px 3px;cursor:text}
+
+.lc-cues{list-style:none;margin:0;padding:0}
+.lc-cues li{display:flex;gap:4px;padding:3px 5px 3px 2px;cursor:pointer;
+  border-bottom:1px solid #1e1d24;align-items:center}
+.lc-cues li:last-child{border-bottom:0}
+.lc-cues li:hover{background:#1c1b23}
+.lc-cues li.sel{background:#1f2a3d}
+.lc-bar{width:3px;border-radius:2px;align-self:stretch;flex:none;min-height:20px}
+.lc-txt{flex:1;min-width:0}
+.lc-txt b{display:block;font-size:9px;font-weight:700;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lc-txt small{display:block;font-size:7.5px;color:#6c6b70;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lc-mult{font-size:7.5px;color:#8b949e;flex:none}
+.lc-empty{padding:8px 7px;font-size:8px;color:#6c6b70;line-height:1.5}
+
+.lc-mhead{display:flex;align-items:center;gap:4px;padding:6px;flex:none;
+  border-bottom:1px solid #2a2930}
+.lc-mtitle{font-size:9px;font-weight:800;letter-spacing:1px}
+.lc-mhead button{height:20px;min-width:22px;border:1px solid #3a3942;background:#1b1a21;
+  color:#c9d1d9;border-radius:4px;cursor:pointer;font-size:8px}
+
+/* ---- song list (design) ---- */
+.lc-lib{padding:0}
+.lc-drop{margin:6px 6px 0;border:1px dashed #3a3942;border-radius:7px;padding:9px 7px;
+  display:flex;align-items:center;gap:8px;background:#121119;cursor:pointer}
+.lc-drop:hover{border-color:#58a6ff}
+.lc-plus{width:28px;height:28px;border-radius:7px;background:#1e2436;color:#7fa6ff;
+  display:grid;place-items:center;font-size:16px;flex:none}
+.lc-drop b{display:block;font-size:9px;font-weight:700;line-height:1.3}
+.lc-drop small{display:block;font-size:7px;color:#6c6b70;margin-top:2px;letter-spacing:.3px}
+
+.lc-songs{list-style:none;margin:6px;padding:0;display:flex;flex-direction:column;gap:5px}
+.lc-song{display:flex;align-items:center;gap:6px;padding:5px 6px;background:#181920;
+  border:1px solid #2a2930;border-radius:6px}
+.lc-idx{font-size:9px;font-weight:700;flex:none;color:#e9e8ef}
+.lc-sinfo{flex:1;min-width:0}
+.lc-sname{font-size:9px;font-weight:800;letter-spacing:.2px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lc-smeta{display:flex;align-items:center;gap:4px;margin-top:2px}
+.lc-fmt{font-size:6px;font-weight:800;letter-spacing:.5px;border-radius:3px;padding:1px 4px}
+.lc-fmt.wav{background:#203535;color:#6fd8c4}
+.lc-fmt.mp3{background:#2c2746;color:#b9a6ff}
+.lc-fmt.flac,.lc-fmt.m4a,.lc-fmt.aiff{background:#332b1a;color:#d8b26a}
+.lc-len{font-size:7px;color:#6c6b70}
+.lc-place{font-size:7px;border:1px solid #3a3942;background:#1b1a21;color:#c9d1d9;
+  border-radius:3px;padding:2px 4px;cursor:pointer;flex:none}
+.lc-none{font-size:8px;color:#6c6b70;padding:6px 2px}

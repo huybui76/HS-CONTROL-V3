@@ -234,6 +234,9 @@ fn snapshot_dto(g: &Inner) -> SnapshotDto {
         cues,
         active_folder: g.project.active_folder_id.clone(),
         folders: g.project.folders.iter().map(|f| FolderDto {
+            color: f.color.clone(),
+            offset_frames: f.offset_frames,
+            children: f.children.clone(),
             id: f.id.clone(), name: f.name.clone(), cue_count: f.children.len(),
         }).collect(),
     }
@@ -269,7 +272,17 @@ struct CueDto {
 }
 
 #[derive(serde::Serialize)]
-struct FolderDto { id: String, name: String, cue_count: usize }
+struct FolderDto {
+    id: String,
+    name: String,
+    /// Colour swatch for the folder card.
+    color: String,
+    /// Timecode offset applied when this folder starts.
+    offset_frames: u64,
+    /// Cue ids in this folder, in order.
+    children: Vec<String>,
+    cue_count: usize,
+}
 
 /// Lightweight transport snapshot, polled at frame rate.
 ///

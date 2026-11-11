@@ -72,7 +72,10 @@ export interface Snapshot {
   epoch: number; timecode: string; rate: string;
   forwarded: number; dropped_safe: number; held: number;
   transport_mode: 'safe' | 'live';
-  cues: Cue[]; active_folder: string; folders: { id: string; name: string; cue_count: number }[];
+  cues: Cue[]; active_folder: string; folders: {
+    id: string; name: string; cue_count: number;
+    color?: string; offset_frames?: number; children?: string[];
+  }[];
 }
 
 const isTauri = typeof (window as any).__TAURI_INTERNALS__ !== 'undefined';
@@ -100,7 +103,9 @@ export function makeMock(): Snapshot {
     frame: 0, state: 'stopped', epoch: 0, timecode: '00:00:00:00', rate: '30',
     forwarded: 0, dropped_safe: 0, held: 0, transport_mode: 'safe',
     cues, active_folder: 'main',
-    folders: [{ id: 'main', name: 'Chính', cue_count: cues.length }],
+    folders: [{ id: 'main', name: 'Bài 1', cue_count: cues.length,
+                  color: '#ff963a', offset_frames: 0,
+                  children: cues.map((c) => c.id) }],
   };
 }
 

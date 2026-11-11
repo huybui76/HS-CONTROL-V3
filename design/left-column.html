@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<title>HS TIMECODE — cột trái (mockup)</title>
+<style>
+:root{
+  /* đo trực tiếp từ ảnh bạn gửi */
+  --page:#0e0e10;
+  --panel:#16151a;
+  --card:#17161d;
+  --card2:#181920;
+  --line:#2a2930;
+  --line2:#3a3942;
+  --fg:#e9e8ef;
+  --dim:#99989d;
+  --dim2:#6c6b70;
+  --orange:#ff963a;
+  --orange2:#f3921d;
+  --orange-deep:#fe8020;
+  --brown:#2c1d09;
+  --blue:#3b6ee0;
+  --blue-soft:#cee2ff;
+  --red:#f24d45;
+  --teal:#203535;
+  --purple:#2c2746;
+}
+*{box-sizing:border-box}
+body{margin:0;background:#050506;color:var(--fg);
+  font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  padding:24px;display:flex;gap:36px;align-items:flex-start;flex-wrap:wrap}
+.stage{display:flex;flex-direction:column;gap:10px}
+.stage h2{margin:0;font-size:11px;letter-spacing:2px;color:var(--dim);font-weight:600}
+.zoom{transform-origin:top left}
+
+/* ---------- khung cột 188px ---------- */
+.col{width:188px;background:var(--panel);border:1px solid var(--line);
+  border-radius:8px;overflow:hidden;display:flex;flex-direction:column}
+
+/* logo */
+.brand{padding:9px 10px 7px;border-bottom:1px solid var(--line);background:#121116}
+.logo{font-size:15px;font-weight:800;letter-spacing:.5px;color:#fff;line-height:1}
+.logo span{color:var(--orange2)}
+.tag{font-size:6.5px;letter-spacing:2.2px;color:var(--dim2);margin-top:4px;font-weight:600}
+
+/* transport */
+.tp{display:flex;gap:4px;padding:7px 8px;border-bottom:1px solid var(--line);background:#121116}
+.tp button{flex:1;height:26px;border:1px solid var(--line2);background:#1b1a21;
+  color:var(--fg);border-radius:5px;cursor:pointer;font-size:11px;line-height:1}
+.tp button.play{background:#20202a}
+.tp button.stop{background:#2a1517;border-color:#5a2a2c;color:var(--red)}
+.tp button.speed{font-size:9px;font-weight:700;color:var(--fg)}
+
+/* tab bar vàng */
+.tabs{display:flex;gap:3px;padding:5px;background:
+  linear-gradient(180deg,#241705 0%,#3a2408 60%,#54330b 100%);
+  border-bottom:2px solid var(--orange-deep)}
+.tabs button{flex:1;height:26px;border:1px solid #6b4410;background:#2c1d09;
+  color:#e6a35a;border-radius:4px;cursor:pointer;font-size:9px;font-weight:700;
+  letter-spacing:0;padding:0 2px;white-space:nowrap}
+.tabs button.on{background:linear-gradient(180deg,#ffa64d,#ff8a26);
+  color:#2a1503;border-color:#ffc07a;box-shadow:0 0 10px rgba(255,150,58,.35)}
+
+/* toolbar */
+.tools{display:flex;gap:4px;padding:6px 6px;border-bottom:1px solid var(--line)}
+.tools button{height:22px;border:1px solid var(--line2);background:#1b1a21;
+  color:var(--fg);border-radius:4px;cursor:pointer;font-size:9px;padding:0 6px}
+.tools button.primary{border-color:#3a5fa8;color:var(--blue-soft)}
+.tools .grow{flex:1}
+
+/* ---------- BÀI ---------- */
+.body{flex:1;overflow:auto;padding:6px;display:flex;flex-direction:column;gap:6px}
+.folder{border:1px solid var(--line);border-radius:6px;background:var(--card);overflow:hidden}
+.folder.sel{border-color:#2f415d;box-shadow:0 0 0 1px #2f415d inset}
+.fhead{display:flex;align-items:center;gap:5px;padding:5px 6px;
+  background:#1c1f2b;border-bottom:1px solid var(--line)}
+.fhead .tri{color:var(--dim);font-size:8px}
+.fhead .nm{font-size:10px;font-weight:700;flex:1}
+.pill{background:var(--blue);color:#fff;font-size:8px;font-weight:700;
+  border-radius:9px;padding:1px 6px;line-height:1.4}
+.fhead .ico{font-size:10px;color:var(--dim);cursor:pointer}
+
+.foffset{display:flex;align-items:center;gap:5px;padding:4px 6px;
+  border-bottom:1px solid var(--line)}
+.foffset .lbl{font-size:7px;letter-spacing:1.2px;color:var(--dim2);font-weight:700;
+  background:#1a1922;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+.foffset .val{flex:1;text-align:center;font:700 12px ui-monospace;
+  font-variant-numeric:tabular-nums;color:var(--orange);
+  background:#0b0a0f;border:1px solid var(--line);border-radius:4px;padding:2px 4px;
+  cursor:text}
+
+.cues{list-style:none;margin:0;padding:0}
+.cues li{display:flex;gap:5px;padding:4px 6px 4px 3px;border-bottom:1px solid #1e1d24;
+  cursor:pointer;position:relative}
+.cues li:last-child{border-bottom:0}
+.cues li:hover{background:#1c1b23}
+.cues li .bar{width:3px;border-radius:2px;flex:none;align-self:stretch}
+.cues li .txt{flex:1;min-width:0}
+.cues li .txt b{display:block;font-size:9.5px;font-weight:700}
+.cues li .txt small{display:block;font-size:8px;color:var(--dim2);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cues li .mult{font-size:8px;color:var(--dim);align-self:center}
+.empty{padding:9px 8px;font-size:9px;color:var(--dim2);line-height:1.5}
+
+/* ---------- NHẠC ---------- */
+.mhead{display:flex;align-items:center;gap:5px;padding:6px}
+.mhead .t{font-size:10px;font-weight:800;letter-spacing:1px}
+.mhead .n{background:#2f4c77;color:#dbe9ff;font-size:8px;font-weight:700;
+  border-radius:9px;padding:1px 7px}
+.mhead button{height:22px;min-width:24px;border:1px solid var(--line2);
+  background:#1b1a21;color:var(--fg);border-radius:4px;cursor:pointer;font-size:9px}
+.drop{margin:0 6px;border:1px dashed #3a3942;border-radius:7px;padding:10px 8px;
+  display:flex;align-items:center;gap:8px;background:#121119;cursor:pointer}
+.drop .plus{width:30px;height:30px;border-radius:7px;background:#1e2436;
+  color:#7fa6ff;display:grid;place-items:center;font-size:17px;flex:none}
+.drop b{display:block;font-size:9.5px}
+.drop small{display:block;font-size:7.5px;color:var(--dim2);letter-spacing:.4px;margin-top:2px}
+.mtp{display:flex;gap:4px;padding:7px 6px}
+.mtp button{flex:1;height:24px;border:1px solid var(--line2);background:#1b1a21;
+  color:var(--fg);border-radius:5px;cursor:pointer;font-size:10px}
+.mtp button.go{color:#5fd08a;border-color:#2c4a37}
+.mtp button.sp{font-size:9px;font-weight:700}
+.songs{display:flex;flex-direction:column;gap:5px;padding:0 6px 6px}
+.song{display:flex;align-items:center;gap:7px;padding:6px 7px;background:var(--card2);
+  border:1px solid var(--line);border-radius:6px}
+.song .idx{font-size:10px;font-weight:700;color:var(--fg)}
+.song .info{flex:1;min-width:0}
+.song .nm{font-size:9.5px;font-weight:800;letter-spacing:.2px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.song .meta{display:flex;align-items:center;gap:5px;margin-top:3px}
+.fmt{font-size:7px;font-weight:800;letter-spacing:.6px;border-radius:3px;padding:1px 5px}
+.fmt.wav{background:var(--teal);color:#6fd8c4}
+.fmt.mp3{background:var(--purple);color:#b9a6ff}
+.song .len{font-size:8px;color:var(--dim2)}
+.song .del{font-size:11px;color:var(--dim2);cursor:pointer}
+.scroll{max-height:520px;overflow:auto}
+</style></head>
+<body>
+
+<div class="stage">
+  <h2>TAB BÀI — 1×</h2>
+  <div class="col" id="c1"></div>
+</div>
+
+<div class="stage">
+  <h2>TAB NHẠC — 1×</h2>
+  <div class="col" id="c2"></div>
+</div>
+
+<div class="stage">
+  <h2>TAB BÀI — 2.6× (xem chi tiết)</h2>
+  <div class="zoom" style="transform:scale(2.6)"><div class="col" id="c3"></div></div>
+</div>
+
+<script>
+const CUE_COLORS = ['#d9a441','#e0492f','#e07b2f','#3fbf6a','#4aa3e0','#b06fe0'];
+
+function brand(){return `
+  <div class="brand">
+    <div class="logo">HS <span>TIMECODE</span></div>
+    <div class="tag">HUY SHOW CONTROL</div>
+  </div>`}
+
+function transport(){return `
+  <div class="tp">
+    <button title="về đầu">&#9198;</button>
+    <button class="play" title="phát">&#9654;</button>
+    <button class="stop" title="dừng">&#9632;</button>
+    <button title="lặp lại">&#8635;</button>
+    <button class="speed" title="tốc độ">1&times;</button>
+  </div>`}
+
+function tabs(active){return `
+  <div class="tabs">
+    <button class="${active==='bai'?'on':''}">Bài</button>
+    <button class="${active==='nhac'?'on':''}">Nhạc</button>
+    <button>Lưu</button>
+    <button>Mở</button>
+  </div>`}
+
+const FOLDERS = [
+  {name:'Bài 1', count:6, sel:true, cues:[
+    {n:'Cue 1', sub:'/composition/layers/7/clips/…', mult:'×3', c:0},
+    {n:'Cue 8', sub:'chưa điền địa chỉ OSC', mult:'×1', c:1},
+    {n:'Cue 9', sub:'chưa điền địa chỉ OSC', mult:'×1', c:2},
+    {n:'Cue 10', sub:'chưa điền địa chỉ OSC', mult:'×1', c:3},
+  ]},
+  {name:'Bài 2', count:0, cues:[
+    {n:'Cue 1', sub:'chưa điền địa chỉ OSC', mult:'×0', c:0},
+    {n:'Cue 2', sub:'chưa điền địa chỉ OSC', mult:'×0', c:3},
+  ]},
+  {name:'Bài 3', count:0, cue:null},
+];
+
+function folderCard(f){
+  const rows = f.cue === null
+    ? `<div class="empty">Chưa có cue — bật REC và gõ MIDI, hoặc nhấn + Cue</div>`
+    : `<ul class="cues">${f.cues.map(c=>`
+        <li><i class="bar" style="background:${CUE_COLORS[c.c]}"></i>
+          <div class="txt"><b>${c.n}</b><small>${c.sub}</small></div>
+          <span class="mult">${c.mult}</span></li>`).join('')}</ul>`;
+  return `
+  <div class="folder ${f.sel?'sel':''}">
+    <div class="fhead"><span class="tri">▼</span><span class="nm">${f.name}</span>
+      <span class="pill">${f.count}</span>
+      <span class="ico" title="màu">🎨</span><span class="ico" title="xoá">🗑</span></div>
+    <div class="foffset"><span class="lbl">OFFSET</span>
+      <span class="val">00:00:00.00</span></div>
+    ${rows}
+  </div>`;
+}
+
+function baiView(){return `
+  ${brand()}${transport()}${tabs('bai')}
+  <div class="tools">
+    <button class="primary">+ Cue</button>
+    <button>+ Bài</button>
+    <button>🔍</button>
+    <span class="grow"></span>
+    <button>Xoá</button>
+  </div>
+  <div class="body scroll">${FOLDERS.map(folderCard).join('')}</div>`}
+
+const SONGS = [
+  {i:'1.', n:'TEST SOUND', fmt:'wav', len:'29:41', size:'314.1 MB'},
+  {i:'2.', n:'Em (feat. SOOBIN)', fmt:'mp3', len:'4:57', size:'5.0 MB'},
+];
+
+function nhacView(){return `
+  ${brand()}${transport()}${tabs('nhac')}
+  <div class="mhead"><span class="t">BÀI HÁT</span><span class="n">${SONGS.length}</span>
+    <span class="grow" style="flex:1"></span>
+    <button title="tìm">🔍</button><button title="sắp xếp">A→Z</button></div>
+  <div class="drop"><div class="plus">+</div>
+    <div><b>Thêm nhạc hoặc kéo vào</b><small>MP3 · WAV · FLAC · M4A · AIFF</small></div></div>
+  <div class="mtp"><button class="go">▶</button><button>❚❚</button>
+    <button>↻</button><button class="sp">1×</button></div>
+  <div class="songs">${SONGS.map(s=>`
+    <div class="song"><span class="idx">${s.i}</span>
+      <div class="info"><div class="nm">${s.n}</div>
+        <div class="meta"><span class="fmt ${s.fmt}">${s.fmt.toUpperCase()}</span>
+          <span class="len">${s.len} · ${s.size}</span></div></div>
+      <span class="del">🗑</span></div>`).join('')}
+  </div>`}
+
+document.getElementById('c1').innerHTML = baiView();
+document.getElementById('c2').innerHTML = nhacView();
+document.getElementById('c3').innerHTML = baiView();
+</script>
+</body></html>
