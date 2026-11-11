@@ -367,3 +367,288 @@ mod tests {
         assert!(matches!(e, EditError::IncompatibleTrack { .. }), "got {e:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Copy / paste / cut / duplicate
+// ---------------------------------------------------------------------------
+
+/// A clipboard payload: clips copied out of a document.
+///
+/// It is deliberately plain data so it can live in `AppState`, survive an undo,
+/// and be re-pasted repeatedly. It references media by id — never by bytes — so a
+/// paste can never duplicate or corrupt a source file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Clipboard {
+    pub clips: Vec<Clip>,
+    /// Lowest `start_frame` among the copied clips, used to keep relative timing.
+    pub anchor_frame: u64,
+}
+
+impl Clipboard {
+    pub fn is_empty(&self) -> bool { self.clips.is_empty() }
+
+    /// Capture the given clips, preserving their relative offsets.
+    pub fn capture(p: &Project, ids: &[String]) -> Result<Clipboard, EditError> {
+        if ids.is_empty() { return Err(EditError::EmptySelection); }
+        let mut clips = Vec::with_capacity(ids.len());
+        for id in ids {
+            let c = p.clips.get(id).ok_or_else(|| EditError::UnknownClip(id.clone()))?;
+            clips.push(c.clone());
+        }
+        let anchor = clips.iter().map(|c| c.start_frame).min().unwrap_or(0);
+        Ok(Clipboard { clips, anchor_frame: anchor })
+    }
+}
+
+/// Result of a paste: the new clips and the ids they were given.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PasteResult {
+    pub clips: Vec<Clip>,
+    pub ids: Vec<String>,
+}
+
+/// Generate ids that cannot collide with anything already in the project.
+///
+/// Every paste allocates fresh ids; reusing a copied id would silently merge two
+/// objects in a `BTreeMap`, which is exactly the "duplicate ID" failure the
+/// specification forbids.
+fn fresh_ids(p: &Project, n: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(n);
+    let mut k = 0usize;
+    while out.len() < n {
+        let id = format!("clip-{}", p.clips.len() + k + 1);
+        if !p.clips.contains_key(&id) {
+            out.push(id);
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Paste the clipboard at `at_frame`, keeping the relative spacing of the copied
+/// clips. The earliest copied clip lands exactly on `at_frame`.
+pub fn paste_clips(p: &Project, cb: &Clipboard, at_frame: u64) -> Result<PasteResult, EditError> {
+    if cb.is_empty() { return Err(EditError::EmptySelection); }
+    let ids = fresh_ids(p, cb.clips.len());
+    let mut out = Vec::with_capacity(cb.clips.len());
+    for (clip, id) in cb.clips.iter().zip(ids.iter()) {
+        let offset = clip.start_frame.saturating_sub(cb.anchor_frame);
+        let mut c = clip.clone();
+        c.id = id.clone();
+        c.start_frame = at_frame.saturating_add(offset);
+        // A track that no longer exists would create an unreachable object.
+        if find_track_kind(p, &c.track).is_none() {
+            return Err(EditError::UnknownTrack(c.track.clone()));
+        }
+        out.push(c);
+    }
+    Ok(PasteResult { clips: out, ids })
+}
+
+/// Duplicate clips in place: each copy lands immediately after the original block.
+pub fn duplicate_clips(p: &Project, ids: &[String]) -> Result<PasteResult, EditError> {
+    let cb = Clipboard::capture(p, ids)?;
+    // keep relative spacing, shifted by the total span so nothing overlaps itself
+    let span = cb.clips.iter()
+        .map(|c| c.start_frame.saturating_sub(cb.anchor_frame) + c.duration_frames.max(1))
+        .max().unwrap_or(1);
+    paste_clips(p, &cb, cb.anchor_frame.saturating_add(span))
+}
+
+/// Remove clips from a project, returning the removed objects so the caller can
+/// restore them on undo.
+pub fn cut_clips(p: &mut Project, ids: &[String]) -> Result<Vec<Clip>, EditError> {
+    if ids.is_empty() { return Err(EditError::EmptySelection); }
+    let mut removed = Vec::with_capacity(ids.len());
+    for id in ids {
+        let c = p.clips.remove(id).ok_or_else(|| EditError::UnknownClip(id.clone()))?;
+        removed.push(c);
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    use crate::time::Rate;
+
+    fn proj() -> Project {
+        let mut p = Project::new("cb");
+        p.rate = Rate::FPS_30;
+        p
+    }
+
+    fn audio(id: &str, start: u64, dur: u64) -> Clip {
+        let mut c = Clip::new(id, "a1", start, dur);
+        c.media_id = Some("m1".into());
+        c
+    }
+
+    fn apply(p: &mut Project, r: &PasteResult) {
+        for c in &r.clips { p.clips.insert(c.id.clone(), c.clone()); }
+    }
+
+    #[test]
+    fn capture_rejects_an_empty_selection() {
+        let p = proj();
+        assert_eq!(Clipboard::capture(&p, &[]), Err(EditError::EmptySelection));
+    }
+
+    #[test]
+    fn capture_rejects_an_unknown_clip() {
+        let p = proj();
+        assert_eq!(Clipboard::capture(&p, &["nope".into()]),
+                   Err(EditError::UnknownClip("nope".into())));
+    }
+
+    #[test]
+    fn paste_preserves_relative_spacing() {
+        let mut p = proj();
+        p.clips.insert("a".into(), audio("a", 100, 30));
+        p.clips.insert("b".into(), audio("b", 160, 30));   // 60 frames after a
+        let cb = Clipboard::capture(&p, &["a".into(), "b".into()]).unwrap();
+        assert_eq!(cb.anchor_frame, 100);
+        let r = paste_clips(&p, &cb, 1000).unwrap();
+        let starts: Vec<u64> = r.clips.iter().map(|c| c.start_frame).collect();
+        assert_eq!(starts, vec![1000, 1060], "spacing of 60 frames must survive");
+    }
+
+    #[test]
+    fn paste_assigns_new_unique_ids() {
+        let mut p = proj();
+        p.clips.insert("a".into(), audio("a", 100, 30));
+        let cb = Clipboard::capture(&p, &["a".into()]).unwrap();
+        let r1 = paste_clips(&p, &cb, 200).unwrap();
+        apply(&mut p, &r1);
+        let r2 = paste_clips(&p, &cb, 400).unwrap();
+        apply(&mut p, &r2);
+        assert_ne!(r1.ids[0], r2.ids[0], "each paste must allocate a fresh id");
+        assert_eq!(p.clips.len(), 3);
+        let mut ids: Vec<&String> = p.clips.keys().collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "no duplicate ids");
+    }
+
+    #[test]
+    fn paste_repeatedly_in_place_never_collides() {
+        let mut p = proj();
+        p.clips.insert("a".into(), audio("a", 0, 10));
+        let cb = Clipboard::capture(&p, &["a".into()]).unwrap();
+        for _ in 0..25 {
+            let r = paste_clips(&p, &cb, 0).unwrap();
+            apply(&mut p, &r);
+        }
+        assert_eq!(p.clips.len(), 26);
+        assert!(r_ids_unique(&p));
+    }
+
+    fn r_ids_unique(p: &Project) -> bool {
+        let n = p.clips.len();
+        let mut ids: Vec<&String> = p.clips.keys().collect();
+        ids.sort(); ids.dedup();
+        ids.len() == n
+    }
+
+    #[test]
+    fn paste_keeps_media_reference_and_does_not_touch_media() {
+        let mut p = proj();
+        p.media.push(crate::model::project::MediaRef {
+            id: "m1".into(), name: "a.wav".into(),
+            relative_path: "media/m1.wav".into(), original_path: None,
+            sha256: Some("abc".into()), duration_secs: 10.0, sample_rate: 48_000,
+        });
+        p.clips.insert("a".into(), audio("a", 100, 30));
+        let media_before = p.media.clone();
+        let cb = Clipboard::capture(&p, &["a".into()]).unwrap();
+        let r = paste_clips(&p, &cb, 500).unwrap();
+        assert_eq!(r.clips[0].media_id.as_deref(), Some("m1"));
+        assert_eq!(p.media, media_before, "pasting must not add or alter media entries");
+    }
+
+    #[test]
+    fn paste_rejects_a_clip_whose_track_disappeared() {
+        let mut p = proj();
+        p.clips.insert("a".into(), audio("a", 0, 10));
+        let cb = Clipboard::capture(&p, &["a".into()]).unwrap();
+        // remove the track, then try to paste
+        for f in p.folders.iter_mut() { f.tracks.retain(|t| t.id != "a1"); }
+        assert!(matches!(paste_clips(&p, &cb, 0).unwrap_err(), EditError::UnknownTrack(_)));
+    }
+
+    #[test]
+    fn paste_at_zero_is_allowed_and_never_negative() {
+        let mut p = proj();
+        p.clips.insert("a".into(), audio("a", 100, 30));
+        p.clips.insert("b".into(), audio("b", 50, 30));
+        let cb = Clipboard::capture(&p, &["a".into(), "b".into()]).unwrap();
+        let r = paste_clips(&p, &cb, 0).unwrap();
+        let starts: Vec<u64> = r.clips.iter().map(|c| c.start_frame).collect();
+        assert_eq!(starts, vec![50, 0], "anchor is frame 50, so b lands at 0");
+        assert!(r.clips.iter().all(|c| c.start_frame < u64::MAX));
+    }
+
+    #[test]
+    fn duplicate_places_the_copy_after_the_original_block() {
+        let mut p = proj();
+        p.clips.insert("a".into(), audio("a", 100, 30));
+        p.clips.insert("b".into(), audio("b", 160, 40));
+        let r = duplicate_clips(&p, &["a".into(), "b".into()]).unwrap();
+        // span = max((100-100)+30, (160-100)+40) = 100 -> copies at 200 / 260
+        let starts: Vec<u64> = r.clips.iter().map(|c| c.start_frame).collect();
+        assert_eq!(starts, vec![200, 260]);
+        for c in &r.clips { assert!(!p.clips.contains_key(&c.id), "fresh id"); }
+    }
+
+    #[test]
+    fn duplicate_of_a_single_clip_does_not_overlap_it() {
+        let mut p = proj();
+        p.clips.insert("a".into(), audio("a", 100, 45));
+        let r = duplicate_clips(&p, &["a".into()]).unwrap();
+        assert_eq!(r.clips[0].start_frame, 145, "original ends at 145");
+    }
+
+    #[test]
+    fn cut_removes_and_returns_the_objects() {
+        let mut p = proj();
+        p.clips.insert("a".into(), audio("a", 100, 30));
+        p.clips.insert("b".into(), audio("b", 200, 30));
+        let removed = cut_clips(&mut p, &["a".into()]).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, "a");
+        assert!(!p.clips.contains_key("a"));
+        assert!(p.clips.contains_key("b"), "other clips stay");
+    }
+
+    #[test]
+    fn cut_then_paste_round_trips_the_content() {
+        let mut p = proj();
+        p.clips.insert("a".into(), audio("a", 100, 30));
+        let removed = cut_clips(&mut p, &["a".into()]).unwrap();
+        let mut cb = Clipboard::default();
+        cb.anchor_frame = removed[0].start_frame;
+        cb.clips = removed;
+        let r = paste_clips(&p, &cb, 500).unwrap();
+        assert_eq!(r.clips[0].duration_frames, 30);
+        assert_eq!(r.clips[0].start_frame, 500);
+        assert_eq!(r.clips[0].media_id.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn cut_rejects_an_empty_selection() {
+        let mut p = proj();
+        assert_eq!(cut_clips(&mut p, &[]), Err(EditError::EmptySelection));
+    }
+
+    #[test]
+    fn paste_of_a_cue_clip_keeps_it_an_event() {
+        let mut p = proj();
+        let mut c = Clip::new("e", "v1", 50, 0);
+        c.cue_id = Some("c1".into());
+        p.clips.insert("e".into(), c);
+        let cb = Clipboard::capture(&p, &["e".into()]).unwrap();
+        let r = paste_clips(&p, &cb, 300).unwrap();
+        assert_eq!(r.clips[0].cue_id.as_deref(), Some("c1"));
+        assert_eq!(r.clips[0].duration_frames, 0, "a cue stays an instant event");
+    }
+}
