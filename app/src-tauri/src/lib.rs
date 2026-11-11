@@ -80,6 +80,8 @@ pub struct Inner {
     pub package: Option<std::path::PathBuf>,
     /// Cached waveform pyramids for the UI, keyed by media id.
     pub pyramids: std::collections::HashMap<String, PeakPyramid>,
+    /// Monotonic document revision; the UI refetches the cue list when it changes.
+    pub revision: u64,
     /// Undo/redo with gesture coalescing.
     pub history: showcore::history::History,
     /// True when the project has unsaved edits.
@@ -163,6 +165,7 @@ where
     f(&mut g.project)?;
     if g.history.commit(&g.project) {
         g.dirty = true;
+        g.revision = g.revision.wrapping_add(1);
         let snapshot = g.project.clone();
         g.engine.replace_project(snapshot);
     }
@@ -240,8 +243,59 @@ struct CueDto {
 #[derive(serde::Serialize)]
 struct FolderDto { id: String, name: String, cue_count: usize }
 
+/// Lightweight transport snapshot, polled at frame rate.
+///
+/// The full `snapshot` embeds every cue. At 10 000 cues that is ~1.8 MB of JSON
+/// per poll; at 30 Hz it saturated the IPC boundary and pinned the WebKit main
+/// thread (measured: 99.9% CPU, with the hot stack in startURLSchemeTask).
+/// This command carries only what changes every frame.
 #[tauri::command]
-fn snapshot(st: State<AppState>) -> SnapshotDto {
+fn transport(st: State<AppState>) -> serde_json::Value {
+    let g = st.lock();
+    let snap = g.engine.snapshot();
+    let tc = frames_to_timecode(snap.frame + g.project.offset_frames, g.project.rate, g.project.drop_frame)
+        .map(|t| t.to_string())
+        .unwrap_or_else(|_| "00:00:00:00".into());
+    serde_json::json!({
+        "frame": snap.frame,
+        "state": match snap.state {
+            showcore::TransportState::Stopped => "stopped",
+            showcore::TransportState::Playing => "playing",
+            showcore::TransportState::Paused => "paused",
+        },
+        "epoch": snap.epoch,
+        "timecode": tc,
+        "rate": format!("{}", g.project.rate),
+        "forwarded": snap.forwarded,
+        "dropped_safe": snap.dropped_safe,
+        "held": g.engine.active_holds(),
+        "transport_mode": match g.engine.mode() {
+            OutputMode::Safe => "safe", OutputMode::Live => "live" },
+        "revision": g.revision,
+    })
+}
+
+/// The cue list, fetched only when `revision` changes.
+#[tauri::command]
+fn cues(st: State<AppState>) -> serde_json::Value {
+    let g = st.lock();
+    let mut list: Vec<CueDto> = g.project.cues.values().map(|c| CueDto {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        mode: c.mode.as_str(),
+        osc_address: c.osc_address.clone(),
+        args: serde_json::to_value(&c.args).unwrap_or(serde_json::Value::Null),
+        enabled: c.enabled,
+        duration_frames: c.duration_frames,
+        trigger_frame: c.trigger_frame,
+        color: c.color.clone(),
+    }).collect();
+    list.sort_by(|a, b| a.trigger_frame.cmp(&b.trigger_frame).then(a.id.cmp(&b.id)));
+    serde_json::json!({ "revision": g.revision, "cues": list })
+}
+
+#[tauri::command]
+fn full_snapshot(st: State<AppState>) -> SnapshotDto {
     let g = st.lock();
     snapshot_dto(&g)
 }
@@ -923,7 +977,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {
@@ -937,11 +991,11 @@ pub fn run() {
         .manage(st)
         .on_window_event(handle_close_request)
         .invoke_handler(tauri::generate_handler![
-            snapshot, transport_play, transport_pause, transport_stop,
+            full_snapshot, transport_play, transport_pause, transport_stop,
             transport_seek, transport_nudge, set_output_mode,
             add_cue, remove_cue, move_cue, move_cue_to_frame, set_cue_field,
             save_project, load_project, diagnostics,
-            mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
+            transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,

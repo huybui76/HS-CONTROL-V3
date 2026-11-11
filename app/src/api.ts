@@ -42,6 +42,13 @@ export interface RateOption {
   num: number; den: number; label: string; drop_frame_capable: boolean;
 }
 
+export interface TransportSnap {
+  frame: number; state: 'stopped' | 'playing' | 'paused';
+  epoch: number; timecode: string; rate: string;
+  forwarded: number; dropped_safe: number; held: number;
+  transport_mode: 'safe' | 'live'; revision: number;
+}
+
 export interface ProjectStatus {
   package: string | null;
   dirty: boolean;
@@ -92,6 +99,8 @@ export function makeMock(): Snapshot {
 export const api = {
   isTauri,
   snapshot: () => call<Snapshot>('snapshot'),
+  transport: () => call<TransportSnap>('transport'),
+  cues: () => call<{ revision: number; cues: Cue[] }>('cues'),
   play: () => call<void>('transport_play'),
   pause: () => call<void>('transport_pause'),
   stop: () => call<void>('transport_stop'),

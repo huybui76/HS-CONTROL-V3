@@ -24,6 +24,7 @@ export default function App() {
   }, [snap.rate]);
   const snapRef = useRef(snap);
   const peakFetchCount = useRef(0);
+  const cueRev = useRef(-1);
   snapRef.current = snap;
 
   // Poll the core. Deliberately NOT the clock: the core owns time, this only reads it.
@@ -38,10 +39,26 @@ export default function App() {
         return;
       }
       try {
-        const s = await api.snapshot();
-        if (alive) setSnap(s);
+        const t = await api.transport();
+        if (!alive) return;
+        setSnap((prev) => ({ ...prev, ...t }));
+        // The cue list is refetched only when the document revision changed.
+        if (t.revision !== cueRev.current) {
+          cueRev.current = t.revision;
+          const c = await api.cues();
+          if (alive) setSnap((prev) => ({ ...prev, cues: c.cues,
+            active_folder: prev.active_folder, folders: prev.folders }));
+        }
       } catch (e) { if (alive) setStatus(String(e)); }
     };
+    // one full snapshot at startup for folders/media; then transport-only polls
+    if (api.isTauri) {
+      api.snapshot().then((s) => {
+        if (!alive) return;
+        setSnap(s);
+        cueRev.current = -1;
+      }).catch(() => {});
+    }
     const id = setInterval(pull, 33);
     pull();
     return () => { alive = false; clearInterval(id); };

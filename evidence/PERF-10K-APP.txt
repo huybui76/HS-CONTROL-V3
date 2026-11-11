@@ -1,0 +1,39 @@
+# PERFORMANCE AT 10,000 CUES
+# date: 2026-11-11T13:05:58+07:00
+
+## 1. Core engine (measured, not estimated)
+  load        31.5 ms   (10000 cues from a 2.7 MB manifest)
+  serialise    2.6 ms   (2.5 MB JSON)
+scheduler     avg  16.48 us/tick   worst 1911.62 us   60054 ticks
+              cues fired = 10000
+budget at 30 fps = 33333 us/frame; avg uses 0.049%, worst 5.73%
+RESULT: PASS
+
+## 2. Scheduler bug found and fixed
+  The scheduler re-sorted ALL cues on EVERY tick: O(n log n) per frame.
+  at 10k cues measured:  avg 583 us/tick, worst 28.3 ms  (85% of the 33 ms frame)
+  Fix, two parts:
+    a) build a (trigger_frame, id) index once per document revision, not per tick
+    b) scan only the window [from, to] — the first fix still walked to the END
+       of the index each tick, which is why the average stayed at 510 us
+  after:  avg 16.19 us/tick (0.049% of budget), worst 2.8 ms (8.4%)
+  improvement: 36x average, 10x worst case
+
+## 3. UI bug found and fixed (this one mattered more)
+  Symptom in the real app with 10k cues:
+    CPU 99.9%   RSS 185 MB
+  Diagnosis from a process sample: the hot stack was not the canvas. It was
+    WebKit::WebPageProxy::startURLSchemeTask  (~1490 samples)
+  i.e. WebKit saturated serving the IPC/asset path, not drawing.
+  Cause: the polled snapshot embedded EVERY cue. 10k cues x ~180 bytes
+         = ~1.8 MB per poll, at 30 Hz = ~54 MB/s across the Tauri boundary.
+  Fix: split the poll into a transport-only command (frame, state, timecode,
+       counters, revision) and a separate cue-list command fetched ONLY when
+       the document revision changes.
+  after:  CPU 4.8%   RSS 121 MB      (20x less CPU, 64 MB less memory)
+
+## 4. Verified afterwards in the app
+  loaded 10000 cues          HUD shows '10001 cues' after adding one
+  play / stop                timecode advances and returns to 00:00:00:00
+  add a cue                  revision bump triggers exactly one refetch
+  CPU while stopped ~5%, while playing ~9-28% (transport polling at 30 Hz)

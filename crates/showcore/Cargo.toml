@@ -33,6 +33,14 @@ name = "src_trace"
 path = "src/bin/src_trace.rs"
 
 [[bin]]
+name = "dbg_fire"
+path = "src/bin/dbg_fire.rs"
+
+[[bin]]
+name = "perf10k"
+path = "src/bin/perf10k.rs"
+
+[[bin]]
 name = "cue_osc_e2e"
 path = "src/bin/cue_osc_e2e.rs"
 

@@ -105,6 +105,13 @@ impl ShowClock {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
+    /// Reposition without bumping the epoch. Internal: the scheduler's fire
+    /// ledger must survive a monotonic advance.
+    pub(crate) fn seek_silent(&mut self, frame: u64) {
+        self.anchor_units = frame as u128 * RES;
+        self.anchor_at = Instant::now();
+    }
+
     /// Nudge by whole seconds (matching the reference's transport behaviour).
     pub fn nudge_seconds(&mut self, secs: i64) {
         let fps = self.rate.as_f64();

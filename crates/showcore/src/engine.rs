@@ -290,6 +290,15 @@ impl PlaybackEngine {
         rate
     }
 
+    /// Pin the transport to a frame WITHOUT bumping the epoch.
+    ///
+    /// Used by the performance harness to advance the scheduler frame by frame
+    /// while preserving the fire ledger, which is exactly what the real tick loop
+    /// does as the clock moves forward. Not for UI seeks.
+    pub fn set_frame_for_test(&mut self, frame: u64) {
+        self.clock.seek_silent(frame);
+    }
+
     pub fn seek(&mut self, frame: u64) {
         self.clock.seek(frame);
         self.scheduler.set_epoch(self.clock.epoch());

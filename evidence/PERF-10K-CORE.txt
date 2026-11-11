@@ -1,0 +1,9 @@
+=== 10k cue performance (real engine) ===
+load              31.5 ms   10000 cues
+serialise          2.6 ms   2.5 MB
+scheduler     avg  16.19 us/tick   worst 2794.38 us   60054 ticks
+              cues fired = 10000
+wall for the whole simulated show: 0.97 s
+
+budget at 30 fps = 33333 us/frame; avg uses 0.049%, worst 8.38%
+RESULT: PASS
