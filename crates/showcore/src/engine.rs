@@ -270,6 +270,8 @@ impl PlaybackEngine {
         self.project.lock().unwrap().clone()
     }
     pub fn set_mode(&mut self, m: OutputMode) { self.router.set_mode(m); }
+    /// Router access for callers that arm destinations themselves (harnesses, tests).
+    pub fn router_mut(&mut self) -> &mut crate::router::OutputRouter { &mut self.router }
     pub fn mode(&self) -> OutputMode { self.router.mode() }
 
     /// Enable one OSC destination on the router (host-side wiring).

@@ -1,0 +1,82 @@
+=== Phase 43 endurance ===
+duration : 60 min
+rate     : 30000/1001 = 29.970030 fps
+cues     : 500
+pid      : 82547
+
+min   1.0  frames       1798  drift    +0.01 ms  fired     10  rss    3.7 MB  worst tick  7356.5 us
+min   2.0  frames       3596  drift    +0.01 ms  fired     18  rss    3.7 MB  worst tick  7356.5 us
+min   3.0  frames       5394  drift    +0.01 ms  fired     28  rss    3.8 MB  worst tick  7356.5 us
+min   4.0  frames       7192  drift    +0.01 ms  fired     36  rss    3.8 MB  worst tick  7614.2 us
+min   5.0  frames       8991  drift    +0.01 ms  fired     45  rss    3.8 MB  worst tick  7614.2 us
+min   6.0  frames      10789  drift    +0.00 ms  fired     54  rss    3.8 MB  worst tick  7614.2 us
+min   7.0  frames      12587  drift    +0.00 ms  fired     63  rss    3.8 MB  worst tick  7614.2 us
+min   8.0  frames      14385  drift    +0.00 ms  fired     71  rss    3.8 MB  worst tick  7614.2 us
+min   9.0  frames      16183  drift    +0.00 ms  fired     81  rss    3.8 MB  worst tick  7614.2 us
+min  10.0  frames      17982  drift    +0.01 ms  fired     89  rss    3.8 MB  worst tick  7614.2 us
+min  11.0  frames      19780  drift    +0.00 ms  fired     99  rss    3.8 MB  worst tick  7614.2 us
+min  12.0  frames      21578  drift    +0.01 ms  fired    107  rss    3.8 MB  worst tick  7614.2 us
+min  13.0  frames      23376  drift    +0.00 ms  fired    116  rss    3.8 MB  worst tick  8754.5 us
+min  14.0  frames      25174  drift    +0.00 ms  fired    125  rss    3.8 MB  worst tick  9579.8 us
+min  15.0  frames      26973  drift    +0.01 ms  fired    134  rss    3.9 MB  worst tick 13469.3 us
+min  16.0  frames      28771  drift    +0.00 ms  fired    142  rss    3.9 MB  worst tick 13469.3 us
+min  17.0  frames      30569  drift    +0.00 ms  fired    152  rss    3.9 MB  worst tick 13469.3 us
+min  18.0  frames      32367  drift    +0.00 ms  fired    160  rss    3.9 MB  worst tick 13469.3 us
+min  19.0  frames      34165  drift    +0.00 ms  fired    169  rss    3.9 MB  worst tick 13469.3 us
+min  20.0  frames      35964  drift    +0.00 ms  fired    178  rss    3.9 MB  worst tick 13469.3 us
+min  21.0  frames      37762  drift    +0.00 ms  fired    187  rss    3.9 MB  worst tick 13469.3 us
+min  22.0  frames      39560  drift    +0.00 ms  fired    196  rss    3.9 MB  worst tick 13469.3 us
+min  23.0  frames      41358  drift    +0.01 ms  fired    205  rss    3.9 MB  worst tick 13469.3 us
+min  24.0  frames      43156  drift    +0.01 ms  fired    213  rss    3.9 MB  worst tick 13469.3 us
+min  25.0  frames      44955  drift    +0.01 ms  fired    223  rss    3.9 MB  worst tick 13469.3 us
+min  26.0  frames      46753  drift    +0.01 ms  fired    231  rss    3.9 MB  worst tick 13469.3 us
+min  27.0  frames      48551  drift    +0.00 ms  fired    240  rss    3.9 MB  worst tick 13469.3 us
+min  28.0  frames      50349  drift    +0.00 ms  fired    249  rss    3.9 MB  worst tick 13469.3 us
+min  29.0  frames      52147  drift    +0.00 ms  fired    258  rss    3.9 MB  worst tick 13469.3 us
+min  30.0  frames      53946  drift    +0.00 ms  fired    266  rss    3.9 MB  worst tick 13469.3 us
+min  31.0  frames      55744  drift    +0.00 ms  fired    276  rss    3.9 MB  worst tick 13469.3 us
+min  32.0  frames      57542  drift    +0.00 ms  fired    284  rss    3.9 MB  worst tick 13469.3 us
+min  33.0  frames      59340  drift    +0.00 ms  fired    294  rss    3.9 MB  worst tick 13469.3 us
+min  34.0  frames      61138  drift    +0.00 ms  fired    302  rss    2.9 MB  worst tick 13469.3 us
+min  35.0  frames      62937  drift    +0.03 ms  fired    311  rss    2.9 MB  worst tick 13469.3 us
+min  36.0  frames      64735  drift    +0.01 ms  fired    320  rss    2.9 MB  worst tick 13469.3 us
+min  37.0  frames      66533  drift    +0.00 ms  fired    329  rss    2.9 MB  worst tick 13469.3 us
+min  38.0  frames      68331  drift    +0.00 ms  fired    337  rss    2.9 MB  worst tick 13469.3 us
+min  39.0  frames      70129  drift    +0.00 ms  fired    347  rss    2.9 MB  worst tick 13469.3 us
+min  40.0  frames      71928  drift    +0.00 ms  fired    355  rss    2.9 MB  worst tick 13469.3 us
+min  41.0  frames      73726  drift    +0.00 ms  fired    364  rss    2.9 MB  worst tick 13469.3 us
+min  42.0  frames      75524  drift    +0.00 ms  fired    373  rss    2.9 MB  worst tick 13469.3 us
+min  43.0  frames      77322  drift    +0.00 ms  fired    382  rss    2.9 MB  worst tick 13469.3 us
+min  44.0  frames      79120  drift    +0.01 ms  fired    391  rss    2.9 MB  worst tick 13469.3 us
+min  45.0  frames      80919  drift    +0.01 ms  fired    400  rss    2.9 MB  worst tick 13469.3 us
+min  46.0  frames      82717  drift    +0.00 ms  fired    408  rss    2.9 MB  worst tick 13469.3 us
+min  47.0  frames      84515  drift    +0.01 ms  fired    418  rss    2.9 MB  worst tick 13469.3 us
+min  48.0  frames      86313  drift    +0.00 ms  fired    426  rss    2.9 MB  worst tick 13469.3 us
+min  49.0  frames      88111  drift    +0.00 ms  fired    435  rss    2.9 MB  worst tick 13469.3 us
+min  50.0  frames      89910  drift    +0.00 ms  fired    444  rss    2.9 MB  worst tick 13469.3 us
+min  51.0  frames      91708  drift    +0.00 ms  fired    453  rss    2.9 MB  worst tick 13469.3 us
+min  52.0  frames      93506  drift    +0.01 ms  fired    461  rss    2.9 MB  worst tick 13469.3 us
+min  53.0  frames      95304  drift    +0.00 ms  fired    471  rss    2.9 MB  worst tick 13469.3 us
+min  54.0  frames      97102  drift    +0.00 ms  fired    479  rss    2.9 MB  worst tick 13469.3 us
+min  55.0  frames      98901  drift    +0.00 ms  fired    489  rss    2.9 MB  worst tick 13469.3 us
+min  56.0  frames     100699  drift    +0.00 ms  fired    497  rss    2.9 MB  worst tick 13469.3 us
+min  57.0  frames     102497  drift    +0.00 ms  fired    506  rss    2.9 MB  worst tick 13469.3 us
+min  58.0  frames     104295  drift    +0.00 ms  fired    515  rss    2.9 MB  worst tick 13469.3 us
+min  59.0  frames     106093  drift    +0.00 ms  fired    524  rss    3.0 MB  worst tick 13469.3 us
+
+=== RESULT ===
+  [PASS] every cue fired                              500 distinct of 500
+  [PASS] only hold cues emit twice                    30 cue(s) emitted twice, 30 hold cue(s)
+  [PASS] total emissions match the mode mix           530 = 470 trigger + 30 hold x2
+  [PASS] clock drift under 100 ms over the run        +0.00 ms
+  [PASS] drift does not grow with time                first +0.0 last +0.0 ms
+  [PASS] memory stable (growth < 50 MB)               3.7 -> 3.0 MB
+  [PASS] median tick under 100 us                     2.7 us
+  [PASS] p99 tick under 1 ms                          15.7 us
+  [PASS] p99.9 tick under 5 ms                        15.7 us
+  tick distribution: p50 2.7 us  p99 15.7 us  p99.9 15.7 us  max 13469.3 us  (n=3489444)
+
+  wall clock : 3600.0 s
+  ticks      : 3489444
+  fired      : 530
+RESULT: PASS

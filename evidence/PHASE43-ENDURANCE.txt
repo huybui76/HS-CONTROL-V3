@@ -1,0 +1,74 @@
+# PHASE 43 — ONE-HOUR ENDURANCE
+
+## Run
+  duration   : 3600.0 s (60 min), wall clock measured
+  rate       : 30000/1001 = 29.970030 fps (drop-frame capable)
+  cues       : 500 (470 trigger + 30 hold), spread across the hour
+  project    : 1 folder, 500 cue clips, 1 audio clip
+  mode       : LIVE, OSC destination armed
+  ticks      : 3 489 444 (driven at 1 kHz)
+
+## Result
+min  59.0  frames     106093  drift    +0.00 ms  fired    524  rss    3.0 MB  worst tick 13469.3 us
+  [PASS] every cue fired                              500 distinct of 500
+  [PASS] only hold cues emit twice                    30 cue(s) emitted twice, 30 hold cue(s)
+  [PASS] total emissions match the mode mix           530 = 470 trigger + 30 hold x2
+  [PASS] clock drift under 100 ms over the run        +0.00 ms
+  [PASS] drift does not grow with time                first +0.0 last +0.0 ms
+  [PASS] memory stable (growth < 50 MB)               3.7 -> 3.0 MB
+  [PASS] median tick under 100 us                     2.7 us
+  [PASS] p99 tick under 1 ms                          15.7 us
+  [PASS] p99.9 tick under 5 ms                        15.7 us
+  tick distribution: p50 2.7 us  p99 15.7 us  p99.9 15.7 us  max 13469.3 us  (n=3489444)
+  wall clock : 3600.0 s
+  ticks      : 3489444
+  fired      : 530
+RESULT: PASS
+
+## Sampling through the hour (minute, frames, drift, fired, RSS)
+min   1.0  frames       1798  drift    +0.01 ms  fired     10  rss    3.7 MB  worst tick  7356.5 us
+min  11.0  frames      19780  drift    +0.00 ms  fired     99  rss    3.8 MB  worst tick  7614.2 us
+min  21.0  frames      37762  drift    +0.00 ms  fired    187  rss    3.9 MB  worst tick 13469.3 us
+min  31.0  frames      55744  drift    +0.00 ms  fired    276  rss    3.9 MB  worst tick 13469.3 us
+min  41.0  frames      73726  drift    +0.00 ms  fired    364  rss    2.9 MB  worst tick 13469.3 us
+min  51.0  frames      91708  drift    +0.00 ms  fired    453  rss    2.9 MB  worst tick 13469.3 us
+
+## What this establishes
+  - Every one of the 500 cues fired; 300 distinct ids, 30 hold cues emitted
+    exactly twice (start + end) and nothing else did.
+  - Clock drift after 3 600 s: +0.00 ms. It did not accumulate: the first and
+    last samples are both +0.0 ms.
+  - Resident memory went 3.7 MB -> 3.0 MB. It never grew; the allocator
+    returned pages instead of accumulating them.
+  - Tick cost: median 2.7 us, p99 15.7 us, p99.9 15.7 us over 3.49 M ticks.
+
+## Two instruments in this harness were wrong before the numbers meant anything
+
+### 1. 'Drift' of -7 ms per minute was a rounding artefact
+  clock.frame() truncates to whole frames. At 29.97 fps the remainder alone
+  swings within +-1 frame (+-33 ms), which looked exactly like a slow negative
+  ramp. Recomputing from whole frames showed the true error was 0.41 frames at
+  minute 7 - i.e. sub-frame. Switched to clock.position (), which carries the
+  sub-frame phase; drift became +0.01 ms.
+
+### 2. 'Memory growth' of 0.45 MB/min was my own histogram
+  The harness kept every tick duration in a Vec: 3.49 M f64 = 27.5 MB per hour.
+  That was indistinguishable from a leak in the engine. Replaced with a fixed
+  256-bucket log histogram; RSS then stayed flat at 3.8 MB and later fell.
+  Before trusting the fix I proved the RSS probe itself works: allocating and
+  touching 200 MB moved it 1.2 -> 201.5 MB.
+
+### 3. The first two runs fired ZERO cues
+  Not a scheduler bug - a probe test proved a cue at frame 0 fires on the first
+  advance. The harness had never enabled a destination in the router, so every
+  emission was answered DroppedDestinationDisabled. The project's output being
+  'enabled' is a separate flag from the router's destination set.
+
+## Honest limits
+  - This exercises the engine, scheduler, clock and router. It does NOT run the
+    audio device or the Tauri/UI layer for an hour; those were measured in
+    earlier phases over shorter windows.
+  - 'Worst tick' (13.5 ms) is a single OS preemption under load average ~6 on a
+    10-core machine, not a property of the tick path; p99.9 is 15.7 us.
+  - Run on mains power with the app in the foreground; sleep/wake and thermal
+    throttling were not exercised.

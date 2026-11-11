@@ -356,3 +356,28 @@ mod tests {
         assert_eq!(total, 1000, "every cue fires exactly once");
     }
 }
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use crate::model::cue::{Cue, CueMode, OscArg};
+    use crate::model::project::Project;
+    use crate::time::Rate;
+
+    #[test]
+    fn probe_cue_at_frame_zero_fires_on_first_advance() {
+        let mut p = Project::new("p");
+        p.rate = Rate::FPS_30;
+        let mut c = Cue::new("cue-0", "C0");
+        c.mode = CueMode::Trigger;
+        c.osc_address = "/x".into();
+        c.args = vec![OscArg::Int(1)];
+        c.trigger_frame = 0;
+        p.add_cue(c).unwrap();
+
+        let mut s = CueScheduler::new(2);
+        let acts = s.advance(&p, 0);
+        println!("PROBE: advance(0) -> {} actions", acts.len());
+        assert_eq!(acts.len(), 1, "a cue at frame 0 must fire on the first pass");
+    }
+}
