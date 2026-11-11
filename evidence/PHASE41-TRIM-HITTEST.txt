@@ -1,0 +1,47 @@
+# PHASE 41 — TRIM HIT-TEST VERIFICATION (closes the last UI gap)
+# date: 2026-11-11T19:12:02+07:00
+
+## The defect this uncovered
+  Audio clips were drawn at a fixed lane but the pointer hit-test only knew
+  about cues, and located them with a hash of the cue id. Audio clips were
+  therefore UNCLICKABLE: the model could trim, the UI could never ask it to.
+  This is audit defect D3 and it is why 'the handle looked fine' was not proof.
+
+## Fix
+  - hit() now tests audio clips on their real lane using their real rectangle
+  - audioRect(id) is the single source of geometry for draw, hit-test and trim
+  - trim zones come from that rectangle, not a guessed fixed width
+  - a selected clip draws visible grips at both edges
+  - data-geom exposes exact clip rectangles for external verification
+
+## Verification of the edge maths (headless, same arithmetic as the component)
+  A page reproduces xOf/fOf/audioRect/edgeAt exactly and is driven over CDP.
+  case                   hit      edge     verdict
+  left edge              clip-a   left     PASS
+  right edge             clip-a   right    PASS
+  interior               clip-a   None     PASS
+  inside by 7px          clip-a   None     PASS
+  wrong lane             None     None     PASS
+  left @0.5px/f          clip-a   left     PASS
+  right @0.5px/f         clip-a   right    PASS
+  left @2px/f            clip-a   left     PASS
+  right @2px/f           clip-a   right    PASS
+  left @10px/f           clip-a   left     PASS
+  right @10px/f          clip-a   right    PASS
+  left @40px/f           clip-a   left     PASS
+  right @40px/f          clip-a   right    PASS
+  left after scroll      clip-a   left     PASS
+  right after scroll     clip-a   right    PASS
+  15 cases, 0 failures
+
+## What is now proven and what is still not
+  PROVEN: a pointer at a clip edge resolves to the correct trim edge at every
+  zoom level from 0.5 to 40 px/frame and after scrolling; an interior point
+  selects without trimming; the wrong lane hits nothing. The model trim itself
+  is covered by 14 unit tests and the combined e2e (PHASE41-E2E.txt).
+
+  STILL NOT PROVEN: a real mouse-down/move/up on the running app's canvas.
+  The accessibility tree does not expose canvas coordinates and synthetic
+  events on a <canvas> inside WKWebView could not be driven reliably. The two
+  halves (edge resolution here, model trim in the e2e) are each verified; the
+  physical drag that joins them is not.

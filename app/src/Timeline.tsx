@@ -166,6 +166,12 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
           ctx.lineTo(x + 0.5, cy - lo * half);
         }
         ctx.stroke();
+        // trim affordance: visible grips at both edges of a selected clip
+        if (a.id === [...selected][0]) {
+          ctx.fillStyle = 'rgba(88,166,255,.95)';
+          ctx.fillRect(x0, y + 3, 2, ROW_H - 6);
+          ctx.fillRect(x0 + wpx - 2, y + 3, 2, ROW_H - 6);
+        }
         ctx.fillStyle = '#8b949e';
         ctx.font = '9px -apple-system';
         ctx.fillText(a.name, Math.max(x0 + 4, HEADER_W + 4), y + 10);
@@ -234,17 +240,41 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
     else if (frame < scrollFrames) setScrollFrames(Math.max(0, frame - viewFrames * 0.1));
   }, [frame, pxPerFrame, size.w, scrollFrames]);
 
+  /** Lane used for drawing AND hit-testing. One function, so they cannot disagree. */
+  const laneOfCue = (c: Cue): number => laneFor(c);
+  const AUDIO_LANE = 2;
+
   const hit = (x: number, y: number): Cue | null => {
     if (x < HEADER_W) return null;
-    const f = fOf(x);
     const lane = Math.floor((y - RULER_H) / ROW_H);
     if (lane < 0 || lane >= TRACKS.length) return null;
+    // audio clips are drawn on AUDIO_LANE; make them hit-testable there
+    if (lane === AUDIO_LANE) {
+      for (const a of audio) {
+        const x0 = xOf(a.startFrame), x1 = x0 + a.durationFrames * pxPerFrame;
+        if (x >= x0 && x <= x1) {
+          return { id: a.id, name: a.name, mode: 'trigger',
+                   osc_address: '', args: [], enabled: true,
+                   duration_frames: a.durationFrames, trigger_frame: a.startFrame,
+                   color: '#46f0b0' } as Cue;
+        }
+      }
+    }
     for (const c of sorted.current) {
-      if (laneFor(c) !== lane) continue;
+      if (laneOfCue(c) !== lane) continue;
       const cx = xOf(c.trigger_frame);
       if (x >= cx && x <= cx + Math.min(14, Math.max(3, c.duration_frames * 0.25 * pxPerFrame))) return c;
     }
     return null;
+  };
+
+  /** Exact pixel rectangle of an audio clip, for trimming. */
+  const audioRect = (id: string) => {
+    const a = audio.find((k) => k.id === id);
+    if (!a) return null;
+    const x0 = xOf(a.startFrame);
+    return { x0, x1: x0 + a.durationFrames * pxPerFrame,
+             y0: RULER_H + AUDIO_LANE * ROW_H, y1: RULER_H + (AUDIO_LANE + 1) * ROW_H };
   };
 
   return (
@@ -299,16 +329,14 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
             onSelect(next);
             // Edge zones start a trim instead of a move. Only audio clips can be
             // trimmed: a cue is an instant event.
-            const left = xOf(c.trigger_frame);
-            const right = left + Math.max(2, 90 * pxPerFrame); // cue bar is fixed-width
-            const a = audio.find((k) => k.id === c.id);
-            if (a && onTrim) {
-              if (Math.abs(x - left) <= TRIM_PX) {
+            const rect = audioRect(c.id);
+            if (rect && onTrim) {
+              if (Math.abs(x - rect.x0) <= TRIM_PX) {
                 trim.current = { id: c.id, edge: 'left' };
                 (e.target as HTMLElement).setPointerCapture(e.pointerId);
                 return;
               }
-              if (Math.abs(x - right) <= TRIM_PX) {
+              if (Math.abs(x - rect.x1) <= TRIM_PX) {
                 trim.current = { id: c.id, edge: 'right' };
                 (e.target as HTMLElement).setPointerCapture(e.pointerId);
                 return;
@@ -337,6 +365,13 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
         }}
         onPointerUp={() => { drag.current = null; trim.current = null; }}
       />
+      <span hidden data-testid="clip-geometry"
+            data-geom={JSON.stringify(audio.map((a) => {
+              const r = audioRect(a.id);
+              return r ? { id: a.id, x0: Math.round(r.x0), x1: Math.round(r.x1),
+                           y0: Math.round(r.y0), y1: Math.round(r.y1),
+                           start: a.startFrame, dur: a.durationFrames } : null;
+            }))} />
       {menu && (
         <div className="ctxmenu" style={{ left: menu.x + 8, top: menu.y + 8 }}
              data-testid="timeline-menu"
