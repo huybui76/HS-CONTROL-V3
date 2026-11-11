@@ -33,6 +33,14 @@ name = "src_trace"
 path = "src/bin/src_trace.rs"
 
 [[bin]]
+name = "ltc_verify"
+path = "src/bin/ltc_verify.rs"
+
+[[bin]]
+name = "ltctrace"
+path = "src/bin/ltctrace.rs"
+
+[[bin]]
 name = "ltcdbg"
 path = "src/bin/ltcdbg.rs"
 

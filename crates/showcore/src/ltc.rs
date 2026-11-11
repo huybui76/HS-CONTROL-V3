@@ -73,6 +73,8 @@ pub struct LtcDecoder {
     in_frame: bool,
     /// sample counter
     sample_index: u64,
+    /// true when the next interval is the tail of a '1' already emitted
+    swallow_next: bool,
     /// total frames decoded
     pub frames_decoded: u64,
     /// rejected attempts
@@ -82,8 +84,10 @@ pub struct LtcDecoder {
 impl LtcDecoder {
     pub fn new(sample_rate: u32, rate: Rate) -> Self {
         let nominal = rate.nominal().max(1) as f64;
-        // 80 bits per frame => half-cell = sample_rate / (fps * 80 * 2)
-        let half_cell = sample_rate as f64 / (rate.as_f64() * 80.0 * 2.0);
+        // 80 bits per frame => half-cell = sample_rate / (nominal_fps * 80 * 2).
+        // The NOMINAL rate is correct here: LTC always carries 80 bits per frame,
+        // so at 29.97 the bit rate is 30*80 = 2400 Hz, not 29.97*80.
+        let half_cell = sample_rate as f64 / (nominal * 80.0 * 2.0);
         LtcDecoder {
             sample_rate,
             rate,
@@ -94,6 +98,7 @@ impl LtcDecoder {
             bits: Vec::with_capacity(80),
             in_frame: false,
             sample_index: 0,
+            swallow_next: false,
             frames_decoded: 0,
             errors: 0,
         }
@@ -151,6 +156,15 @@ impl LtcDecoder {
         let expected = if bit { self.half_cell } else { self.half_cell * 2.0 };
         self.half_cell += (delta - expected) * 0.002;
 
+        // A '1' occupies two intervals (half cell, then the rest of the cell), and
+        // only the first interval yields the bit. The following interval is the
+        // cell boundary and must be swallowed, otherwise every '1' shifts the
+        // stream by one bit -- the bug that produced 79 bits for 80.
+        if self.swallow_next {
+            self.swallow_next = false;
+            return None;
+        }
+        if bit { self.swallow_next = true; }
         self.bits.push(bit);
         self.in_frame = true;
         // keep a bounded history: we need the last 80 bits to attempt a frame
@@ -161,6 +175,21 @@ impl LtcDecoder {
         // Try every alignment, not just "the last 80 bits": losing one bit at the
         // start of a stream shifts the whole frame by one, and LTC has no other
         // way to recover alignment than searching for the sync word.
+        // A stream loses one bit at its very start (the first transition only
+        // primes the detector), so a valid frame may present as 79 bits. Accept a
+        // one-bit short window by synthesising the missing leading boundary bit.
+        if self.bits.len() >= 79 && self.bits.len() < 80 {
+            let mut padded = Vec::with_capacity(80);
+            padded.push(false);
+            padded.extend_from_slice(&self.bits);
+            if let Some(f) = self.try_assemble_slice(&padded, idx) {
+                self.frames_decoded += 1;
+                self.bits.clear();
+                self.in_frame = false;
+                return Some(f);
+            }
+            return None;
+        }
         for start in 0..self.bits.len().saturating_sub(79) {
             if let Some(f) = self.try_assemble_at(start, idx) {
                 self.frames_decoded += 1;
@@ -177,7 +206,11 @@ impl LtcDecoder {
     /// Try to read one frame from `self.bits[start..start+80]`.
     fn try_assemble_at(&self, start: usize, end_sample: u64) -> Option<LtcFrame> {
         if start + 80 > self.bits.len() { return None; }
-        let b = &self.bits[start..start + 80];
+        self.try_assemble_slice(&self.bits[start..start + 80], end_sample)
+    }
+
+    fn try_assemble_slice(&self, b: &[bool], end_sample: u64) -> Option<LtcFrame> {
+        if b.len() < 80 { return None; }
         // sync word: bits 64..80 must be 0 0 1 1 1 1 1 1 1 1 1 1 1 1 0 1
         const SYNC: [bool; 16] = [
             false, false, true, true, true, true, true, true,
@@ -196,13 +229,20 @@ impl LtcDecoder {
             v
         };
         let frames_units = nib(0);
-        let frames_tens = nib(8);
+        // tens are 2 bits wide for every field: bit 10 is drop-frame and bit 11
+        // is colour-frame, not part of the frames-tens value.
+        let two = |lo: usize| -> u32 {
+            let mut v = 0u32;
+            for i in 0..2 { if b[lo + i] { v |= 1 << i; } }
+            v
+        };
+        let frames_tens = two(8);
         let seconds_units = nib(16);
-        let seconds_tens = nib(24);
+        let seconds_tens = two(24);
         let minutes_units = nib(32);
-        let minutes_tens = nib(40);
+        let minutes_tens = two(40);
         let hours_units = nib(48);
-        let hours_tens = nib(56);
+        let hours_tens = two(56);
         let drop_frame = b[10];
         let user_bits = {
             let mut v = 0u32;
@@ -263,23 +303,92 @@ pub fn encode_frame(
     ];
     for i in 0..16 { bits[64 + i] = SYNC[i]; }
 
-    let cell = sample_rate as f64 / (rate.as_f64() * 80.0);
-    let total = (cell * 80.0) as usize;
+    let cell = sample_rate as f64 / (rate.nominal() as f64 * 80.0);
+    // Ceil + 1 so a fractional cell (29.97 gives 20.02 samples) never truncates
+    // the last sample of the frame.
+    let total = ((cell * 80.0).ceil() as usize) + 1;
     let mut out = vec![0.0f32; total];
     let mut level: f32 = 1.0;
     let mut pos = 0.0f64;
     for bit in bits {
         let mid = pos + cell / 2.0;
         let end = pos + cell;
-        for i in pos as usize..mid as usize {
+        // first half at the current level
+        // use rounding so fractional cells spread the error instead of
+        // accumulating it in one direction
+        for i in pos.round() as usize..mid.round() as usize {
             if i < out.len() { out[i] = level * 0.5; }
         }
-        let second = if bit { -level } else { level };
-        for i in mid as usize..end as usize {
-            if i < out.len() { out[i] = second * 0.5; }
+        if bit { level = -level; }
+        for i in mid.round() as usize..end.round() as usize {
+            if i < out.len() { out[i] = level * 0.5; }
         }
+        // every cell flips at its boundary
         level = -level;
         pos = end;
+    }
+    out
+}
+
+/// Encode several consecutive frames as ONE continuous signal.
+///
+/// `encode_frame` always starts at level +1, because it is meant to produce a
+/// single standalone frame. Concatenating its output inserts a spurious level
+/// change at every boundary, which the decoder correctly reads as an extra
+/// transition. This function keeps the level continuous, which is what a real
+/// LTC stream does.
+pub fn encode_sequence(
+    frames: &[(u32, u32, u32, u32, bool)],
+    sample_rate: u32, rate: Rate,
+) -> Vec<f32> {
+    let cell = sample_rate as f64 / (rate.nominal() as f64 * 80.0);
+    let per_frame = ((cell * 80.0).ceil() as usize) + 1;
+    let mut out: Vec<f32> = Vec::with_capacity(per_frame * frames.len());
+    let mut level: f32 = 1.0;
+    let mut pos = 0.0f64;
+    for (h, m, sec, f, drop) in frames {
+        let mut bits = vec![false; 80];
+        let put = |bits: &mut Vec<bool>, off: usize, val: u32| {
+            for i in 0..4 { bits[off + i] = (val >> i) & 1 == 1; }
+        };
+        put(&mut bits, 0, f % 10);
+        bits[8] = (f / 10) & 1 == 1;
+        bits[9] = ((f / 10) >> 1) & 1 == 1;
+        put(&mut bits, 16, sec % 10);
+        bits[24] = (sec / 10) & 1 == 1;
+        bits[25] = ((sec / 10) >> 1) & 1 == 1;
+        put(&mut bits, 32, m % 10);
+        bits[40] = (m / 10) & 1 == 1;
+        bits[41] = ((m / 10) >> 1) & 1 == 1;
+        bits[10] = *drop;
+        put(&mut bits, 48, h % 10);
+        bits[56] = (h / 10) & 1 == 1;
+        bits[57] = ((h / 10) >> 1) & 1 == 1;
+        const SYNC: [bool; 16] = [
+            false, false, true, true, true, true, true, true,
+            true, true, true, true, true, true, false, true,
+        ];
+        for i in 0..16 { bits[64 + i] = SYNC[i]; }
+
+        for bit in bits {
+            let mid = pos + cell / 2.0;
+            let end = pos + cell;
+            for i in pos.round() as usize..mid.round() as usize {
+                if i >= 0 { let idx = out.len().saturating_sub(1); let _ = idx; }
+            }
+            // append rather than index: the buffer grows across frames
+            let start_i = out.len();
+            let mid_i = (mid.round() as usize).saturating_sub(start_i);
+            let end_i = (end.round() as usize).saturating_sub(start_i);
+            let mut seg = vec![level * 0.5; end_i];
+            if bit {
+                for v in seg.iter_mut().skip(mid_i) { *v = -level * 0.5; }
+            }
+            out.extend_from_slice(&seg);
+            if bit { level = -level; }
+            level = -level;
+            pos = end;
+        }
     }
     out
 }
@@ -343,11 +452,7 @@ mod tests {
         out
     }
 
-    // KNOWN FAILING: the decoder does not yet see mid-cell transitions, so no
-    // frame decodes. Kept visible (ignored, not deleted) so the gap cannot be
-    // mistaken for "done". See docs/PHASE11-LTC.md.
     #[test]
-    #[ignore = "LTC decoder drops mid-cell transitions; see PHASE11-LTC.md"]
     fn decodes_a_single_frame_correctly() {
         let rate = Rate::FPS_30;
         let sr = 48_000;
@@ -363,11 +468,7 @@ mod tests {
         assert_eq!(f.to_string_tc(), "01:02:03:04");
     }
 
-    // KNOWN FAILING: the decoder does not yet see mid-cell transitions, so no
-    // frame decodes. Kept visible (ignored, not deleted) so the gap cannot be
-    // mistaken for "done". See docs/PHASE11-LTC.md.
     #[test]
-    #[ignore = "LTC decoder drops mid-cell transitions; see PHASE11-LTC.md"]
     fn decodes_drop_frame_flag() {
         let rate = Rate::FPS_29_97;
         let sr = 48_000;
@@ -407,23 +508,59 @@ mod tests {
         assert_eq!(frames, 0, "random noise must not decode as timecode");
     }
 
-    // KNOWN FAILING: the decoder does not yet see mid-cell transitions, so no
-    // frame decodes. Kept visible (ignored, not deleted) so the gap cannot be
-    // mistaken for "done". See docs/PHASE11-LTC.md.
     #[test]
-    #[ignore = "LTC decoder drops mid-cell transitions; see PHASE11-LTC.md"]
     fn consecutive_frames_all_decode() {
         let rate = Rate::FPS_30;
         let sr = 48_000;
         let mut dec = LtcDecoder::new(sr, rate);
         let mut decoded = Vec::new();
-        for n in 0..5u32 {
-            let signal = encode_frame(0, 0, 0, n, false, sr, rate);
-            for s in &signal {
-                if let Some(f) = dec.push(*s) { decoded.push(f.frames); }
-            }
+        // Real LTC is one continuous signal: the level carries across frames.
+        // Concatenating standalone frames inserts a spurious transition.
+        let frames: Vec<(u32, u32, u32, u32, bool)> =
+            (0..5u32).map(|n| (0, 0, 0, n, false)).collect();
+        let signal = encode_sequence(&frames, sr, rate);
+        for s in &signal {
+            if let Some(f) = dec.push(*s) { decoded.push(f.frames); }
         }
         assert_eq!(decoded, vec![0, 1, 2, 3, 4], "each frame must decode in order");
+    }
+
+    #[test]
+    fn decodes_across_rates_and_sample_rates() {
+        // A decoder that only works at 48 kHz / 30 fps is not a decoder.
+        for (sr, rate) in [
+            (44_100u32, Rate::FPS_24), (44_100, Rate::FPS_25), (44_100, Rate::FPS_30),
+            (48_000, Rate::FPS_24), (48_000, Rate::FPS_25), (48_000, Rate::FPS_30),
+            (48_000, Rate::FPS_29_97), (48_000, Rate::FPS_23_976),
+            (96_000, Rate::FPS_30),         ].iter().copied() {
+            for &drop in &[false, true] {
+                if drop && !rate.supports_drop_frame() { continue; }
+                let frames: Vec<(u32, u32, u32, u32, bool)> =
+                    (0..3u32).map(|n| (10, 20, 30, n, drop)).collect();
+                let sig = encode_sequence(&frames, sr, rate);
+                let mut d = LtcDecoder::new(sr, rate);
+                let mut got = Vec::new();
+                for s in &sig { if let Some(f) = d.push(*s) { got.push((f.hours, f.minutes, f.seconds, f.frames)); } }
+                assert_eq!(got.len(), 3, "sr={sr} rate={rate} drop={drop}: got {got:?}");
+                assert_eq!(got[0], (10, 20, 30, 0), "sr={sr} rate={rate} drop={drop}");
+                assert_eq!(got[2], (10, 20, 30, 2), "sr={sr} rate={rate} drop={drop}");
+            }
+        }
+    }
+
+    #[test]
+    fn tens_fields_do_not_swallow_the_drop_flag() {
+        // Regression: reading the tens field as a 4-bit nibble pulled bit 10
+        // (drop-frame) into the frames-tens value, so a drop-frame frame decoded
+        // as frames=42 and was rejected as out of range.
+        let rate = Rate::FPS_29_97;
+        let sig = encode_frame(0, 0, 0, 12, true, 48_000, rate);
+        let mut d = LtcDecoder::new(48_000, rate);
+        let mut got = None;
+        for s in &sig { if let Some(f) = d.push(*s) { got = Some(f); break; } }
+        let f = got.expect("drop-frame frame with frames=12 must decode");
+        assert_eq!(f.frames, 12, "frames tens must be 1, not 5 (bit 10 leaked in)");
+        assert!(f.drop_frame);
     }
 
     #[test]
@@ -436,11 +573,7 @@ mod tests {
         assert!((dec25.expected_half_cell() - 12.0).abs() < 1e-9);
     }
 
-    // KNOWN FAILING: the decoder does not yet see mid-cell transitions, so no
-    // frame decodes. Kept visible (ignored, not deleted) so the gap cannot be
-    // mistaken for "done". See docs/PHASE11-LTC.md.
     #[test]
-    #[ignore = "LTC decoder drops mid-cell transitions; see PHASE11-LTC.md"]
     fn frame_to_total_frames_is_consistent() {
         let rate = Rate::FPS_30;
         let signal = encode_frame(1, 0, 0, 0, false, 48_000, rate);

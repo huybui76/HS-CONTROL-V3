@@ -1,0 +1,13 @@
+=== LTC round trip ===
+   44100 Hz  24       24 frames -> 24 decoded  PASS
+   44100 Hz  25       25 frames -> 25 decoded  PASS
+   44100 Hz  30       30 frames -> 30 decoded  PASS
+   48000 Hz  23.976   24 frames -> 24 decoded  PASS
+   48000 Hz  24       24 frames -> 24 decoded  PASS
+   48000 Hz  25       25 frames -> 25 decoded  PASS
+   48000 Hz  29.970   30 frames -> 30 decoded  PASS
+   48000 Hz  30       30 frames -> 30 decoded  PASS
+   96000 Hz  30       30 frames -> 30 decoded  PASS
+
+frames encoded 242, decoded 242
+RESULT: PASS
