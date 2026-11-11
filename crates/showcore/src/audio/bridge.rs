@@ -16,6 +16,15 @@ use crate::audio::source::AudioSource;
 
 /// Published show position, stored as (frame * 1e6) in a u64.
 pub struct AudioBridge {
+    /// Callbacks where the position advanced by more than one buffer, i.e. at
+    /// least one device period produced no audio.
+    pub gaps: Arc<AtomicU64>,
+    /// Largest observed per-callback advance, in 1e-6 show frames.
+    pub max_advance_milli: Arc<AtomicU64>,
+    /// Total callbacks seen, for computing a gap rate.
+    pub callbacks: Arc<AtomicU64>,
+    /// Callbacks used for interval statistics (excludes the settling period).
+    pub periods_seen: Arc<AtomicU64>,
     pos_micro: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     /// Observed peak output level (0..1), for diagnostics.
@@ -34,6 +43,10 @@ impl AudioBridge {
             peak_milli: Arc::new(AtomicU64::new(0)),
             stale_renders: Arc::new(AtomicU64::new(0)),
             blocks: Arc::new(AtomicU64::new(0)),
+            gaps: Arc::new(AtomicU64::new(0)),
+            max_advance_milli: Arc::new(AtomicU64::new(0)),
+            callbacks: Arc::new(AtomicU64::new(0)),
+            periods_seen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -53,11 +66,17 @@ impl AudioBridge {
     pub fn peak(&self) -> f64 { self.peak_milli.load(Ordering::Relaxed) as f64 / 1000.0 }
     pub fn reset_peak(&self) { self.peak_milli.store(0, Ordering::Relaxed); }
     pub fn stale_renders(&self) -> u64 { self.stale_renders.load(Ordering::Relaxed) }
+    /// Callbacks separated by more than 1.5 device periods: at least one period
+    /// produced no audio.
+    pub fn gaps(&self) -> u64 { self.gaps.load(Ordering::Relaxed) }
+    /// Largest interval between callbacks, in MILLISECONDS.
+    pub fn max_callback_interval_ms(&self) -> f64 { self.max_advance_milli.load(Ordering::Relaxed) as f64 / 1000.0 }
+    pub fn callbacks(&self) -> u64 { self.callbacks.load(Ordering::Relaxed) }
     pub fn blocks(&self) -> u64 { self.blocks.load(Ordering::Relaxed) }
 
     /// Build the sink handed to a backend.
     pub fn sink<M: MixerHandle>(&self, mixer: M) -> BridgeSink<M> {
-        BridgeSink { bridge: self.clone(), mixer, last_pos: f64::NAN }
+        BridgeSink { bridge: self.clone(), mixer, last_pos: f64::NAN, last_callback: None }
     }
 }
 
@@ -69,6 +88,10 @@ impl Clone for AudioBridge {
             peak_milli: self.peak_milli.clone(),
             stale_renders: self.stale_renders.clone(),
             blocks: self.blocks.clone(),
+            gaps: self.gaps.clone(),
+            max_advance_milli: self.max_advance_milli.clone(),
+            callbacks: self.callbacks.clone(),
+            periods_seen: self.periods_seen.clone(),
         }
     }
 }
@@ -89,6 +112,8 @@ pub struct BridgeSink<M: MixerHandle> {
     bridge: AudioBridge,
     mixer: M,
     last_pos: f64,
+    /// Arrival time of the previous callback, for dropout detection.
+    last_callback: Option<std::time::Instant>,
 }
 
 impl<M: MixerHandle> AudioSink for BridgeSink<M> {
@@ -101,7 +126,29 @@ impl<M: MixerHandle> AudioSink for BridgeSink<M> {
         if pos == self.last_pos {
             self.bridge.stale_renders.fetch_add(1, Ordering::Relaxed);
         }
-        self.last_pos = pos;
+        // Detect a skipped device period by CALLBACK ARRIVAL TIME.
+        //
+        // An earlier version compared the published show position between
+        // callbacks. That measures publish jitter, not underruns: the engine
+        // publishes on its own schedule, so the callback legitimately sees the same
+        // value twice and then a double step. Arrival time is the honest signal -
+        // if consecutive callbacks are more than ~1.5 buffer periods apart, the
+        // device produced silence in between.
+        let buffer_frames = out.len() as f64 / channels.max(1) as f64;
+        let period = buffer_frames / sample_rate as f64;
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_callback {
+            let dt = now.duration_since(prev).as_secs_f64();
+            let milli = (dt * 1e6) as u64;
+            self.bridge.max_advance_milli.fetch_max(milli, Ordering::Relaxed);
+            // skip the very first intervals while the stream settles
+            self.bridge.periods_seen.fetch_add(1, Ordering::Relaxed);
+            if self.bridge.periods_seen.load(Ordering::Relaxed) > 20 && dt > period * 1.5 {
+                self.bridge.gaps.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.last_callback = Some(now);
+        self.bridge.callbacks.fetch_add(1, Ordering::Relaxed);
         self.mixer.render_block(pos, out, channels, sample_rate);
         self.bridge.blocks.fetch_add(1, Ordering::Relaxed);
         // publish peak for the meters
@@ -128,6 +175,11 @@ impl SharedMixer {
     pub fn new(rate: crate::time::Rate) -> Self {
         SharedMixer { inner: Arc::new(std::sync::Mutex::new(Mixer::new(rate))) }
     }
+    /// Direct access for setup code that runs off the audio thread.
+    ///
+    /// Never call this from the device callback: it blocks.
+    pub fn inner_mut(&self) -> std::sync::MutexGuard<'_, Mixer> { self.inner.lock().unwrap() }
+
     pub fn stats(&self) -> crate::audio::mixer::MixStats {
         self.inner.lock().unwrap().stats().clone()
     }

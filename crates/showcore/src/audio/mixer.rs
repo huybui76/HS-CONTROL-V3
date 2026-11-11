@@ -167,6 +167,12 @@ impl Mixer {
     pub fn clear(&mut self) { self.voices.clear(); }
     pub fn voices(&self) -> &[Voice] { &self.voices }
 
+    /// Remove and return every voice, leaving the mixer empty.
+    ///
+    /// Used when handing prepared voices to another mixer instance without
+    /// rebuilding their (expensive) resampler tables.
+    pub fn take_voices(&mut self) -> Vec<Voice> { std::mem::take(&mut self.voices) }
+
     /// Render one buffer for the show position starting at `show_frame`.
     ///
     /// Returns the show-frame position of the *end* of the buffer, so the caller

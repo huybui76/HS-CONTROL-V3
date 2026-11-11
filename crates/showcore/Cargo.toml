@@ -49,6 +49,10 @@ name = "list_inputs"
 path = "src/bin/list_inputs.rs"
 
 [[bin]]
+name = "audio_xrun"
+path = "src/bin/audio_xrun.rs"
+
+[[bin]]
 name = "audio_deadline"
 path = "src/bin/audio_deadline.rs"
 
