@@ -33,6 +33,14 @@ name = "src_trace"
 path = "src/bin/src_trace.rs"
 
 [[bin]]
+name = "devlist"
+path = "src/bin/devlist.rs"
+
+[[bin]]
+name = "device_src_test"
+path = "src/bin/device_src_test.rs"
+
+[[bin]]
 name = "src_harness"
 path = "src/bin/src_harness.rs"
 

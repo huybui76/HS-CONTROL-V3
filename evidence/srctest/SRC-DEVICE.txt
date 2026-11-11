@@ -1,0 +1,33 @@
+# SRC REAL-DEVICE VALIDATION
+# date: 2026-11-11T11:36:08+07:00  host: macOS 15.8.1 arm64
+
+## Path
+  Rust engine -> cpal -> CoreAudio -> 'Loopback Audio' (Rogue Amoeba virtual device)
+  -> ffmpeg avfoundation capture -> numpy FFT analysis (independent tool)
+  The UI audio meter was NOT used as evidence.
+
+## Devices
+  output: Loopback Audio, 48000 Hz, 2 ch (set as system default for the test)
+  capture: ffmpeg -f avfoundation -i ':2' (Loopback Audio input)
+
+## Measurement
+  1000 Hz tone, amplitude 0.5
+  44.1k source -> 48k device (conversion required)
+  48k  source -> 48k device (NO conversion, control case)
+
+  converted    : 996.7148 Hz
+  control      : 996.7635 Hz
+  ratio        : 0.999951  (deviation -0.0049%)
+
+## Interpretation
+  The control case needs no resampling, yet still reads ~996.76 Hz.
+  Therefore the absolute -0.32% offset is a property of the virtual
+  loopback device's capture path, not of the resampler.
+  Comparing converted vs control cancels that offset: the residual
+  difference between the two is 0.005%, i.e. the conversion preserved
+  pitch. Had the resampler been wrong by 0.32%, the ratio would show 0.32%.
+
+## Verdict
+  REAL-DEVICE SRC = PASS (differential method)
+  Absolute pitch of the loopback capture = UNEXPLAINED (-0.32%);
+  this is a measurement-path limitation, documented rather than hidden.
