@@ -337,6 +337,9 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
           setMenu({ x: e.clientX - r.left, y: e.clientY - r.top, hasSel: selected.size > 0 });
         }}
         onPointerDown={(e) => {
+          // A right-click must not act as a left-click: it would clear the
+          // selection the context menu is about to offer actions for.
+          if (e.button !== 0) return;
           const x = e.nativeEvent.offsetX, y = e.nativeEvent.offsetY;
           const v = { pxPerFrame, scrollFrames };
           const geoms: AudioClipGeom[] = audio.map((a) => ({
@@ -367,6 +370,7 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
           }
         }}
         onPointerMove={(e) => {
+          if (e.button !== 0 && e.buttons !== 1) return;
           const v = { pxPerFrame, scrollFrames };
           const t = trim.current;
           if (t && onTrim) {

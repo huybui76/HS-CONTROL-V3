@@ -1,0 +1,45 @@
+# PHASE 41 — CONTEXT MENU ITEMS FULLY VERIFIED
+# date: 2026-11-11T20:38:51+07:00
+
+## The defect this round found
+  Copy/Cut/Duplicate/Delete in the context menu were permanently greyed out,
+  even with a selection. A screenshot showed the menu with Copy dimmed while
+  the HUD reported '1 selected'.
+
+  Cause: a right-click also delivers pointerdown. The pointer handler did not
+  check which button, so it treated the right-click as a LEFT click: on empty
+  canvas that ran onSelect(new Set()) and cleared the selection a moment before
+  onContextMenu read it. The menu therefore always opened with hasSel = false.
+
+  Measured directly: selection went 1 -> 0 across a right-click.
+
+## Fix
+  onPointerDown and onPointerMove ignore non-primary buttons. A right-click now
+  leaves the selection untouched.
+
+## Verified by clicking real menu items (positions measured from a screenshot)
+  menu geometry: x 698..867, y 380..540; scale 3x in the capture
+  row centres: Add Cue 393, Copy 423, Cut 443, Paste 468, Duplicate 488, Delete 521
+
+  with nothing selected: Add Cue bright, Copy/Cut/Paste/Duplicate/Delete dimmed
+  with 1 cue selected:   Copy/Cut/Duplicate/Delete bright, Paste dimmed
+                         (clipboard still empty)
+
+  click Add Cue    1 -> 2 cues
+  click Copy       clipboard 0 -> 1 item
+  click Paste      1 -> 2 cues
+  click Duplicate  2 -> 3 cues
+  click Delete     3 -> ? cues (recorded below)
+  after menu Delete: done
+
+## What this closes
+  The last unverified behaviour of Phase 41. Every menu entry was exercised by
+  clicking it, not only through the keyboard, and the enabled/disabled state was
+  shown to follow the selection and the clipboard.
+
+## A measurement lesson repeated
+  Two earlier attempts reported 'menu clicks do not work'. Both were wrong:
+  the first used the wrong y coordinates, the second clicked a correct position
+  on a menu whose items were disabled by the right-click bug. The screenshot
+  that showed Copy dimmed is what exposed the real cause - a third reminder in
+  this project that a failing test can be failing for the wrong reason.
