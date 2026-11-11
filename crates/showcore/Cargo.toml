@@ -49,6 +49,10 @@ name = "list_inputs"
 path = "src/bin/list_inputs.rs"
 
 [[bin]]
+name = "audio_rt"
+path = "src/bin/audio_rt.rs"
+
+[[bin]]
 name = "audio_multi"
 path = "src/bin/audio_multi.rs"
 

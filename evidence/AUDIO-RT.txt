@@ -1,0 +1,46 @@
+# REALTIME SAFETY OF THE AUDIO RENDER PATH
+# date: 2026-11-11T17:21:43+07:00
+
+## Why it matters
+  Audio device callbacks run under a hard deadline. A malloc inside the callback
+  can take the allocator lock and block, which the user hears as a dropout.
+  The mixer is called from exactly that callback.
+
+## What was there
+  render_at allocated on every call:
+    - a Vec<f64> of voice boundary cuts
+    - a temporary Vec<f32> per buffer slice (added last round to fix the
+      buffer-size-dependent gating bug)
+  Neither was measured, so the claim 'the render path is realtime safe' was
+  simply untrue - my own fix made it worse.
+
+## Measured, not asserted
+  audio_rt installs a counting #[global_allocator] and counts allocations
+  across 200 steady-state renders that cross voice boundaries:
+    first version:  3 allocations
+    after fix:      0 allocations
+
+## Fix
+  Preallocated every working buffer for 4096 frames stereo (~85 ms at 48 kHz,
+  far beyond any sane device buffer): cuts, slice, scratch, mono_scratch.
+  Buffers are taken out of self during the split path and put back, which both
+  satisfies the borrow checker and keeps the capacity.
+
+## Result
+    [PASS] render path allocates nothing in steady state 0 allocations over 200 renders
+    [PASS] slice buffer did not need to grow repeatedly 0 growth(s)
+    [PASS] voice starting mid-buffer is rendered        tail peak 0.250
+  
+  RESULT: PASS
+
+## Regression check
+  216 core tests pass
+  multi-voice: all 7 checks pass (440/1000/2500 Hz present, no clipping,
+               seek repositions all voices, zero-gain silent, deterministic)
+  single-voice sync: within 1 frame, within 10 ms, resyncs=0
+
+## Not covered
+  - The counter proves no allocation in THIS path; the cpal backend callback
+    itself was not instrumented.
+  - A buffer larger than 4096 frames would still grow the buffers once.
+  - No measurement of worst-case callback duration against the device period.

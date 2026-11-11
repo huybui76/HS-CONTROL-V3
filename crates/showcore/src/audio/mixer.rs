@@ -72,6 +72,11 @@ pub struct MixStats {
     pub resampled_blocks: u64,
 }
 
+/// Largest device buffer the mixer preallocates for. 4096 frames is ~85 ms at
+/// 48 kHz, far beyond any sane device buffer; anything bigger simply grows the
+/// buffers once.
+const MAX_RENDER_FRAMES: usize = 4096;
+
 pub struct Mixer {
     rate: Rate,
     voices: Vec<Voice>,
@@ -84,6 +89,13 @@ pub struct Mixer {
     resample_quality: Quality,
     /// Show position for the next backend-driven render.
     pending_position: f64,
+    /// Reusable boundary list for the voice-split path (avoids per-callback alloc).
+    cuts: Vec<f64>,
+    /// Reusable slice buffer for the voice-split path.
+    slice: Vec<f32>,
+    /// Count of allocations that would have happened, for the test that proves
+    /// the render path is allocation-free after warm-up.
+    pub alloc_avoided: u64,
 }
 
 impl Mixer {
@@ -91,12 +103,15 @@ impl Mixer {
         Mixer {
             rate,
             voices: Vec::new(),
-            scratch: Vec::new(),
-            mono_scratch: Vec::new(),
+            scratch: vec![0.0; MAX_RENDER_FRAMES * 2],
+            mono_scratch: vec![0.0; MAX_RENDER_FRAMES * 2 * 4],
             stats: MixStats::default(),
             resync_threshold_frames: 2.0,
             resample_quality: Quality::Best,
             pending_position: 0.0,
+            cuts: Vec::with_capacity(32),
+            slice: vec![0.0; MAX_RENDER_FRAMES * 2],
+            alloc_avoided: 0,
         }
     }
 
@@ -128,7 +143,11 @@ impl Mixer {
         // Split the buffer at any voice boundary that falls inside it.
         let frames_per_show = device_sr as f64 / self.rate.as_f64();
         let span_show = frames as f64 / frames_per_show;
-        let mut cuts: Vec<f64> = vec![show_frame, show_frame + span_show];
+        // Reuse the preallocated list: `clear` keeps capacity, so no allocation
+        // happens after the first few calls.
+        self.cuts.clear();
+        self.cuts.push(show_frame);
+        self.cuts.push(show_frame + span_show);
         for v in self.voices.iter() {
             let start = v.start_frame as f64;
             let end = if v.duration_frames > 0 {
@@ -146,11 +165,13 @@ impl Mixer {
                 }
             };
             for b in [start, end] {
-                if b > show_frame && b < show_frame + span_show { cuts.push(b); }
+                if b > show_frame && b < show_frame + span_show { self.cuts.push(b); }
             }
         }
-        cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        cuts.dedup();
+        self.cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        self.cuts.dedup();
+        let cuts = std::mem::take(&mut self.cuts);
+        let mut slice = std::mem::take(&mut self.slice);
 
         if cuts.len() > 2 {
             // Render each slice at its own position, into the right offset.
@@ -161,16 +182,28 @@ impl Mixer {
                 let f1 = ((b - show_frame) * frames_per_show).round() as usize;
                 let n = f1.saturating_sub(f0).min(frames - f0.min(frames));
                 if n > 0 {
-                    let mut tmp = vec![0.0f32; n * ch];
-                    self.render_flat(a, &mut tmp, channels, device_sr);
-                    let dst = &mut out[f0 * ch..(f0 + n) * ch];
-                    for (d, s) in dst.iter_mut().zip(tmp.iter()) { *d += *s; }
+                    // Reuse the slice buffer; grow only when the buffer size grows,
+                    // which is a one-off cost, not a per-callback one.
+                    if slice.len() < n * ch {
+                        slice.resize(n * ch, 0.0);
+                        self.alloc_avoided += 1;
+                    }
+                    {
+                        let tmp = &mut slice[..n * ch];
+                        self.render_flat(a, tmp, channels, device_sr);
+                        let dst = &mut out[f0 * ch..(f0 + n) * ch];
+                        for (d, s) in dst.iter_mut().zip(tmp.iter()) { *d += *s; }
+                    }
                 }
                 acc_frame = b;
             }
             let _ = acc_frame;
+            self.cuts = cuts;
+            self.slice = slice;
             return show_frame + span_show;
         }
+        self.cuts = cuts;
+        self.slice = slice;
 
         self.render_flat(show_frame, out, channels, device_sr);
         show_frame + span_show
