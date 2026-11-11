@@ -1,11 +1,21 @@
-:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--fg:#c9d1d9;--dim:#8b949e;
-      --green:#46f0b0;--red:#f85149;--amber:#d29922;--blue:#58a6ff}
+:root{
+  /* palette sampled from the reference screenshots */
+  --bg:#0a0b12;        /* page  rgb(10,11,18) */
+  --panel:#17161b;     /* panel rgb(23,22,27) - warm grey-violet */
+  --panel2:#12121a;    /* inset wells */
+  --bar:#36383a;       /* menu bar rgb(54,56,58) - lighter than the panel */
+  --bar2:#1a1c22;      /* transport strip rgb(26,28,34) */
+  --readout:#0d0c11;   /* readout box rgb(13,12,17) */
+  --line:#2d2e35;      /* hairline rules */
+  --line2:#3a3b43;     /* emphasised rule */
+  --fg:#c9d1d9;--dim:#8b949e;--dim2:#6b7280;
+  --green:#46f0b0;--red:#f85149;--amber:#d29922;--blue:#58a6ff}
 *{box-sizing:border-box}
 html,body,#root{height:100%;margin:0}
 body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
      overflow:hidden;-webkit-font-smoothing:antialiased}
 .app{display:flex;flex-direction:column;height:100%}
-.topbar{display:flex;align-items:center;gap:14px;padding:6px 10px;background:var(--panel);
+.topbar{display:flex;align-items:center;gap:14px;padding:6px 10px;background:var(--bar2);
         border-bottom:1px solid var(--line)}
 .brand{font-weight:700;letter-spacing:1px;font-size:12px}
 .brand span{color:var(--green)}
@@ -21,19 +31,19 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
            border-bottom:1px solid var(--line)}
 .tc{font:600 22px ui-monospace;font-variant-numeric:tabular-nums;color:var(--green);letter-spacing:1px}
 .fsm{font-size:10px;text-transform:uppercase;letter-spacing:1px;color:var(--dim)}
-.transport{display:flex;align-items:center;gap:6px;padding:6px 10px;background:var(--panel);
+.transport{display:flex;align-items:center;gap:6px;padding:6px 10px;background:var(--bar2);
            border-bottom:1px solid var(--line)}
 .transport button{min-width:34px;height:26px;border:1px solid var(--line);background:#1c2128;
                   color:var(--fg);border-radius:4px;cursor:pointer;font-size:12px}
 .transport button:hover{border-color:var(--blue)}
 .hint{color:var(--dim);font-size:10px;margin-left:10px}
-.main{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr) 250px;min-height:0}
-.side-l{border-right:1px solid var(--line);background:var(--panel);overflow:auto;padding:8px}
-.side-r{border-left:1px solid var(--line);background:var(--panel);overflow:auto;padding:8px}
-.center{display:flex;flex-direction:column;min-width:0;min-height:0}
-.tlwrap{flex:1;min-width:0;position:relative}
+.main{flex:1;display:grid;grid-template-columns:188px minmax(0,1fr) 208px;min-height:0}
+.side-l{border-right:1px solid var(--line);background:var(--bg);overflow:auto;padding:5px}
+.side-r{border-left:1px solid var(--line);background:var(--bg);overflow:auto;padding:5px}
+.center{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%}
+.tlwrap{flex:1 1 auto;min-width:0;min-height:0;position:relative}
 .timeline{position:absolute;inset:0;display:flex;flex-direction:column}
-.tlhud{display:flex;gap:10px;align-items:center;padding:2px 8px;background:var(--panel);
+.tlhud{display:flex;gap:10px;align-items:center;padding:2px 8px;background:var(--bar2);
        border-bottom:1px solid var(--line);font-size:9px;color:var(--dim);
        font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;
        height:18px;flex:none}
@@ -175,8 +185,8 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .ctxmenu .sep{height:1px;background:var(--line);margin:4px 2px}
 
 /* ---- reference-style shell ---- */
-.menubar{display:flex;gap:2px;align-items:center;padding:0 8px;height:26px;
-  background:var(--panel);border-bottom:1px solid var(--line);font-size:11px}
+.menubar{display:flex;gap:2px;align-items:center;padding:0 8px;height:32px;
+  background:var(--bar);border-bottom:1px solid var(--line);font-size:11px}
 .menubar button{background:transparent;border:0;color:var(--fg);font-size:11px;
   padding:3px 9px;border-radius:3px;cursor:pointer}
 .menubar button:hover{background:#21262d}
@@ -188,13 +198,13 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 
 .pane{background:#11161d;border:1px solid var(--line);border-radius:5px;
   padding:6px 8px;margin-bottom:8px}
-.pane h4{margin:0 0 6px;font-size:9px;letter-spacing:1px;color:var(--dim);
+.pane h4{margin:0 0 5px;font-size:8px;letter-spacing:1.2px;color:var(--dim);
   font-weight:600;display:flex;align-items:center;gap:6px}
 .pane h4 .spacer{flex:1}
 
 /* big transport readout, like the reference's HIỆN TẠI / CÒN LẠI / CUE TIẾP THEO */
-.readouts{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;padding:8px;
-  background:#0d1117;border-bottom:1px solid var(--line)}
+.readouts{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;padding:5px 7px;
+  background:var(--bg);border-bottom:1px solid var(--line);min-height:50px;flex:none}
 .readout{background:#11161d;border:1px solid var(--line);border-radius:5px;
   padding:6px 8px;text-align:center}
 .readout .lbl{font-size:8px;letter-spacing:1.4px;color:var(--dim);font-weight:600}
@@ -207,7 +217,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .cuelist{list-style:none;margin:0;padding:0;font-size:11px}
 .cuelist li{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;
   cursor:pointer;border:1px solid transparent}
-.cuelist li:hover{background:#1c2128}
+.cuelist li:hover{background:#1f1e25}
 .cuelist li.sel{background:#1f6feb33;border-color:var(--blue)}
 .cuelist .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cuelist .fr{color:var(--dim);font-variant-numeric:tabular-nums;font-size:10px}
@@ -220,11 +230,15 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .btnrow button:hover{border-color:var(--blue)}
 
 /* ---- closer to the reference's visual weight ---- */
-.pane{background:#12171e}
+.pane{background:var(--panel2)}
 .pane h4{color:#9aa4af;font-size:9px;letter-spacing:1.2px}
-.readout{background:#12171e;border-radius:6px}
+.readout{background:var(--readout);border-radius:6px}
 .readout .val{font-size:20px}
-.menubar{background:#161b22;border-bottom:1px solid #21262d}
+.menubar{background:var(--bar);border-bottom:1px solid var(--line)}
 .menubar button{color:#c9d1d9}
 .cuelist li.sel{background:#1f6feb26;border-color:#1f6feb}
-.chip{background:#0d1117;border-color:#21262d}
+.chip{background:var(--panel2);border-color:var(--line)}
+
+.side-r .k,.side-l .k{overflow:hidden;text-overflow:ellipsis}
+.side-r input,.side-r select{max-width:100%}
+.readout .val{white-space:nowrap}

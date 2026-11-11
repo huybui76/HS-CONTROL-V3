@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Cue } from './api';
 import {
+  HEADER_W as TW_HEADER_W, RULER_H as TW_RULER_H, ROW_H as TW_ROW_H,
   audioRect as twAudioRect, dragFrame as twDragFrame,
   onPointerDown as twPointerDown, trimFrame as twTrimFrame,
   type AudioClipGeom,
@@ -32,9 +33,11 @@ interface Props {
   onContextAction?: (action: 'addCue' | 'copy' | 'paste' | 'cut' | 'duplicate' | 'delete') => void;
 }
 
-const HEADER_W = 74;
-const RULER_H = 22;
-const ROW_H = 26;
+// Imported from the interaction module so the drawing and the hit-test can never
+// disagree about geometry.
+const HEADER_W = TW_HEADER_W;
+const RULER_H = TW_RULER_H;
+const ROW_H = TW_ROW_H;
 const TRACKS: { id: string; label: string; kind: 'video' | 'audio' }[] = [
   { id: 'v1', label: 'V1', kind: 'video' },
   { id: 'v2', label: 'V2', kind: 'video' },
