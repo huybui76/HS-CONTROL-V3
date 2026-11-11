@@ -79,6 +79,13 @@ pub struct CueArgs {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cue {
     pub id: CueId,
+    /// Folder this cue belongs to, when it was created into one.
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    /// True once the cue is placed on the timeline. A cue created inside a "Bài"
+    /// starts false and stays off the canvas until it is placed.
+    #[serde(default)]
+    pub placed: bool,
     pub name: String,
     #[serde(default)]
     pub protocol: Protocol,
@@ -106,6 +113,8 @@ impl Cue {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
         Cue {
             id: id.into(),
+            folder_id: None,
+            placed: false,
             name: name.into(),
             protocol: Protocol::Osc,
             mode: CueMode::Trigger,

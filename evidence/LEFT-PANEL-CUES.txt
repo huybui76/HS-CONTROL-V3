@@ -1,0 +1,39 @@
+# +#{PHASE_LEFT_PANEL_CUES}
+
+## Yêu cầu
+  1. Thêm nút + Bài trong mục Bài
+  2. + Cue phải thêm cue VÀO ĐÚNG BÀI đó
+  3. Cue không tự đẩy lên timeline
+
+## Bốn bug thật đã tìm ra và sửa
+
+### B1. add_folder CHƯA ĐƯỢC ĐĂNG KÝ trong generate_handler!
+  Command được định nghĩa, được export trong api.ts, được UI gọi — nhưng không
+  có trong danh sách generate_handler! nên Tauri từ chối, invoke reject, và
+  catch nuốt lỗi. Bấm + Bài không làm gì. Đây đúng lớp bug đã gặp với LTC.
+  => Thêm tools/audit_command_registration.py kiểm tra defined vs registered,
+     đã đưa vào tools/check.sh, và ĐÃ CHỨNG MINH nó fail được (gỡ đăng ký
+     add_folder -> FAIL với exit=1; khôi phục -> PASS).
+
+### B2. refreshCues không cập nhật folders
+  /cues command chỉ trả cues, không trả folders. Card bài giữ số cũ (0) dù
+  timeline đã có cue. => command trả thêm folders + active_folder.
+
+### B3. api.addCue nhận folderId nhưng KHÔNG GỬI LÊN
+  api.addCue(frame, folderId) gọi call('add_cue', { frame }) — folderId bị bỏ
+  rơi. Backend không bao giờ thấy folder nên mọi cue đều vào active folder và
+  bị đặt lên timeline. => forward folderId.
+
+### B4. Không có khái niệm 'placed'
+  Trước đó suy ra vị trí cue từ trigger_frame hoặc folder membership — cả hai
+  đều sai. Thêm cờ placed vào model Cue: cue tạo trong Bài có placed=false và
+  timeline lọc theo cờ này.
+
+## Kiểm chứng trong app
+  + Cue  -> Bài 1 có Cue 1 (badge 1)
+  + Bài  -> Bài 2 xuất hiện, active
+  + Cue  -> Bài 2 có Cue 2 (badge 1)
+  timeline: '2 cues' nhưng canvas TRỐNG  <- yêu cầu số 3
+
+## Test
+  244 core · 26 frontend · 65 commands đều đăng ký · ALL CHECKS PASSED

@@ -97,7 +97,11 @@ export default function App() {
     try {
       const c = await api.cues();
       cueRev.current = c.revision;
-      setSnap((prev) => ({ ...prev, cues: c.cues }));
+      setSnap((prev) => ({
+        ...prev, cues: c.cues,
+        folders: c.folders ?? prev.folders,
+        active_folder: c.active_folder ?? prev.active_folder,
+      }));
     } catch { /* transport poll will retry */ }
   }, []);
 
@@ -245,7 +249,7 @@ export default function App() {
     } catch (e) { setStatus(`delete failed: ${e}`); }
   };
 
-  const addCue = () => act(async () => {
+  const addCue = (folderId?: string) => act(async () => {
     if (!api.isTauri) {
       setSnap((s) => {
         const id = `m${s.cues.length}`;
@@ -255,8 +259,16 @@ export default function App() {
       });
       return;
     }
-    await api.addCue(snapRef.current.frame);
+    // folder-scoped cue: lives in the bài, not on the timeline
+    await api.addCue(folderId ? 0 : snapRef.current.frame, folderId);
+    await refreshCues();
   }, 'add cue');
+
+  const addFolder = () => act(async () => {
+    if (!api.isTauri) return;
+    await api.addFolder();
+    await refreshCues();
+  }, 'add bài');
 
   // keyboard: mirrors the reference's verified shortcuts
   useEffect(() => {
@@ -326,7 +338,7 @@ export default function App() {
     <div className="app">
       {/* menu bar: the reference puts the document actions here, not in the toolbar */}
       <div className="menubar">
-        <button onClick={addCue}>Cue</button>
+        <button onClick={() => addCue()}>Cue</button>
         <button onClick={() => void doCopy()}>Copy</button>
         <button onClick={() => void doPaste()}>Paste</button>
         <button onClick={() => void doCut()}>Cut</button>
@@ -352,7 +364,7 @@ export default function App() {
         <LeftColumn
           snap={snap} fps={fps} view={leftView} onView={setLeftView}
           selected={selected} onSelect={setSelected} onSeek={seek}
-          onAddCue={addCue} onCopy={() => void doCopy()} onCut={() => void doCut()}
+          onAddCue={(fid) => addCue(fid)} onAddFolder={addFolder} onCopy={() => void doCopy()} onCut={() => void doCut()}
           onPaste={() => void doPaste()} onDelete={() => void doDelete()}
           onPlaceAudio={placeAudio}
         />
@@ -385,7 +397,7 @@ export default function App() {
             <button onClick={stop} data-testid="stop" title="Stop">■</button>
             <button onClick={() => nudge(1)} title="+1 s">›</button>
             <button onClick={() => nudge(5)} title="+5 s">»</button>
-            <button onClick={addCue} title="Add cue at playhead">+ Cue</button>
+            <button onClick={() => addCue()} title="Add cue at playhead">+ Cue</button>
             <span className="hint">space · home · ←/→ (±1 s) · shift ±5 s</span>
             <span className="spacer" />
             <span className="hint" data-testid="status">{status}</span>

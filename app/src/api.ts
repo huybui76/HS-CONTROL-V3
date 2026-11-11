@@ -7,6 +7,9 @@ export interface Cue {
   id: string; name: string; mode: CueMode;
   osc_address: string; args: OscArgValue[];
   enabled: boolean; duration_frames: number; trigger_frame: number; color: string;
+  /** True once placed on the timeline; false for a cue that lives only in a bài. */
+  placed?: boolean;
+  folder_id?: string | null;
 }
 
 export interface MediaItem {
@@ -113,14 +116,19 @@ export const api = {
   isTauri,
   snapshot: () => call<Snapshot>('full_snapshot'),
   transport: () => call<TransportSnap>('transport'),
-  cues: () => call<{ revision: number; cues: Cue[] }>('cues'),
+  cues: () => call<{
+    revision: number; cues: Cue[];
+    folders?: Snapshot['folders']; active_folder?: string;
+  }>('cues'),
   play: () => call<void>('transport_play'),
   pause: () => call<void>('transport_pause'),
   stop: () => call<void>('transport_stop'),
   seek: (frame: number) => call<void>('transport_seek', { frame }),
   nudge: (seconds: number) => call<void>('transport_nudge', { seconds }),
   setMode: (mode: 'safe' | 'live') => call<void>('set_output_mode', { mode }),
-  addCue: (frame: number) => call<string>('add_cue', { frame }),
+  addFolder: () => call<string>('add_folder'),
+  addCue: (frame: number, folderId?: string) =>
+    call<string>('add_cue', { frame, folderId: folderId ?? null }),
   removeCue: (id: string) => call<void>('remove_cue', { id }),
   trimClip: (id: string, edge: 'left' | 'right', frame: number) =>
     call<void>('trim_clip', { id, edge, frame }),

@@ -41,7 +41,8 @@ step "revision + engine sync audit"
 if python3 tools/audit_revision.py; then ok "all mutating commands notify the UI and refresh the engine"; else bad "revision audit"; fi
 
 step "UI wiring audit"
-if python3 tools/audit_ui_wiring.py; then ok "every command is exposed and called"; else bad "ui wiring audit"; fi
+if python3 tools/audit_command_registration.py
+python3 tools/audit_ui_wiring.py; then ok "every command is exposed and called"; else bad "ui wiring audit"; fi
 
 step "rust build (app)"
 if (cd app/src-tauri && cargo build 2>&1 | grep -qE "^error"); then

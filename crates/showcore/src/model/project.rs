@@ -159,6 +159,32 @@ impl Project {
     }
 
     /// Insert a cue and append it to the active folder's ordered list.
+    /// Create a new empty folder ("Bài") and make it active.
+    pub fn add_folder(&mut self, id: &str, name: &str) -> Result<(), ProjectError> {
+        if self.folders.iter().any(|f| f.id == id) {
+            return Err(ProjectError::DuplicateFolder(id.to_string()));
+        }
+        let mut f = Folder::new(id, name);
+        f.children.clear();
+        self.folders.push(f);
+        self.active_folder_id = id.to_string();
+        Ok(())
+    }
+
+    /// Add a cue into a specific folder, regardless of which folder is active.
+    pub fn add_cue_to_folder(&mut self, mut cue: Cue, folder_id: &str) -> Result<(), ProjectError> {
+        if self.cues.contains_key(&cue.id) {
+            return Err(ProjectError::DuplicateCue(cue.id.clone()));
+        }
+        let idx = self.folders.iter().position(|f| f.id == folder_id)
+            .ok_or_else(|| ProjectError::UnknownFolder(folder_id.to_string()))?;
+        let id = cue.id.clone();
+        cue.folder_id = Some(folder_id.to_string());
+        self.cues.insert(id.clone(), cue);
+        self.folders[idx].children.push(id);
+        Ok(())
+    }
+
     pub fn add_cue(&mut self, cue: Cue) -> Result<(), ProjectError> {
         if self.cues.contains_key(&cue.id) {
             return Err(ProjectError::DuplicateCue(cue.id.clone()));
@@ -244,6 +270,10 @@ pub enum ProjectError {
     DuplicateCue(String),
     #[error("folder references missing cue {0:?}")]
     DanglingCueRef(String),
+    #[error("duplicate folder id {0:?}")]
+    DuplicateFolder(String),
+    #[error("unknown folder {0:?}")]
+    UnknownFolder(String),
     #[error("clip {clip:?} references missing cue {cue:?}")]
     DanglingClipCue { clip: String, cue: String },
     #[error("clip {clip:?} references missing media {media:?}")]

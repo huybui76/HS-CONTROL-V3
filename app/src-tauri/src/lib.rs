@@ -215,6 +215,8 @@ fn snapshot_dto(g: &Inner) -> SnapshotDto {
         duration_frames: c.duration_frames,
         trigger_frame: c.trigger_frame,
         color: c.color.clone(),
+        placed: c.placed,
+        folder_id: c.folder_id.clone(),
     }).collect();
     cues.sort_by(|a, b| a.trigger_frame.cmp(&b.trigger_frame).then(a.id.cmp(&b.id)));
     SnapshotDto {
@@ -269,6 +271,10 @@ struct CueDto {
     duration_frames: u64,
     trigger_frame: u64,
     color: String,
+    /// True once this cue is placed on the timeline.
+    placed: bool,
+    /// Folder ("Bài") this cue belongs to.
+    folder_id: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -330,9 +336,21 @@ fn cues(st: State<AppState>) -> serde_json::Value {
         duration_frames: c.duration_frames,
         trigger_frame: c.trigger_frame,
         color: c.color.clone(),
+        placed: c.placed,
+        folder_id: c.folder_id.clone(),
     }).collect();
     list.sort_by(|a, b| a.trigger_frame.cmp(&b.trigger_frame).then(a.id.cmp(&b.id)));
-    serde_json::json!({ "revision": g.revision, "cues": list })
+    let folders: Vec<FolderDto> = g.project.folders.iter().map(|f| FolderDto {
+        id: f.id.clone(), name: f.name.clone(),
+        color: f.color.clone(), offset_frames: f.offset_frames,
+        children: f.children.clone(), cue_count: f.children.len(),
+    }).collect();
+    serde_json::json!({
+        "revision": g.revision,
+        "cues": list,
+        "folders": folders,
+        "active_folder": g.project.active_folder_id,
+    })
 }
 
 #[tauri::command]
@@ -375,16 +393,35 @@ fn set_output_mode(st: State<AppState>, mode: String) {
 }
 
 #[tauri::command]
-fn add_cue(st: State<AppState>, frame: u64) -> Result<String, String> {
+fn add_cue(st: State<AppState>, frame: u64, folder_id: Option<String>) -> Result<String, String> {
     let mut g = st.lock();
     g.next_id += 1;
     let id = format!("cue-{}", g.next_id);
     let mut c = Cue::new(&id, format!("Cue {}", g.next_id));
+    // A cue created from a "Bài" card belongs to that bài. Its trigger frame stays 0
+    // (the bài's own OFFSET positions it); it is not placed on the timeline.
     c.trigger_frame = frame;
     c.osc_address = "/composition/layers/1/clips/1/connect".into();
     c.args = vec![OscArg::Int(1)];
     c.mode = CueMode::Trigger;
-    edit(&mut g, |p| p.add_cue(c).map_err(|e| e.to_string()))?;
+    let from_folder = folder_id.is_some();
+    let target = folder_id.unwrap_or_else(|| g.project.active_folder_id.clone());
+    // A cue created inside a bài stays off the timeline until it is placed there.
+    c.placed = !from_folder;
+    edit(&mut g, |p| p.add_cue_to_folder(c, &target).map_err(|e| e.to_string()))?;
+    Ok(id)
+}
+
+/// Create a new empty "Bài" (folder) and make it active.
+#[tauri::command]
+fn add_folder(st: State<AppState>) -> Result<String, String> {
+    let mut g = st.lock();
+    let n = g.project.folders.len() + 1;
+    let id = format!("folder-{}", n);
+    g.project.add_folder(&id, &format!("Bài {n}")).map_err(|e| e.to_string())?;
+    g.history.clear();
+    g.dirty = true;
+    g.revision = g.revision.wrapping_add(1);
     Ok(id)
 }
 
@@ -1376,7 +1413,7 @@ pub fn run() {
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
-            debug_pointer_probe, debug_save_project, debug_open_project, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size, debug_clipboard,
+            debug_pointer_probe, debug_save_project, debug_open_project, add_folder, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size, debug_clipboard,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
         .setup(|app| {

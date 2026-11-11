@@ -29,7 +29,8 @@ interface Props {
   selected: Set<string>;
   onSelect: (s: Set<string>) => void;
   onSeek: (f: number) => void;
-  onAddCue: () => void;
+  onAddCue: (folderId?: string) => void;
+  onAddFolder: () => void;
   onCopy: () => void;
   onCut: () => void;
   onPaste: () => void;
@@ -39,7 +40,7 @@ interface Props {
 
 export default function LeftColumn({
   snap, fps, view, onView, selected, onSelect, onSeek,
-  onAddCue, onCopy, onCut, onPaste, onDelete, onPlaceAudio,
+  onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio,
 }: Props) {
   const [filter, setFilter] = useState('');
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -97,7 +98,9 @@ export default function LeftColumn({
       {view === 'bai' ? (
         <>
           <div className="lc-tools">
-            <button className="primary" onClick={onAddCue} data-testid="lc-add-cue">+ Cue</button>
+            <button className="primary" data-testid="lc-add-cue"
+                    onClick={() => onAddCue(snap.active_folder || snap.folders[0]?.id)}>+ Cue</button>
+            <button onClick={onAddFolder} data-testid="lc-add-folder">+ Bài</button>
             <button onClick={onCopy} data-testid="lc-copy" title="sao chép">Chép</button>
             <button onClick={onCut} data-testid="lc-cut" title="cắt">Cắt</button>
             <button onClick={onPaste} data-testid="lc-paste" title="dán">Dán</button>
@@ -118,6 +121,9 @@ export default function LeftColumn({
                     </span>
                     <span className="lc-fname">{f.name}</span>
                     <span className="lc-pill">{f.cue_count}</span>
+                    <span className="lc-ico" title="thêm cue vào bài này"
+                          data-testid={`folder-add-${f.id}`}
+                          onClick={() => onAddCue(f.id)}>＋</span>
                     <span className="lc-ico" title="màu bài">🎨</span>
                     <span className="lc-ico" title="xoá bài">🗑</span>
                   </header>

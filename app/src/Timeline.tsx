@@ -68,9 +68,15 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
   // relying on this ref alone meant the canvas was never invalidated when the cue
   // list changed, and deleted cues stayed drawn until an unrelated redraw.
   const sorted = useRef<Cue[]>([]);
-  sorted.current = useMemo(
-    () => [...cues].sort((a, b) => a.trigger_frame - b.trigger_frame),
+  // Only cues placed on the timeline are drawn. A cue created inside a "Bài" exists
+  // in the model but is not placed here, so it stays off the canvas.
+  const onTimeline = useMemo(
+    () => cues.filter((c) => c.placed !== false),
     [cues],
+  );
+  sorted.current = useMemo(
+    () => [...onTimeline].sort((a, b) => a.trigger_frame - b.trigger_frame),
+    [onTimeline],
   );
 
   useEffect(() => {
@@ -237,7 +243,7 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
       if (d.frames.length > 240) d.frames.shift();
     }
     d.lastAt = now;
-  }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf, cues, audio]);
+  }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf, onTimeline, audio]);
 
   useEffect(() => { draw(); }, [draw]);
 
