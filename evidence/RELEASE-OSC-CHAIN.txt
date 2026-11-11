@@ -1,0 +1,30 @@
+# OSC OUTPUT CHAIN VERIFIED IN THE RELEASE BUNDLE
+# date: 2026-11-11T17:50:14+07:00
+# app: Show Control.app (release), launched with 'open'
+
+## Why this matters
+  Every previous cue->OSC check ran in a harness or the debug build. The
+  release bundle is what a user would run, and it had never been exercised.
+
+## The chain, end to end, in the release build
+  1. launch                     DIAGNOSTICS reads 'sent 0 · held 0 · epoch 0 · up 11s'
+     transport mode             SAFE-DROP
+  2. add a cue                  the inspector shows 'Cue 1 @ 0f'
+  3. click SAFE                 mode becomes '● LIVE'
+  4. play (LIVE, cue at frame 0) sent goes 0 -> 1
+  5. stop                       epoch goes 0 -> 1 (a stop re-arms the ledger)
+
+## SAFE still gates output in the release build
+  switched back to SAFE, added a second cue, played again:
+    before  sent 1 · held 0 · epoch 1
+    after   sent 1 · held 0 · epoch 1
+  The counter did not move: SAFE dropped the emission. This is the single most
+  safety-critical property of the application and it holds in the shipped
+  artifact, not only in tests.
+
+## What this does NOT prove
+  - 'sent' counts emissions the router forwarded; the UDP datagram itself was
+    not captured in this run. The socket-level proof is evidence/CUE-OSC-E2E.txt
+    (harness) and evidence/app-osc-live*.txt (earlier app run).
+  - The destination was 127.0.0.1:7001 with nothing listening.
+  - Hold cues were not exercised in the release build.
