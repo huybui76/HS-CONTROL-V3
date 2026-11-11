@@ -24,6 +24,8 @@ export default function App() {
   const [clipboardCount, setClipboardCount] = useState(0);
   // left panel: cue search, mirroring the reference's "Tìm cue" box
   const [cueFilter, setCueFilter] = useState('');
+  const [machine] = useState(() =>
+    typeof navigator !== 'undefined' ? (navigator.platform || 'macOS') : 'macOS');
   const fps = useMemo(() => {
     const n = Number(snap.rate);
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
@@ -350,8 +352,19 @@ export default function App() {
             <h4>DANH SÁCH CUE<span className="spacer" />
               <button className="chip" onClick={addCue} data-testid="add-cue">+ Cue</button>
             </h4>
-            <input className="search" placeholder="Tìm cue…" value={cueFilter}
+            <input className="search" placeholder="Tìm cue — tên hoặc số…" value={cueFilter}
                    onChange={(e) => setCueFilter(e.target.value)} data-testid="cue-search" />
+            <div className="btnrow">
+              <button onClick={() => setSelected(new Set(shownCues.map((c) => c.id)))}
+                      data-testid="select-all">1 đá chọn</button>
+              <button onClick={() => void doCopy()} data-testid="list-copy">Sao chép</button>
+              <button onClick={() => void doCut()} data-testid="list-cut">Cắt</button>
+            </div>
+            <div className="btnrow">
+              <button onClick={() => void doPaste()} data-testid="list-paste">Dán</button>
+              <button onClick={addCue} data-testid="list-add">+</button>
+              <button onClick={() => void doDelete()} data-testid="list-del">Xoá</button>
+            </div>
             <ul className="cuelist" data-testid="cue-list">
               {shownCues.map((c) => (
                 <li key={c.id} className={selected.has(c.id) ? 'sel' : ''}
@@ -360,6 +373,9 @@ export default function App() {
                   <span className={`dot ${c.mode}`} />
                   <span className="nm">{c.name}</span>
                   <span className="fr">{c.trigger_frame}f</span>
+                  <button className="rowdel" title="xoá cue"
+                          onClick={(e) => { e.stopPropagation(); setSelected(new Set([c.id])); void doDelete(); }}
+                          data-testid={`cue-del-${c.id}`}>×</button>
                 </li>
               ))}
               {shownCues.length === 0 && <li><span className="nm" style={{ color: 'var(--dim)' }}>
@@ -378,7 +394,7 @@ export default function App() {
           </div>
 
           <div className="pane">
-            <h4>MEDIA</h4>
+            <h4>NHẠC</h4>
             <MediaLibrary onPlace={placeAudio} frame={snap.frame} fps={fps} />
           </div>
         </aside>
@@ -416,6 +432,18 @@ export default function App() {
             <span className="spacer" />
             <span className="hint" data-testid="status">{status}</span>
           </nav>
+
+          <div className="tltools">
+            <button onClick={() => setStatus('+ V')}>+ V</button>
+            <button onClick={() => setStatus('+ A')}>+ A</button>
+            <button onClick={() => setSelected(new Set(shownCues.map((c) => c.id)))}>1 đá chọn</button>
+            <button onClick={() => void doCopy()}>Sao chép</button>
+            <button onClick={() => void doCut()}>Cắt</button>
+            <button onClick={() => void doPaste()}>Dán</button>
+            <button onClick={() => void doDelete()}>Xoá</button>
+            <span className="spacer" />
+            <span className="hint">{snap.cues.length} cue · {audioClips.length} clip · {fps} fps</span>
+          </div>
 
           <div className="tlwrap">
             <Timeline
@@ -466,12 +494,19 @@ export default function App() {
           </div>
           <div className="pane">
             <h4>HỆ THỐNG</h4>
-            <div className="k" data-testid="diag">
-              {diag
-                ? `sent ${diag.sent} · held ${diag.held} · epoch ${diag.epoch} · up ${Math.round(diag.uptime_s)}s`
-                : '—'}
-            </div>
-            <div className="k" style={{ marginTop: 4 }}>{selected.size} selected</div>
+            <div className="kv"><span>đã gửi</span><b data-testid="diag-sent">{diag ? diag.sent : '—'}</b></div>
+            <div className="kv"><span>đang giữ</span><b>{diag ? diag.held : '—'}</b></div>
+            <div className="kv"><span>epoch</span><b>{diag ? diag.epoch : '—'}</b></div>
+            <div className="kv"><span>hoạt động</span><b>{diag ? Math.round(diag.uptime_s) + 's' : '—'}</b></div>
+            <div className="kv"><span>đã chọn</span><b>{selected.size}</b></div>
+          </div>
+
+          <div className="pane">
+            <h4>VAI TRÒ</h4>
+            <div className="kv"><span>vai trò</span><b>Máy chính</b></div>
+            <div className="kv"><span>tên máy</span><b>{machine}</b></div>
+            <div className="kv"><span>nhóm</span><b>—</b></div>
+            <div className="kv"><span>ip máy khác</span><b>—</b></div>
           </div>
         </aside>
       </div>

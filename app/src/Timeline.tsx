@@ -38,10 +38,12 @@ interface Props {
 const HEADER_W = TW_HEADER_W;
 const RULER_H = TW_RULER_H;
 const ROW_H = TW_ROW_H;
-const TRACKS: { id: string; label: string; kind: 'video' | 'audio' }[] = [
-  { id: 'v1', label: 'V1', kind: 'video' },
-  { id: 'v2', label: 'V2', kind: 'video' },
-  { id: 'a1', label: 'A1', kind: 'audio' },
+// Reference order: video lanes counted downward from the top, audio last.
+const TRACKS: { id: string; label: string; kind: 'video' | 'audio'; locked: boolean }[] = [
+  { id: 'v3', label: 'V3', kind: 'video', locked: false },
+  { id: 'v2', label: 'V2', kind: 'video', locked: false },
+  { id: 'v1', label: 'V1', kind: 'video', locked: false },
+  { id: 'a1', label: 'A1', kind: 'audio', locked: false },
 ];
 
 export default function Timeline({ cues, audio = [], frame, fps, selected, onSelect, onSeek, onMoveCue,
@@ -145,6 +147,15 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
       ctx.fillStyle = !c.enabled ? '#5a616b' : '#c9d1d9';
       ctx.font = '10px -apple-system';
       if (x + 16 < size.w) ctx.fillText(c.name, x + 16, y + ROW_H / 2 + 4);
+      // label inside the cue bar, as the reference draws it
+      if (pxPerFrame >= 1.2) {
+        ctx.save();
+        ctx.beginPath(); ctx.rect(x + 4, y + 2, Math.max(0, 90 * pxPerFrame - 6), ROW_H - 4); ctx.clip();
+        ctx.fillStyle = '#0a0b12';
+        ctx.font = '10px -apple-system';
+        ctx.fillText(c.name, x + 6, y + ROW_H / 2 + 3);
+        ctx.restore();
+      }
       if (c.mode !== 'trigger') {
         ctx.fillStyle = c.mode === 'hold' ? '#d29922' : '#58a6ff';
         ctx.fillRect(x, y + 2, 3, ROW_H - 4);
@@ -196,7 +207,14 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
     ctx.strokeStyle = '#30363d';
     ctx.beginPath(); ctx.moveTo(HEADER_W + 0.5, 0); ctx.lineTo(HEADER_W + 0.5, size.h); ctx.stroke();
     ctx.fillStyle = '#8b949e';
-    TRACKS.forEach((t, i) => ctx.fillText(t.label, 8, RULER_H + i * ROW_H + ROW_H / 2 + 4));
+    TRACKS.forEach((t, i) => {
+      const ly = RULER_H + i * ROW_H + ROW_H / 2 + 4;
+      ctx.fillStyle = t.kind === 'audio' ? '#8b949e' : '#7d8590';
+      ctx.fillText(t.label, 18, ly);
+      // lock glyph: drawn dim for unlocked lanes, bright when locked
+      ctx.fillStyle = t.locked ? '#d29922' : '#3a3b43';
+      ctx.fillText('🔒', 5, ly);
+    });
 
     // playhead
     const px = xOf(frame);
@@ -255,7 +273,7 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
 
   /** Lane used for drawing AND hit-testing. One function, so they cannot disagree. */
   const laneOfCue = (c: Cue): number => laneFor(c);
-  const AUDIO_LANE = 2;
+  const AUDIO_LANE = AUDIO_LANE_INDEX >= 0 ? AUDIO_LANE_INDEX : TRACKS.length - 1;
 
   const hit = (x: number, y: number): Cue | null => {
     if (x < HEADER_W) return null;
@@ -410,10 +428,14 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
   );
 }
 
+/** Video lanes only: a cue is a video-style event and never belongs on A1. */
+const VIDEO_LANES = TRACKS.map((t, i) => ({ t, i })).filter((x) => x.t.kind === 'video').map((x) => x.i);
+const AUDIO_LANE_INDEX = TRACKS.findIndex((t) => t.kind === 'audio');
+
 function laneFor(c: Cue): number {
   let h = 0;
   for (let i = 0; i < c.id.length; i++) h = (h * 31 + c.id.charCodeAt(i)) >>> 0;
-  return h % TRACKS.length;
+  return VIDEO_LANES[h % VIDEO_LANES.length];
 }
 
 function niceStep(pxPerFrame: number): number {

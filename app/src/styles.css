@@ -242,3 +242,24 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .side-r .k,.side-l .k{overflow:hidden;text-overflow:ellipsis}
 .side-r input,.side-r select{max-width:100%}
 .readout .val{white-space:nowrap}
+
+.cuelist li{position:relative;min-height:34px}
+.cuelist .rowdel{position:absolute;right:2px;top:50%;transform:translateY(-50%);
+  width:18px;height:18px;border:1px solid var(--line);background:var(--panel2);
+  color:var(--dim);border-radius:3px;cursor:pointer;font-size:11px;line-height:1;
+  opacity:0;transition:opacity .12s}
+.cuelist li:hover .rowdel{opacity:1}
+.cuelist li .fr{margin-right:22px}
+.btnrow button{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.kv{display:flex;justify-content:space-between;gap:6px;font-size:10px;
+  color:var(--dim);padding:2px 0;border-bottom:1px solid #1e1d24}
+.kv:last-child{border-bottom:0}
+.kv b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tltools{display:flex;gap:4px;align-items:center;padding:3px 7px;background:var(--bar2);
+  border-bottom:1px solid var(--line);flex:none}
+.tltools button{font-size:10px;padding:3px 8px;border:1px solid var(--line);
+  background:var(--panel2);color:var(--fg);border-radius:3px;cursor:pointer}
+.tltools button:hover{border-color:var(--blue)}
+.tltools .hint{color:var(--dim);font-size:9px}

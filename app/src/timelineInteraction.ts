@@ -8,7 +8,7 @@
 export const HEADER_W = 74;   // lane label column
 export const RULER_H = 26;    // reference ruler band
 export const ROW_H = 25;      // reference lane height
-export const AUDIO_LANE = 2;
+export const AUDIO_LANE = 3;   // A1 is the fourth lane in the reference order
 export const TRIM_PX = 6;
 export const MIN_CLIP_FRAMES = 1;
 
