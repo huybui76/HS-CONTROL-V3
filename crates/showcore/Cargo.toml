@@ -41,6 +41,10 @@ name = "list_inputs"
 path = "src/bin/list_inputs.rs"
 
 [[bin]]
+name = "chase_e2e"
+path = "src/bin/chase_e2e.rs"
+
+[[bin]]
 name = "ltc_loopback"
 path = "src/bin/ltc_loopback.rs"
 

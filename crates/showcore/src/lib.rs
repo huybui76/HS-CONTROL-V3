@@ -10,6 +10,7 @@
 pub mod audio;
 pub mod clock;
 pub mod engine;
+pub mod chase;
 pub mod ltc;
 pub mod ltc_input;
 pub mod media;

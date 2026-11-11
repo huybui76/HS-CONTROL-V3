@@ -1,0 +1,45 @@
+# LTC CHASE (Phase 11 acceptance)
+# date: 2026-11-11T16:07:31+07:00
+
+## The goal
+  Incoming timecode must drive the transport. The naive implementation seeks
+  on every decoded frame, which destroys audio continuity, bumps the scheduler
+  epoch 30x/second, and makes the picture stutter. That is the reference app's
+  documented defect that this design deliberately avoids.
+
+## Design: three regimes, pure state machine
+  LOCKED  offset within 1.5 frames  -> do nothing at all
+  SLEW    offset 1.5..12 frames     -> vary rate by <=5%, no seek
+  JUMP    offset >= 12 frames       -> hard seek (a real edit, not drift)
+  chase::Chaser has no clock, no device, no I/O: 9 unit tests cover it.
+
+## Real-device run: LTC played out and captured back
+  output/input : Loopback Audio 48000 Hz (through CoreAudio)
+  signal       : 90 frames, 00:00:10:00 .. 00:00:12:29, 3.00 s
+  captured     : 163328 samples
+  decoded      : 90 timecode frames
+
+  chase result:
+    started transport = true
+    hard jumps        = 0
+    slews             = 0
+    holds (locked)    = 89 / 90
+    final timecode    = 00:00:12:29
+    final local frame = 389
+    state             = Locked
+  RESULT: PASS
+
+## A harness bug that produced a false FAIL first
+  The first run fed all 90 decoded frames in a tight loop after capture.
+  Each frame represents 33.3 ms of show but arrived in microseconds, so the
+  incoming timecode raced far ahead of the wall-clock-driven transport and
+  the chaser correctly saw large offsets: 7 jumps, 74 slews, FAIL.
+  Replaying the frames at the real 30 fps interval gave 0 jumps, 0 slews.
+  The chaser was right both times; the measurement was wrong.
+
+## What is still not proven
+  - Chase from an external hardware LTC generator (none on this host)
+  - Behaviour under real dropout/jitter from a device
+  - Slew is computed but not yet applied to the clock rate (Hold covers the
+    locked case; a persistent small offset would slew on paper only)
+  - No UI yet: chase cannot be switched on from the app

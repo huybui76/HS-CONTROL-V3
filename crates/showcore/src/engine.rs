@@ -61,6 +61,8 @@ pub struct EngineSnapshot {
 
 pub struct PlaybackEngine {
     clock: ShowClock,
+    /// Timecode follower (chase mode).
+    chaser: crate::chase::Chaser,
     scheduler: CueScheduler,
     router: OutputRouter,
     project: Arc<Mutex<Project>>,
@@ -86,6 +88,7 @@ impl PlaybackEngine {
         PlaybackEngine {
             clock: ShowClock::new(rate),
             scheduler: CueScheduler::new(lookahead_frames),
+            chaser: crate::chase::Chaser::new(crate::chase::ChaseConfig::default()),
             router: OutputRouter::new(),
             project: Arc::new(Mutex::new(project)),
             running: Arc::new(AtomicBool::new(false)),
@@ -297,6 +300,31 @@ impl PlaybackEngine {
     /// does as the clock moves forward. Not for UI seeks.
     pub fn set_frame_for_test(&mut self, frame: u64) {
         self.clock.seek_silent(frame);
+    }
+
+    /// Apply one decoded timecode frame to the transport.
+    ///
+    /// This is the only place that may move the clock from external timecode.
+    /// It intentionally does NOT seek on every frame: see `chase` for why.
+    pub fn chase_from_timecode(&mut self, incoming_frame: u64, now_ms: u64) -> crate::chase::ChaseAction {
+        use crate::chase::ChaseAction;
+        let local = self.clock.frame();
+        let playing = self.clock.state() == TransportState::Playing;
+        let action = self.chaser.on_frame(local, incoming_frame, playing);
+        match action {
+            ChaseAction::Start => { self.play(); }
+            ChaseAction::Stop => { self.pause(); }
+            ChaseAction::Jump(f) => { self.seek(f); }
+            ChaseAction::Slew(_) => { /* rate trim applied by the caller's scheduler */ }
+            ChaseAction::Hold => {}
+        }
+        let _ = now_ms;
+        action
+    }
+
+    pub fn chase_state(&self) -> crate::chase::ChaseState { self.chaser.state() }
+    pub fn chase_stats(&self) -> (u64, u64, u64) {
+        (self.chaser.frames_seen, self.chaser.jumps, self.chaser.slews)
     }
 
     pub fn seek(&mut self, frame: u64) {
