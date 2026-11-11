@@ -1,0 +1,59 @@
+# PHASE 41 — ID CONSISTENCY BETWEEN UI AND MODEL
+# date: 2026-11-11T20:19:05+07:00
+
+## The invariant this establishes
+  Every id the UI can select must be reachable by an editing operation.
+  That is precisely what failed: the timeline drew CUES, the commands took
+  CLIP ids, and a cue created from the UI could not be copied.
+
+## Harness: id_consistency (19 checks)
+    [PASS] add_cue creates a cue                              
+    [PASS] add_cue creates NO clip (this was the defect)      clips: 0
+    [PASS] a bare cue is capturable (was EmptyClipboard before) None
+    [PASS] captured as a timeline object                      
+    [PASS] captured object keeps the cue reference            
+    [PASS] captured object sits at the cue's frame            0
+    [PASS] paste produces an object                           
+    [PASS] pasted object lands at the requested frame         300
+    [PASS] pasted object has a fresh id                       clip-1
+    [PASS] pasted object still references a cue               
+    [PASS] pasted cue object refuses trim                     
+    [PASS] mixed selection captures both                      
+    [PASS] mixed anchor is the earliest                       100
+    [PASS] mixed paste keeps relative spacing                 400
+    [PASS] unknown id is rejected                             
+    [PASS] every cue in a project is capturable               Ok(50)
+    [PASS] pasted cue survives save/reload                    2 cues
+    [PASS] pasted object survives save/reload                 1 clips
+    [PASS] object still points at an existing cue             
+  
+  RESULT: PASS
+  (0 failure(s))
+
+## What it pins
+  - add_cue creates a cue and NO clip (the shape of the defect, asserted so a
+    future change cannot quietly reintroduce the mismatch)
+  - a bare cue is capturable and captures as a timeline object carrying its
+    cue reference at the cue's own frame
+  - paste lands at the requested frame with a fresh id and still references a cue
+  - a pasted cue object refuses trimming (it is an event, not a clip)
+  - a MIXED selection of a cue and an audio clip captures both and preserves
+    relative spacing
+  - an id present in neither map is rejected rather than silently ignored
+  - every cue in a 50-cue project is capturable
+  - a pasted cue-shaped object survives save/reload with its cue intact
+
+## Verified in the running app
+  add cue, click it, Cmd+C, Cmd+V -> 2 cues on the timeline
+
+## What could NOT be verified, and why
+  Saving to a chosen path from the UI requires typing into a React controlled
+  input. Two mechanisms were tried and both fail on this host:
+    - AXValue write: the DOM value changes but React state does not, so the
+      field is blank when the button reads it
+    - synthetic keystrokes: the characters never reach the controlled input
+  This is a limitation of driving WKWebView, not of the application, and it is
+  the same limitation already recorded for the file panel and for undo in the
+  release build. Persistence is therefore verified through the model
+  (save_package / load_package round trips, which are byte-identical) rather
+  than through the UI text field.

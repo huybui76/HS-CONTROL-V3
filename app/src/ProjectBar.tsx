@@ -132,6 +132,15 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
       <input data-testid="debug-path" placeholder="/path/to.showproj"
              value={debugPath} onChange={(e) => setDebugPath(e.target.value)}
              style={{ width: 210, fontSize: 11 }} />
+      <button data-testid="debug-save" title="save to the path above (test affordance)"
+              onClick={async () => {
+                if (!debugPath || !api.isTauri) return;
+                try {
+                  const r = await api.debugSaveProject(debugPath);
+                  setMsg(`saved ${r.clips} clips, ${r.cues} cues`);
+                  await refresh();
+                } catch (e) { setMsg(`save failed: ${e}`); }
+              }}>Save path</button>
       <button data-testid="debug-open" title="open by path (test affordance)"
               onClick={async () => {
                 if (!debugPath || !api.isTauri) return;

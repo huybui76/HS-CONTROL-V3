@@ -174,6 +174,8 @@ export const api = {
   // test-only: open the pointer probe window
   debugPointerProbe: () => call<void>('debug_pointer_probe'),
   // test-only: open by path, bypassing the native panel
+  debugSaveProject: (path: string) =>
+    call<{ clips: number; cues: number }>('debug_save_project', { path }),
   debugOpenProject: (path: string) =>
     call<{ clips: number; cues: number; media: number }>('debug_open_project', { path }),
   save: (path: string) => call<void>('save_project', { path }),

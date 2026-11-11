@@ -460,6 +460,19 @@ fn debug_pointer_probe(app: tauri::AppHandle) {
         .build();
 }
 
+/// Save to an absolute path without the native panel. Test affordance.
+#[tauri::command]
+fn debug_save_project(st: State<AppState>, path: String) -> Result<serde_json::Value, String> {
+    let mut g = st.lock();
+    showcore::save_package(std::path::Path::new(&path), &g.project).map_err(|e| e.to_string())?;
+    g.package = Some(std::path::PathBuf::from(&path));
+    g.dirty = false;
+    Ok(serde_json::json!({
+        "clips": g.project.clips.len(),
+        "cues": g.project.cues.len(),
+    }))
+}
+
 #[tauri::command]
 fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::Value, String> {
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
@@ -1325,7 +1338,7 @@ pub fn run() {
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
-            debug_pointer_probe, debug_open_project, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size, debug_clipboard,
+            debug_pointer_probe, debug_save_project, debug_open_project, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size, debug_clipboard,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
         .build(tauri::generate_context!())
