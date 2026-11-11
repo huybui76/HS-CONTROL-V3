@@ -19,6 +19,7 @@ pub mod media;
 pub mod osc_in;
 pub mod osc_map;
 pub mod history;
+pub mod midi;
 pub mod model;
 pub mod persist;
 pub mod router;

@@ -1,0 +1,45 @@
+# PHASE 44 — MIDI
+
+## What existed before
+  Only a Destination::Midi variant and a Protocol::Midi enum member. No backend,
+  no port discovery, no encoder, no input decoding, no cue mapping.
+
+## What was built (crates/showcore/src/midi.rs)
+  - MidiMessage with note_on / note_off / control_change / program_change,
+    channel masked to 4 bits and data bytes to 7 bits
+  - message_from_args: a cue's existing args carry note + velocity, so the
+    project format needs no new field and old projects keep loading
+  - MidiSink trait with RecordingMidiSink (tests / SAFE) and RealMidiSink (midir)
+  - MidiEvent::decode, including the spec rule that note-on velocity 0 is note-off
+  - MidiBinding + resolve: an incoming note triggers a cue
+
+## Unit tests: 19, all passing
+  test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 245 filtered out; finished in 0.01s
+
+## End to end through real CoreMIDI (no mock)
+  This machine has no MIDI hardware (port lists are empty), so the test creates
+  virtual OS endpoints with CoreMIDI and sends through the real MIDI server.
+  === Phase 44 — MIDI end to end ===
+    [PASS] note_on encodes                                  [144, 60, 100]
+    [PASS] note_off encodes                                 [128, 60, 0]
+    output ports visible: ["hs-e2e-INPUT"]
+    [PASS] virtual endpoint is published to the OS          Some("hs-e2e-INPUT")
+    [PASS] bytes cross CoreMIDI                             Ok([144, 64, 99]) in 0.1 ms
+    [PASS] received bytes decode to note_on                 Some(NoteOn { channel: 0, note: 64, velocity: 99 })
+    [PASS] binding resolves to the cue                      
+    [PASS] 8 notes arrive in order                          [60, 61, 62, 63, 64, 65, 66, 67]
+  
+  RESULT: PASS
+  (0 failure(s))
+
+## What this establishes
+  - Encoding is spec-correct and clamps hostile input instead of emitting
+    out-of-range bytes.
+  - Bytes survive a real OS round trip in ~0.1 ms and arrive in order.
+  - A received note resolves to a cue binding.
+
+## Honest limits
+  - No physical MIDI interface was available; virtual CoreMIDI endpoints prove
+    the code path but not cable-level timing or device quirks.
+  - MIDI input is decoded and mapped, but the live input thread is not started
+    by the app yet; that wiring belongs with the next phase's hardware work.
