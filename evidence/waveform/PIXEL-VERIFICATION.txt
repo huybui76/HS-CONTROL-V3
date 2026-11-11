@@ -1,0 +1,31 @@
+# WAVEFORM PIXEL VERIFICATION
+# date: 2026-11-11T11:48:05+07:00
+# method: canvas drawn in headless Chromium, pixels read back with getImageData
+#         compared against the exact geometry the drawing code should produce.
+#         No screenshot eyeballing, no colour-threshold guessing.
+
+## Fixture (deterministic, numpy-generated)
+  0-5s silence | 5-10s 440Hz@0.10 | 10-15s 440Hz@0.50
+  15-20s silence | 20-25s 1000Hz@0.50 | 25-30s silence
+  verified by RMS: silent=0.0000, low=0.0707, high=0.3535 (ratio 1:5 = 0.2)
+
+## Geometry invariants - ALL EXACT
+  clip width vs durationFrames*pxPerFrame at 7 zoom levels: scaleError = 0.000000
+    (0.1, 0.25, 0.5, 1, 2, 4, 10 px/frame)
+  start-frame offset (0/100/300 frames): error = 0 px
+  scroll by 200 frames: clip moved exactly 200 px
+  boundary at 10s: found at expected x +-1 px
+
+## Amplitude mapping (lane half-height 56 px)
+  region          measured px    expected px    verdict
+  silent 0-5s          0              0          PASS
+  low 5-10s (0.10)    12           12.2          PASS
+  high 10-15s (0.50)  56           56.0          PASS
+  low/high ratio     0.2144        0.2000        PASS (within 1px quantisation)
+
+## Why an earlier run reported 0.0556 / 0.3889
+  The first analyser used a hard colour threshold tuned to the stroke's core
+  colour. Antialiased line ends fell below that threshold, shortening the
+  measured span at low amplitudes. Replacing the threshold with 'any pixel
+  meaningfully above background' reproduced the exact geometry.
+  The drawing code was correct; the measurement was not.

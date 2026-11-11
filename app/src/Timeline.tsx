@@ -202,9 +202,13 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
 
   return (
     <div className="timeline">
-      <div className="tlhud">
+      <div className="tlhud" data-canvas-w={size.w} data-canvas-h={size.h}
+           data-audio={audio.length} data-zoom={pxPerFrame}
+           data-scroll={scrollFrames}>
         <span>{cues.length} cue{cues.length === 1 ? '' : 's'}</span>
         <span>{drawMs.toFixed(2)} ms/frame</span>
+        <span>canvas {Math.round(size.w)}x{Math.round(size.h)}</span>
+        <span>audio {audio.length} · peaks {(audio[0]?.peaks.length ?? 0)}</span>
         <span>{pxPerFrame.toFixed(2)} px/f</span>
         <span>{selected.size} selected</span>
         <button onClick={() => setPxPerFrame((p) => Math.min(200, p * 1.4))}>zoom +</button>

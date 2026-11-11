@@ -1,0 +1,60 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:#0d1117}canvas{display:block}
+</style></head><body><canvas id="cv" width="900" height="120"></canvas>
+<script>
+// Reproduce the timeline's waveform drawing math in isolation so the geometry
+// can be read back pixel-by-pixel with getImageData.
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d', { willReadFrequently: true });
+
+const HEADER_W = 74, RULER_H = 22, ROW_H = 26;
+
+function drawAudioClip({peaks, startFrame, durationFrames, pxPerFrame, scrollFrames, lane}) {
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(0,0,cv.width,cv.height);
+  const xOf = f => HEADER_W + (f - scrollFrames) * pxPerFrame;
+  const y = RULER_H + lane * ROW_H;
+  const x0 = xOf(startFrame);
+  const wpx = durationFrames * pxPerFrame;
+  const cy = y + ROW_H/2;
+  const half = (ROW_H - 8)/2;
+  const visX = Math.max(x0, HEADER_W);
+  const visW = Math.min(x0 + wpx, cv.width) - visX;
+  if (visW <= 0) return null;
+  ctx.fillStyle = 'rgba(70,240,176,.14)';
+  ctx.fillRect(x0, y+3, wpx, ROW_H-6);
+  ctx.strokeStyle = 'rgba(140,220,255,.85)';
+  ctx.beginPath();
+  const n = peaks.length;
+  for (let px = 0; px < visW; px++) {
+    const t = (visX - x0 + px) / Math.max(1, wpx);
+    const bi = Math.min(n-1, Math.floor(t*n));
+    const [lo,hi] = peaks[bi] ?? [0,0];
+    const x = visX + px;
+    ctx.moveTo(x+0.5, cy - hi*half);
+    ctx.lineTo(x+0.5, cy - lo*half);
+  }
+  ctx.stroke();
+  return {x0, wpx, visX, visW, cy, half};
+}
+
+// Measure the drawn waveform's vertical extent per column within the lane band.
+function measure(lane) {
+  const y = RULER_H + lane*ROW_H;
+  const img = ctx.getImageData(0, y, cv.width, ROW_H).data;
+  const W = cv.width, Hh = ROW_H;
+  const tops = new Array(W).fill(NaN), bots = new Array(W).fill(NaN);
+  for (let px=0; px<W; px++) {
+    let top=-1, bot=-1;
+    for (let yy=0; yy<Hh; yy++) {
+      const i=(yy*W+px)*4;
+      const r=img[i], g=img[i+1], b=img[i+2];
+      // waveform stroke: 140,220,255 at .85 over dark bg
+      if (b>150 && b>r+40 && g>120) { if(top<0) top=yy; bot=yy; }
+    }
+    tops[px]=top; bots[px]=bot;
+  }
+  return {tops, bots};
+}
+
+window.__h = { drawAudioClip, measure, cv, HEADER_W, RULER_H, ROW_H };
+</script></body></html>
