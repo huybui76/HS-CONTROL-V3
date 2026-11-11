@@ -1,0 +1,43 @@
+# RELEASE BUNDLE: UNDO/REDO AND HOLD CUES
+# date: 2026-11-11T17:53:13+07:00
+# app: Show Control.app (release), launched with 'open'
+
+## Why
+  Two items were listed as UNVERIFIED in docs/OBJECTIVE-STATUS.md:
+    - 'Undo/redo in the release bundle' (only verified in debug)
+    - 'Hold cues in the release build'
+  Both are now closed.
+
+## Undo / redo in the release build
+  The cue list in the window is virtualised (one row rendered), so the count
+  comes from the timeline HUD instead. Each action spaced >900 ms so the
+  coalescing window does not merge them:
+    start          3 cues
+    add a cue      4
+    add a cue      5
+    undo           4
+    undo           3
+    redo           4
+  Undo and redo both work in the shipped artifact.
+
+## Hold cue in the release build
+  Set the selected cue's mode to Piano, switched SAFE -> LIVE, played:
+    before play    sent 0 · held 0 · epoch 0
+    during play    sent 4 · held 1 · epoch 0
+    after stop     sent 5 · held 0 · epoch 0
+
+  'held 1' proves the hold was registered while the cue was active.
+  'held 0' after stop proves the hold was RELEASED - a hold that never lets go
+  is the failure mode that leaves a Resolume layer stuck on.
+  'sent 5' = the 4 triggers plus the release message, consistent with the
+  int 1 / int 0 protocol confirmed against the reference implementation.
+
+## An automation mistake worth recording
+  My first attempt called 'tools.axpress' from a shell where the working
+  directory had changed, so every press failed with 'command not found' while
+  the transcript still looked like a test that ran and produced no output.
+  Re-running with the correct path produced the numbers above.
+
+## Still not proven
+  - Hold release on STOP is proven; hold release on PAUSE and on SEEK is not.
+  - Only one hold cue was active at a time.
