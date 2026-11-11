@@ -1,0 +1,123 @@
+// Pointer interaction logic for the timeline, extracted so it can be tested with
+// real event sequences instead of being verified by eye on a canvas.
+//
+// The component keeps only the DOM plumbing (getBoundingClientRect, pointer
+// capture); every decision — which object was hit, whether an edge started a trim,
+// what frame a drag lands on — is a pure function here.
+
+export const HEADER_W = 74;
+export const RULER_H = 22;
+export const ROW_H = 26;
+export const AUDIO_LANE = 2;
+export const TRIM_PX = 6;
+export const MIN_CLIP_FRAMES = 1;
+
+export interface AudioClipGeom {
+  id: string;
+  startFrame: number;
+  durationFrames: number;
+}
+
+export interface CueLike {
+  id: string;
+  trigger_frame: number;
+  duration_frames: number;
+}
+
+export interface View {
+  pxPerFrame: number;
+  scrollFrames: number;
+}
+
+export interface Rect { x0: number; x1: number; y0: number; y1: number }
+
+export const xOf = (f: number, v: View) => HEADER_W + (f - v.scrollFrames) * v.pxPerFrame;
+export const fOf = (x: number, v: View) => (x - HEADER_W) / v.pxPerFrame + v.scrollFrames;
+export const laneOf = (y: number) => Math.floor((y - RULER_H) / ROW_H);
+
+export function audioRect(a: AudioClipGeom, v: View): Rect {
+  const x0 = xOf(a.startFrame, v);
+  return {
+    x0,
+    x1: x0 + a.durationFrames * v.pxPerFrame,
+    y0: RULER_H + AUDIO_LANE * ROW_H,
+    y1: RULER_H + (AUDIO_LANE + 1) * ROW_H,
+  };
+}
+
+/** Which audio clip covers this point, if any. */
+export function hitAudio(x: number, y: number, clips: AudioClipGeom[], v: View): AudioClipGeom | null {
+  if (x < HEADER_W) return null;
+  if (laneOf(y) !== AUDIO_LANE) return null;
+  for (const a of clips) {
+    const r = audioRect(a, v);
+    if (x >= r.x0 && x <= r.x1) return a;
+  }
+  return null;
+}
+
+/** Which cue covers this point, using the lane the caller says it is drawn on. */
+export function hitCue(
+  x: number, y: number, cues: CueLike[], v: View, laneOfCue: (c: CueLike) => number,
+): CueLike | null {
+  if (x < HEADER_W) return null;
+  const lane = laneOf(y);
+  for (const c of cues) {
+    if (laneOfCue(c) !== lane) continue;
+    const cx = xOf(c.trigger_frame, v);
+    const w = Math.min(14, Math.max(3, c.duration_frames * 0.25 * v.pxPerFrame));
+    if (x >= cx && x <= cx + w) return c;
+  }
+  return null;
+}
+
+export type PointerAction =
+  | { kind: 'seek'; frame: number }
+  | { kind: 'clear' }
+  | { kind: 'select'; id: string; additive: boolean }
+  | { kind: 'trim'; id: string; edge: 'left' | 'right'; additive: boolean }
+  | { kind: 'move'; id: string; fromFrame: number };
+
+/**
+ * Decide what a pointer-down means.
+ *
+ * An edge of an AUDIO clip starts a trim. A cue is an instant event, so its edge
+ * never trims — that is the rule the specification states and this function is
+ * where it is enforced.
+ */
+export function onPointerDown(
+  x: number, y: number,
+  clips: AudioClipGeom[], cues: CueLike[], v: View,
+  additive: boolean, laneOfCue: (c: CueLike) => number,
+): PointerAction {
+  if (y < RULER_H) return { kind: 'seek', frame: Math.max(0, Math.round(fOf(x, v))) };
+
+  const a = hitAudio(x, y, clips, v);
+  if (a) {
+    const r = audioRect(a, v);
+    if (Math.abs(x - r.x0) <= TRIM_PX) return { kind: 'trim', id: a.id, edge: 'left', additive };
+    if (Math.abs(x - r.x1) <= TRIM_PX) return { kind: 'trim', id: a.id, edge: 'right', additive };
+    return { kind: 'select', id: a.id, additive };
+  }
+
+  const c = hitCue(x, y, cues, v, laneOfCue);
+  if (c) return { kind: 'select', id: c.id, additive };
+
+  return { kind: 'clear' };
+}
+
+/**
+ * Frame a drag lands on.
+ *
+ * Rounded to whole frames and never negative. `deltaPx` is measured from the
+ * pointer-down position so a drag that returns to its origin is a no-op.
+ */
+export function dragFrame(startFrame: number, deltaPx: number, v: View): number {
+  const d = Math.round(deltaPx / v.pxPerFrame);
+  return Math.max(0, startFrame + d);
+}
+
+/** Frame a trim edge lands on: same rounding, clamped at zero. */
+export function trimFrame(x: number, v: View): number {
+  return Math.max(0, Math.round(fOf(x, v)));
+}

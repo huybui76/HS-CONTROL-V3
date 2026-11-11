@@ -2,6 +2,11 @@
 // keeps a single canvas with binary-search culling and draws only what is visible.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Cue } from './api';
+import {
+  audioRect as twAudioRect, dragFrame as twDragFrame,
+  onPointerDown as twPointerDown, trimFrame as twTrimFrame,
+  type AudioClipGeom,
+} from './timelineInteraction';
 
 export interface AudioClip {
   id: string;
@@ -287,6 +292,13 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
            data-draw-max={stats.maxMs.toFixed(3)}
            data-peak-fetches={stats.peakFetches}>
         <span>{cues.length} cue{cues.length === 1 ? '' : 's'}</span>
+        <span data-testid="clip-geometry">
+          {audio.length === 0 ? 'no clips'
+            : audio.map((a) => {
+                const r = audioRect(a.id);
+                return r ? `${a.id} x${Math.round(r.x0)}..${Math.round(r.x1)} y${Math.round(r.y0)}..${Math.round(r.y1)} s${a.startFrame} d${a.durationFrames}` : `${a.id} ?`;
+              }).join(' | ')}
+        </span>
         <span data-testid="fps">{stats.fps > 0 ? stats.fps.toFixed(0) + ' fps' : '— fps'}</span>
         <span>max {stats.maxMs.toFixed(2)} ms</span>
         <span>canvas {Math.round(size.w)}x{Math.round(size.h)}</span>
@@ -321,57 +333,49 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
         }}
         onPointerDown={(e) => {
           const x = e.nativeEvent.offsetX, y = e.nativeEvent.offsetY;
-          if (y < RULER_H) { onSeek(Math.max(0, Math.round(fOf(x)))); return; }
-          const c = hit(x, y);
-          if (c) {
-            const next = new Set(e.metaKey || e.shiftKey ? selected : []);
-            next.add(c.id);
-            onSelect(next);
-            // Edge zones start a trim instead of a move. Only audio clips can be
-            // trimmed: a cue is an instant event.
-            const rect = audioRect(c.id);
-            if (rect && onTrim) {
-              if (Math.abs(x - rect.x0) <= TRIM_PX) {
-                trim.current = { id: c.id, edge: 'left' };
-                (e.target as HTMLElement).setPointerCapture(e.pointerId);
-                return;
-              }
-              if (Math.abs(x - rect.x1) <= TRIM_PX) {
-                trim.current = { id: c.id, edge: 'right' };
-                (e.target as HTMLElement).setPointerCapture(e.pointerId);
-                return;
-              }
-            }
-            drag.current = { id: c.id, startX: x, startFrame: c.trigger_frame };
+          const v = { pxPerFrame, scrollFrames };
+          const geoms: AudioClipGeom[] = audio.map((a) => ({
+            id: a.id, startFrame: a.startFrame, durationFrames: a.durationFrames,
+          }));
+          // Every pointer decision is made by the tested module, so what runs here
+          // is the same logic the unit tests exercise.
+          const act = twPointerDown(
+            x, y, geoms, cues, v, e.metaKey || e.shiftKey,
+            (c) => laneOfCue(c as Cue),
+          );
+          if (act.kind === 'seek') { onSeek(act.frame); return; }
+          if (act.kind === 'clear') { onSelect(new Set()); return; }
+          const additive = act.kind === 'select' || act.kind === 'trim' ? act.additive : false;
+          const next = new Set(additive ? selected : []);
+          next.add(act.id);
+          onSelect(next);
+          if (act.kind === 'trim' && onTrim) {
+            trim.current = { id: act.id, edge: act.edge };
             (e.target as HTMLElement).setPointerCapture(e.pointerId);
-          } else {
-            onSelect(new Set());
-            onSeek(Math.max(0, Math.round(fOf(x))));
+            return;
+          }
+          if (act.kind === 'select') {
+            const src = audio.find((a) => a.id === act.id) ?? cues.find((c) => c.id === act.id);
+            drag.current = { id: act.id, startX: x,
+                             startFrame: src && 'startFrame' in src ? src.startFrame : (src as Cue).trigger_frame };
+            (e.target as HTMLElement).setPointerCapture(e.pointerId);
           }
         }}
         onPointerMove={(e) => {
+          const v = { pxPerFrame, scrollFrames };
           const t = trim.current;
           if (t && onTrim) {
-            const f = Math.max(0, Math.round(fOf(e.nativeEvent.offsetX)));
-            onTrim(t.id, t.edge, f);
+            onTrim(t.id, t.edge, twTrimFrame(e.nativeEvent.offsetX, v));
             return;
           }
           const d = drag.current;
           if (!d) return;
-          const delta = Math.round((e.nativeEvent.offsetX - d.startX) / pxPerFrame);
-          if (delta !== 0) {
-            onMoveCue(d.id, Math.max(0, d.startFrame + delta));
-          }
+          const f = twDragFrame(d.startFrame, e.nativeEvent.offsetX - d.startX, v);
+          if (f !== d.startFrame) onMoveCue(d.id, f);
         }}
         onPointerUp={() => { drag.current = null; trim.current = null; }}
       />
-      <span hidden data-testid="clip-geometry"
-            data-geom={JSON.stringify(audio.map((a) => {
-              const r = audioRect(a.id);
-              return r ? { id: a.id, x0: Math.round(r.x0), x1: Math.round(r.x1),
-                           y0: Math.round(r.y0), y1: Math.round(r.y1),
-                           start: a.startFrame, dur: a.durationFrames } : null;
-            }))} />
+
       {menu && (
         <div className="ctxmenu" style={{ left: menu.x + 8, top: menu.y + 8 }}
              data-testid="timeline-menu"
