@@ -33,6 +33,10 @@ name = "src_trace"
 path = "src/bin/src_trace.rs"
 
 [[bin]]
+name = "ltcdbg"
+path = "src/bin/ltcdbg.rs"
+
+[[bin]]
 name = "hist_dbg"
 path = "src/bin/hist_dbg.rs"
 
