@@ -1,0 +1,33 @@
+# PHASE 46 — FAULT RECOVERY
+
+## Principle
+  A show must survive things going wrong mid-performance. Every fault path
+  reports what happened and what to do next, and keeps the transport running
+  unless the project itself cannot be read.
+
+## New module: crates/showcore/src/recovery.rs
+  Fault        { kind, detail, survivable, remedy }
+  FaultKind    AudioDeviceLost | AudioUnderrun | MediaMissing | CueTargetUnknown
+               | ProjectCorrupt | ProjectTooNew | OutputUnreachable
+  Remedy       RetryAudio | RelinkMedia | RepointCue | RestoreBackup
+               | UpdateApplication | CheckNetwork
+  RetryPolicy  per-kind attempt budget with a reset on recovery
+  audit()      validates a whole project and reports EVERY problem
+  load_with_recovery()  falls back to a .bak sibling when project.json is damaged
+
+## Tests: 13, all passing
+  test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 264 filtered out; finished in 0.04s
+
+## What each test pins
+  - a healthy project produces no faults
+  - a missing media file is survivable and carries a relink remedy
+  - a clip pointing at a deleted cue is reported
+  - audit reports all five problems, not just the first
+  - a folder listing a ghost cue is reported
+  - retry stops after the budget; the 4th attempt is refused
+  - a recovery resets the budget so a later fault is retried
+  - budgets are per fault kind, not global
+  - a corrupt project is the only non-survivable kind
+  - loading a nonexistent path fails without panicking
+  - a damaged project.json loads from .bak and reports why the primary failed
+  - a damaged project with no backup asks for a restore step
