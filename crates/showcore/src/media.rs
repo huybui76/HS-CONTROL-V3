@@ -1,0 +1,285 @@
+//! Media library: importing audio into a project package, building waveform
+//! pyramids once, and resolving media portably.
+//!
+//! Layout decisions (from Phase 2 measurement):
+//!   * media bytes are copied into `<package>/media/<sha256>.<ext>` and the
+//!     document stores a **relative** path — absolute paths are a fallback only;
+//!   * the waveform pyramid is cached in `<package>/cache/peaks/<sha256>.json`
+//!     and is always regenerable, so it is never part of the canonical document;
+//!   * identical content is imported once (content addressing).
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::audio::peak::PeakPyramid;
+use crate::model::project::MediaRef;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MediaError {
+    #[error("cannot read {path}: {err}")]
+    Io { path: String, err: String },
+    #[error("unsupported or corrupt audio: {0}")]
+    Decode(String),
+    #[error("no such media: {0}")]
+    NotFound(String),
+}
+
+/// Result of importing one file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Imported {
+    pub media: MediaRef,
+    /// True when this content was already in the package.
+    pub deduplicated: bool,
+    pub pyramid_built: bool,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    // Small, dependency-free SHA-256 so the core keeps a tiny dependency set.
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut msg = bytes.to_vec();
+    let bitlen = (bytes.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+/// Directory helpers for a project package.
+pub fn media_dir(package: &Path) -> PathBuf { package.join("media") }
+pub fn peaks_dir(package: &Path) -> PathBuf { package.join("cache").join("peaks") }
+pub fn peaks_path(package: &Path, sha: &str) -> PathBuf { peaks_dir(package).join(format!("{sha}.json")) }
+
+/// Import one file into the package. Builds the waveform cache if missing.
+///
+/// `decode` is injectable so tests (and platforms without a decoder) can supply
+/// a synthetic analysis without touching the file system format.
+pub fn import_file<F>(
+    package: &Path,
+    source: &Path,
+    analyze: F,
+) -> Result<Imported, MediaError>
+where
+    F: Fn(&Path) -> Result<(PeakPyramid, u32, u16, f64), String>,
+{
+    let mut f = std::fs::File::open(source).map_err(|e| MediaError::Io {
+        path: source.display().to_string(),
+        err: e.to_string(),
+    })?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).map_err(|e| MediaError::Io {
+        path: source.display().to_string(),
+        err: e.to_string(),
+    })?;
+
+    let sha = sha256_hex(&bytes);
+    let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("bin").to_lowercase();
+    let file_name = format!("{sha}.{ext}");
+    let dest = media_dir(package).join(&file_name);
+    std::fs::create_dir_all(media_dir(package)).map_err(|e| MediaError::Io {
+        path: media_dir(package).display().to_string(),
+        err: e.to_string(),
+    })?;
+
+    let deduplicated = dest.exists();
+    if !deduplicated {
+        std::fs::write(&dest, &bytes).map_err(|e| MediaError::Io {
+            path: dest.display().to_string(),
+            err: e.to_string(),
+        })?;
+    }
+
+    // Waveform cache (regenerable; never canonical)
+    std::fs::create_dir_all(peaks_dir(package)).ok();
+    let pp = peaks_path(package, &sha);
+    let mut pyramid_built = false;
+    let mut duration = 0.0;
+    let mut sample_rate = 0u32;
+    if !pp.exists() {
+        let (pyramid, sr, _ch, dur) = analyze(&dest).map_err(MediaError::Decode)?;
+        if let Ok(json) = serde_json::to_string(&pyramid) {
+            std::fs::write(&pp, json).ok();
+            pyramid_built = true;
+        }
+        duration = dur;
+        sample_rate = sr;
+    } else if let Ok(text) = std::fs::read_to_string(&pp) {
+        if let Ok(p) = serde_json::from_str::<PeakPyramid>(&text) {
+            duration = p.duration_secs();
+            sample_rate = p.sample_rate;
+        }
+    }
+
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&file_name)
+        .to_string();
+
+    Ok(Imported {
+        media: MediaRef {
+            id: sha.clone(),
+            name,
+            relative_path: format!("media/{file_name}"),
+            original_path: Some(source.display().to_string()),
+            sha256: Some(sha),
+            duration_secs: duration,
+            sample_rate,
+        },
+        deduplicated,
+        pyramid_built,
+    })
+}
+
+/// Load a cached pyramid, if present.
+pub fn load_pyramid(package: &Path, sha: &str) -> Option<PeakPyramid> {
+    let text = std::fs::read_to_string(peaks_path(package, sha)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Resolve a media entry to a real file, preferring the package copy.
+pub fn resolve(package: &Path, media: &MediaRef) -> Option<PathBuf> {
+    let in_pkg = package.join(&media.relative_path);
+    if in_pkg.exists() { return Some(in_pkg); }
+    media
+        .original_path
+        .as_ref()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("showcore-media-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn fake_analyze(_p: &Path) -> Result<(PeakPyramid, u32, u16, f64), String> {
+        let mut samples = vec![0.0f32; 4800];
+        for (i, s) in samples.iter_mut().enumerate() {
+            *s = ((i as f32) / 4800.0 * std::f32::consts::TAU).sin() * 0.8;
+        }
+        let p = PeakPyramid::build(&samples, 48_000, 512);
+        Ok((p, 48_000, 2, 0.1))
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        assert_eq!(sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn import_copies_media_and_builds_cache() {
+        let pkg = tmp("imp");
+        let src = tmp("src");
+        let f = src.join("clip.wav");
+        std::fs::write(&f, b"RIFFfakewavedata").unwrap();
+
+        let r = import_file(&pkg, &f, fake_analyze).unwrap();
+        assert!(!r.deduplicated);
+        assert!(r.pyramid_built);
+        assert!(r.media.relative_path.starts_with("media/"));
+        assert!(pkg.join(&r.media.relative_path).exists(), "media must be copied into the package");
+        assert!(peaks_path(&pkg, &r.media.id).exists(), "pyramid cache must exist");
+        assert_eq!(r.media.sha256.as_deref(), Some(r.media.id.as_str()));
+        std::fs::remove_dir_all(&pkg).ok();
+        std::fs::remove_dir_all(&src).ok();
+    }
+
+    #[test]
+    fn importing_same_content_deduplicates() {
+        let pkg = tmp("dedup");
+        let src = tmp("dsrc");
+        let f = src.join("a.wav");
+        std::fs::write(&f, b"same-bytes").unwrap();
+        let first = import_file(&pkg, &f, fake_analyze).unwrap();
+        let second = import_file(&pkg, &f, fake_analyze).unwrap();
+        assert!(!first.deduplicated);
+        assert!(second.deduplicated, "identical content must not be copied twice");
+        assert_eq!(first.media.id, second.media.id);
+        std::fs::remove_dir_all(&pkg).ok();
+        std::fs::remove_dir_all(&src).ok();
+    }
+
+    #[test]
+    fn pyramid_roundtrips_through_cache() {
+        let pkg = tmp("peak");
+        let src = tmp("psrc");
+        let f = src.join("b.wav");
+        std::fs::write(&f, b"xyz").unwrap();
+        let r = import_file(&pkg, &f, fake_analyze).unwrap();
+        let p = load_pyramid(&pkg, &r.media.id).expect("cached pyramid");
+        assert_eq!(p.sample_rate, 48_000);
+        assert!(p.duration_secs() > 0.0);
+        std::fs::remove_dir_all(&pkg).ok();
+        std::fs::remove_dir_all(&src).ok();
+    }
+
+    #[test]
+    fn resolve_prefers_package_copy() {
+        let pkg = tmp("res");
+        let src = tmp("rsrc");
+        let f = src.join("c.wav");
+        std::fs::write(&f, b"abc").unwrap();
+        let r = import_file(&pkg, &f, fake_analyze).unwrap();
+        let got = resolve(&pkg, &r.media).expect("resolve");
+        assert!(got.starts_with(&pkg), "must resolve to the package copy");
+        std::fs::remove_dir_all(&pkg).ok();
+        std::fs::remove_dir_all(&src).ok();
+    }
+
+    #[test]
+    fn missing_source_reports_io_error() {
+        let pkg = tmp("miss");
+        let e = import_file(&pkg, Path::new("/no/such/file.wav"), fake_analyze);
+        assert!(matches!(e, Err(MediaError::Io { .. })));
+        std::fs::remove_dir_all(&pkg).ok();
+    }
+}

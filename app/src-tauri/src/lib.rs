@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use showcore::engine::{Emission, EmissionKind, PlaybackEngine, Sink};
 use showcore::model::cue::{Cue, CueMode, OscArg};
-use showcore::model::project::Project;
+use showcore::audio::bridge::{AudioBridge, MixerHandle as _};
+use showcore::audio::peak::PeakPyramid;
+use showcore::audio::source::AudioSource as _;
+use showcore::model::project::{MediaRef, Project};
 use showcore::router::OutputMode;
 use showcore::time::frames_to_timecode;
 use tauri::State;
@@ -72,6 +75,15 @@ pub struct Inner {
     pub engine: PlaybackEngine,
     pub project: Project,
     pub next_id: u64,
+    /// Where the project package lives (set by save/load/open).
+    pub package: Option<std::path::PathBuf>,
+    /// Cached waveform pyramids for the UI, keyed by media id.
+    pub pyramids: std::collections::HashMap<String, PeakPyramid>,
+    /// Present once audible playback has been started.
+    pub audio_bridge: Option<showcore::audio::bridge::AudioBridge>,
+    /// Shared mixer the device callback pulls from. Kept here so clips can be
+    /// added at any time without tearing down the audio stream.
+    pub mixer_handle: showcore::audio::bridge::SharedMixer,
 }
 
 impl AppState {
@@ -100,6 +112,9 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                         .collect();
                     // Only advance the show while actually playing; a paused or
                     // stopped transport must not consume scheduler passes.
+                    if let Some(b) = &g.audio_bridge {
+                        b.publish(g.engine.clock_position_for_audio());
+                    }
                     if g.engine.clock().state() == showcore::TransportState::Playing {
                         let _ = g.engine.tick(&mut sink);
                     }
@@ -306,6 +321,186 @@ fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct MediaDto {
+    id: String,
+    name: String,
+    duration_secs: f64,
+    sample_rate: u32,
+}
+
+#[tauri::command]
+fn library(st: State<AppState>) -> Vec<MediaDto> {
+    let g = st.lock();
+    g.project.media.iter().map(|m| MediaDto {
+        id: m.id.clone(),
+        name: m.name.clone(),
+        duration_secs: m.duration_secs,
+        sample_rate: m.sample_rate,
+    }).collect()
+}
+
+/// Import audio into the current package. Returns the media entry.
+#[tauri::command]
+fn import_media(st: State<AppState>, path: String) -> Result<MediaDto, String> {
+    let pkg = {
+        let g = st.lock();
+        g.package.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join("showcontrol-untitled.showproj")
+        })
+    };
+    std::fs::create_dir_all(&pkg).map_err(|e| e.to_string())?;
+
+    let src = std::path::PathBuf::from(&path);
+    let imported = showcore::media::import_file(&pkg, &src, |p| {
+        let mut fs = showcore::audio::decode::FileSource::open(p).map_err(|e| e.to_string())?;
+        let info = fs.info().clone();
+        // Analyse into mono peaks. Decode once; do not retain PCM.
+        let ch = info.channels.max(1) as usize;
+        let mut mono: Vec<f32> = Vec::with_capacity(info.total_frames as usize);
+        let mut buf = vec![0.0f32; 8192 * ch];
+        loop {
+            let n = fs.read(&mut buf, 8192);
+            if n == 0 { break; }
+            for i in 0..n {
+                let mut acc = 0.0f32;
+                for c in 0..ch { acc += buf[i * ch + c]; }
+                mono.push(acc / ch as f32);
+            }
+            if mono.len() > 60_000_000 { break; }
+        }
+        let pyramid = PeakPyramid::build(&mono, info.sample_rate, 8192);
+        Ok((pyramid, info.sample_rate, info.channels, info.duration_secs))
+    }).map_err(|e| e.to_string())?;
+
+    let m = imported.media.clone();
+    if let Some(p) = showcore::media::load_pyramid(&pkg, &m.id) {
+        st.lock().pyramids.insert(m.id.clone(), p);
+    }
+    {
+        let mut g = st.lock();
+        if !g.project.media.iter().any(|x| x.id == m.id) {
+            g.project.media.push(m.clone());
+        }
+        g.package = Some(pkg);
+    }
+    Ok(MediaDto {
+        id: m.id, name: m.name, duration_secs: m.duration_secs, sample_rate: m.sample_rate,
+    })
+}
+
+/// Waveform data for one media item, already reduced for a given pixel width.
+#[tauri::command]
+fn waveform(st: State<AppState>, media_id: String, px: usize) -> Vec<[f32; 2]> {
+    let g = st.lock();
+    if let Some(p) = g.pyramids.get(&media_id) {
+        return p.query(0, p.total_frames(), px.clamp(8, 20_000))
+            .into_iter().map(|(a, b)| [a, b]).collect();
+    }
+    Vec::new()
+}
+
+/// Place a media clip on the timeline at a frame, and cue the mixer to play it.
+#[tauri::command]
+fn place_audio(st: State<AppState>, media_id: String, track: String, start_frame: u64) -> Result<String, String> {
+    let mut g = st.lock();
+    let media = g.project.media.iter().find(|m| m.id == media_id).cloned()
+        .ok_or_else(|| format!("no media {media_id}"))?;
+    let pkg = g.package.clone().ok_or("no package")?;
+    let real = showcore::media::resolve(&pkg, &media).ok_or("media file missing")?;
+
+    g.next_id += 1;
+    let clip_id = format!("clip-{}", g.next_id);
+    let fps = g.project.rate.as_f64();
+    let dur = (media.duration_secs * fps).round() as u64;
+    g.project.clips.insert(clip_id.clone(), showcore::model::timeline::Clip {
+        id: clip_id.clone(),
+        track,
+        start_frame,
+        duration_frames: dur,
+        cue_id: None,
+        media_id: Some(media_id.clone()),
+        audio_offset_secs: 0.0,
+        note: String::new(),
+        hidden: false,
+    });
+    drop(g);
+    Ok(clip_id)
+}
+
+/// Start audible playback: attach the device, hand the mixer over, publish the clock.
+#[tauri::command]
+fn audio_start(st: State<AppState>) -> Result<bool, String> {
+    let mut g = st.lock();
+    if g.engine.has_audio() { return Ok(true); }
+    let backend = showcore::audio::backend::CpalBackend::open_default()
+        .map_err(|e| e.to_string())?;
+    let bridge = showcore::audio::bridge::AudioBridge::new();
+
+    // The device callback pulls from this shared mixer; the state keeps a handle
+    // so clips can be registered later without reopening the stream.
+    let shared = g.mixer_handle.clone();
+    {
+        let mut sm = shared.clone();
+        for clip in g.project.clips.values() {
+            let Some(mid) = clip.media_id.clone() else { continue };
+            let Some(media) = g.project.media.iter().find(|m| m.id == mid).cloned() else { continue };
+            let Some(pkg) = g.package.clone() else { continue };
+            let Some(real) = showcore::media::resolve(&pkg, &media) else { continue };
+            if let Ok(src) = showcore::audio::decode::FileSource::open(&real) {
+                sm.add_source(clip.id.clone(), Box::new(src), clip.start_frame, clip.duration_frames);
+            }
+        }
+    }
+
+    let mut backend = backend;
+    use showcore::audio::AudioBackend as _;
+    backend.start(Box::new(bridge.sink(shared))).map_err(|e| e.to_string())?;
+    g.engine.attach_audio(Box::new(backend)).map_err(|e| e.to_string())?;
+    bridge.set_running(true);
+    g.audio_bridge = Some(bridge);
+    Ok(true)
+}
+
+#[tauri::command]
+fn audio_add_clip(st: State<AppState>, clip_id: String) -> Result<(), String> {
+    let mut g = st.lock();
+    let Some(bridge) = g.audio_bridge.clone() else { return Err("audio not started".into()) };
+    let Some(clip) = g.project.clips.get(&clip_id).cloned() else { return Err(format!("no clip {clip_id}")) };
+    let Some(mid) = clip.media_id.clone() else { return Err("clip has no media".into()) };
+    let Some(media) = g.project.media.iter().find(|m| m.id == mid).cloned() else { return Err("media missing".into()) };
+    let Some(pkg) = g.package.clone() else { return Err("no package".into()) };
+    let real = showcore::media::resolve(&pkg, &media).ok_or("media file missing")?;
+    let src = showcore::audio::decode::FileSource::open(&real).map_err(|e| e.to_string())?;
+    // The mixer lives inside the backend's sink; route through the engine's
+    // shared mixer handle by rebuilding the sink is not possible, so we keep a
+    // mixer handle on the state instead.
+    let _ = bridge;
+    g.mixer_handle.add_source(clip_id, Box::new(src), clip.start_frame, clip.duration_frames);
+    Ok(())
+}
+
+#[tauri::command]
+fn audio_stop(st: State<AppState>) {
+    if let Some(b) = st.lock().audio_bridge.take() { b.set_running(false); }
+}
+
+#[tauri::command]
+fn audio_level(st: State<AppState>) -> serde_json::Value {
+    let g = st.lock();
+    let peak = g.audio_bridge.as_ref().map(|b| b.peak()).unwrap_or(0.0);
+    let blocks = g.audio_bridge.as_ref().map(|b| b.blocks()).unwrap_or(0);
+    let stale = g.audio_bridge.as_ref().map(|b| b.stale_renders()).unwrap_or(0);
+    serde_json::json!({
+        "peak": peak,
+        "blocks": blocks,
+        "stale": stale,
+        "voices": g.mixer_handle.voice_count(),
+        "resyncs": g.mixer_handle.stats().resyncs,
+        "device": g.engine.audio_backend_info().map(|i| i.name).unwrap_or_default(),
+    })
+}
+
 /// Diagnostics for the panel and for automated QA.
 #[tauri::command]
 fn diagnostics(st: State<AppState>) -> serde_json::Value {
@@ -339,7 +534,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0 }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {
@@ -349,12 +544,15 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(st)
         .invoke_handler(tauri::generate_handler![
             snapshot, transport_play, transport_pause, transport_stop,
             transport_seek, transport_nudge, set_output_mode,
             add_cue, remove_cue, move_cue, move_cue_to_frame, set_cue_field,
-            save_project, load_project, diagnostics
+            save_project, load_project, diagnostics,
+            library, import_media, waveform, place_audio,
+            audio_start, audio_stop, audio_level
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

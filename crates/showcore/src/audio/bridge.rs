@@ -115,6 +115,49 @@ impl<M: MixerHandle> AudioSink for BridgeSink<M> {
     }
 }
 
+/// A mixer shared between the engine thread and the device callback.
+///
+/// Voices can be added/removed at any time without reopening the audio stream,
+/// which is what lets the UI place a clip while the show is already running.
+#[derive(Clone)]
+pub struct SharedMixer {
+    inner: Arc<std::sync::Mutex<Mixer>>,
+}
+
+impl SharedMixer {
+    pub fn new(rate: crate::time::Rate) -> Self {
+        SharedMixer { inner: Arc::new(std::sync::Mutex::new(Mixer::new(rate))) }
+    }
+    pub fn stats(&self) -> crate::audio::mixer::MixStats {
+        self.inner.lock().unwrap().stats().clone()
+    }
+    pub fn voice_count(&self) -> usize { self.inner.lock().unwrap().voice_count() }
+}
+
+impl MixerHandle for SharedMixer {
+    fn render_block(&mut self, show_frame: f64, out: &mut [f32], channels: u16, sample_rate: u32) -> f64 {
+        // `try_lock` keeps the audio callback from ever blocking on the UI.
+        // If the lock is contended we output silence for this block and let the
+        // mixer's position logic absorb it on the next one.
+        match self.inner.try_lock() {
+            Ok(mut m) => m.render_at(show_frame, out, channels, sample_rate),
+            Err(_) => {
+                for s in out.iter_mut() { *s = 0.0; }
+                show_frame
+            }
+        }
+    }
+    fn add_source(&mut self, id: String, source: Box<dyn AudioSource>, start_frame: u64, duration_frames: u64) {
+        let mut m = self.inner.lock().unwrap();
+        m.remove_voice(&id);
+        let mut v = super::mixer::Voice::new(id, source, start_frame);
+        v.duration_frames = duration_frames;
+        m.add_voice(v);
+    }
+    fn remove_source(&mut self, id: &str) { self.inner.lock().unwrap().remove_voice(id); }
+    fn format(&self) -> SourceFormat { SourceFormat { sample_rate: 48_000, channels: 2 } }
+}
+
 impl MixerHandle for Mixer {
     fn render_block(&mut self, show_frame: f64, out: &mut [f32], channels: u16, sample_rate: u32) -> f64 {
         self.render_at(show_frame, out, channels, sample_rate)

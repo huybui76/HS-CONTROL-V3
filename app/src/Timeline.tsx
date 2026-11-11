@@ -3,8 +3,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Cue } from './api';
 
+export interface AudioClip {
+  id: string;
+  mediaId: string;
+  name: string;
+  startFrame: number;
+  durationFrames: number;
+  /** [[min,max], ...] reduced for a reference width (e.g. 4096 bins). */
+  peaks: [number, number][];
+}
+
 interface Props {
   cues: Cue[];
+  audio?: AudioClip[];
   frame: number;
   fps: number;
   selected: Set<string>;
@@ -22,7 +33,7 @@ const TRACKS: { id: string; label: string; kind: 'video' | 'audio' }[] = [
   { id: 'a1', label: 'A1', kind: 'audio' },
 ];
 
-export default function Timeline({ cues, frame, fps, selected, onSelect, onSeek, onMoveCue }: Props) {
+export default function Timeline({ cues, audio = [], frame, fps, selected, onSelect, onSeek, onMoveCue }: Props) {
   const cv = useRef<HTMLCanvasElement | null>(null);
   const [pxPerFrame, setPxPerFrame] = useState(4);
   const [scrollFrames, setScrollFrames] = useState(0);
@@ -114,6 +125,39 @@ export default function Timeline({ cues, frame, fps, selected, onSelect, onSeek,
         ctx.fillRect(x, y + 2, 3, ROW_H - 4);
       }
       drawn++;
+    }
+
+    // audio clips: waveform drawn from cached peaks (never re-decoded here)
+    for (const a of audio) {
+      const lane = 2; // A1
+      const y = RULER_H + lane * ROW_H;
+      const x0 = xOf(a.startFrame);
+      const wpx = a.durationFrames * pxPerFrame;
+      if (x0 + wpx < HEADER_W || x0 > size.w) continue;
+      const cy = y + ROW_H / 2;
+      const half = (ROW_H - 8) / 2;
+      const visX = Math.max(x0, HEADER_W);
+      const visW = Math.min(x0 + wpx, size.w) - visX;
+      if (visW <= 0) continue;
+      wctx: {
+        ctx.fillStyle = a.id === [...selected][0] ? 'rgba(88,166,255,.28)' : 'rgba(70,240,176,.14)';
+        ctx.fillRect(x0, y + 3, wpx, ROW_H - 6);
+        ctx.strokeStyle = 'rgba(140,220,255,.85)';
+        ctx.beginPath();
+        const n = a.peaks.length;
+        for (let px = 0; px < visW; px++) {
+          const t = (visX - x0 + px) / Math.max(1, wpx);
+          const bi = Math.min(n - 1, Math.floor(t * n));
+          const [lo, hi] = a.peaks[bi] ?? [0, 0];
+          const x = visX + px;
+          ctx.moveTo(x + 0.5, cy - hi * half);
+          ctx.lineTo(x + 0.5, cy - lo * half);
+        }
+        ctx.stroke();
+        ctx.fillStyle = '#8b949e';
+        ctx.font = '9px -apple-system';
+        ctx.fillText(a.name, Math.max(x0 + 4, HEADER_W + 4), y + 10);
+      }
     }
 
     // header column

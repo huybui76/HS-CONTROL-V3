@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, makeMock, type Cue, type Snapshot } from './api';
-import Timeline from './Timeline';
+import Timeline, { type AudioClip } from './Timeline';
+import MediaLibrary from './MediaLibrary';
 
 const FPS = 30;
 
@@ -9,6 +10,9 @@ export default function App() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [status, setStatus] = useState<string>(api.isTauri ? 'core connected' : 'browser mock (no core)');
   const [nextCue, setNextCue] = useState<Cue | null>(null);
+  const [audioClips, setAudioClips] = useState<AudioClip[]>([]);
+  const [level, setLevel] = useState(0);
+  const [audioDiag, setAudioDiag] = useState<{ peak: number; blocks: number; voices: number; device: string } | null>(null);
   const snapRef = useRef(snap);
   snapRef.current = snap;
 
@@ -48,6 +52,9 @@ export default function App() {
 
   const play = () => act(async () => {
     if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'playing' })); return; }
+    // The device must be attached before the clock advances, otherwise the first
+    // cue/clip is silently missed. Idempotent on the Rust side.
+    try { await api.audioStart(); } catch (e) { setStatus(`audio unavailable: ${e}`); }
     await api.play();
   }, 'play');
 
@@ -79,6 +86,47 @@ export default function App() {
     if (!api.isTauri) { setSnap((s) => ({ ...s, transport_mode: next })); return; }
     await api.setMode(next);
   }, `mode ${snap.transport_mode === 'safe' ? 'live' : 'safe'}`);
+
+  // import/place: fetch the reduced waveform once and keep it in state
+  const placeAudio = useCallback(async (mediaId: string, durationFrames: number) => {
+    try {
+      if (!api.isTauri) {
+        const peaks: [number, number][] = Array.from({ length: 2048 }, (_, i) => {
+          const env = Math.sin((i / 2048) * Math.PI);
+          return [-env * 0.6, env * 0.6] as [number, number];
+        });
+        setAudioClips((c) => [...c, {
+          id: `a${c.length}`, mediaId, name: `audio-${c.length + 1}`,
+          startFrame: snapRef.current.frame, durationFrames, peaks,
+        }]);
+        setStatus('placed audio (mock)');
+        return;
+      }
+      const clipId = await api.placeAudio(mediaId, 'a1', snapRef.current.frame);
+      // If the show is already running the device is live; register the clip so
+      // it becomes audible without restarting the stream.
+      try { await api.audioAddClip(clipId); } catch { /* audio not started yet */ }
+      const peaks = await api.waveform(mediaId, 4096);
+      setAudioClips((c) => [...c, {
+        id: clipId, mediaId, name: clipId, startFrame: snapRef.current.frame,
+        durationFrames, peaks: peaks as [number, number][],
+      }]);
+      setStatus(`placed ${clipId} (${peaks.length} peak bins)`);
+    } catch (e) { setStatus(`place failed: ${e}`); }
+  }, []);
+
+  // audio level meter
+  useEffect(() => {
+    const id = setInterval(async () => {
+      if (!api.isTauri) { setLevel((l) => Math.max(0, l * 0.8)); return; }
+      try {
+        const d = await api.audioLevel();
+        setLevel(d.peak);
+        setAudioDiag(d);
+      } catch { /* no device yet */ }
+    }, 100);
+    return () => clearInterval(id);
+  }, []);
 
   const addCue = () => act(async () => {
     if (!api.isTauri) {
@@ -156,12 +204,22 @@ export default function App() {
       <div className="main">
         <section className="tlwrap">
           <Timeline
-            cues={snap.cues} frame={snap.frame} fps={FPS}
+            cues={snap.cues} audio={audioClips} frame={snap.frame} fps={FPS}
             selected={selected} onSelect={setSelected} onSeek={seek}
             onMoveCue={(id, f) => { if (api.isTauri) api.moveCueToFrame(id, f); }}
           />
         </section>
         <aside className="inspector">
+          <MediaLibrary onPlace={placeAudio} frame={snap.frame} fps={FPS} />
+          <h3>AUDIO</h3>
+          <div className="meter" data-testid="level">
+            <div className="fill" style={{ width: `${Math.min(100, level * 100)}%` }} />
+          </div>
+          <div className="k" data-testid="audio-diag">
+            {audioDiag
+              ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · voices ${audioDiag.voices}`
+              : 'audio not started'}
+          </div>
           <h3>SELECTION</h3>
           <div className="k">{selected.size} selected</div>
           <h3>NEXT CUE</h3>

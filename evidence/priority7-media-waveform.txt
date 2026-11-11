@@ -1,0 +1,22 @@
+# Priority 6-7-8 evidence: real app, real audio device, real file
+# date: 2026-11-11T10:20:19+07:00
+
+## import + place + play (driven through the accessibility tree)
+/0/0/0/0/1/0|AXStaticText|t=|v=00:00:15:08|d= @398,223 161x26 c=478,236
+/0/0/0/0/2/0|AXStaticText|t=|v=PLAYING|d= @574,230 51x12 c=599,236
+/0/0/0/0/9/2/0|AXStaticText|t=|v=imported tone-30s.wav (30.0s)|d= @1449,336 176x15 c=1537,343
+/0/0/0/0/9/3/0|AXGroup|t=|v=tone-30s.wav30.0s|d= @1489,363 169x18 c=1573,372
+/0/0/0/0/9/3/0/1|AXStaticText|t=|v=tone-30s.wav|d= @1489,364 77x15 c=1527,371
+/0/0/0/0/9/6/0|AXStaticText|t=|v=MacBook Pro Speakers · blocks 1429 · voices 1|d= @1449,410 203x26 c=1550,423
+
+## workspace package on disk
+package: /var/folders/qr/r1x_kf456nb5v6shtg_48cm00000gn/T/showcontrol-untitled.showproj
+cache/peaks/a2d21f0e2fc60ff48191f523fe0b5ce5fc294d0e5ff7c43d71c1110a77d05985.json
+media/a2d21f0e2fc60ff48191f523fe0b5ce5fc294d0e5ff7c43d71c1110a77d05985.wav
+
+## sizes (content-addressed media + regenerable cache)
+2.5M	/var/folders/qr/r1x_kf456nb5v6shtg_48cm00000gn/T/showcontrol-untitled.showproj/media/a2d21f0e2fc60ff48191f523fe0b5ce5fc294d0e5ff7c43d71c1110a77d05985.wav
+408K	/var/folders/qr/r1x_kf456nb5v6shtg_48cm00000gn/T/showcontrol-untitled.showproj/cache/peaks/a2d21f0e2fc60ff48191f523fe0b5ce5fc294d0e5ff7c43d71c1110a77d05985.json
+
+## audio-device thread present in the running process
+audio-device

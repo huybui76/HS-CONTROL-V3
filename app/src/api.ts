@@ -9,6 +9,15 @@ export interface Cue {
   enabled: boolean; duration_frames: number; trigger_frame: number; color: string;
 }
 
+export interface MediaItem {
+  id: string; name: string; duration_secs: number; sample_rate: number;
+}
+
+export interface AudioDiag {
+  peak: number; blocks: number; stale: number;
+  voices: number; resyncs: number; device: string;
+}
+
 export interface Snapshot {
   frame: number; state: 'stopped' | 'playing' | 'paused';
   epoch: number; timecode: string; rate: string;
@@ -61,6 +70,15 @@ export const api = {
   moveCueToFrame: (id: string, frame: number) => call<void>('move_cue_to_frame', { id, frame }),
   setCueField: (id: string, field: string, value: unknown) =>
     call<void>('set_cue_field', { id, field, value }),
+  library: () => call<MediaItem[]>('library'),
+  importMedia: (path: string) => call<MediaItem>('import_media', { path }),
+  waveform: (mediaId: string, px: number) => call<[number, number][]>('waveform', { mediaId, px }),
+  placeAudio: (mediaId: string, track: string, startFrame: number) =>
+    call<string>('place_audio', { mediaId, track, startFrame }),
+  audioStart: () => call<boolean>('audio_start'),
+  audioAddClip: (clipId: string) => call<void>('audio_add_clip', { clipId }),
+  audioStop: () => call<void>('audio_stop'),
+  audioLevel: () => call<AudioDiag>('audio_level'),
   save: (path: string) => call<void>('save_project', { path }),
   load: (path: string) => call<void>('load_project', { path }),
 };
