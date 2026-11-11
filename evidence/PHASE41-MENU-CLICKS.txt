@@ -29,8 +29,15 @@
   click Copy       clipboard 0 -> 1 item
   click Paste      1 -> 2 cues
   click Duplicate  2 -> 3 cues
-  click Delete     3 -> ? cues (recorded below)
-  after menu Delete: done
+  click Delete     2 -> 1 cue
+
+## A second defect found while verifying Delete
+  Delete did nothing for five different click positions while Copy, Paste and
+  Duplicate all worked. The dispatcher was correct; the COMMAND was not.
+  clips_delete only removed CLIP entries. A cue-shaped object has no clip entry, so
+  cut_clips failed, the error was swallowed, and nothing was removed. Fixed the same
+  way as clips_cut: resolve each id to a clip or a cue and remove whichever exists,
+  including the cue behind a cue-shaped clip.
 
 ## What this closes
   The last unverified behaviour of Phase 41. Every menu entry was exercised by

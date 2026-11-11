@@ -715,8 +715,22 @@ fn clips_duplicate(st: State<AppState>, ids: Vec<String>) -> Result<Vec<String>,
 #[tauri::command]
 fn clips_delete(st: State<AppState>, ids: Vec<String>) -> Result<(), String> {
     let mut g = st.lock();
+    // An id may name a clip or a bare cue. Remove whichever exists, and remove the
+    // cue behind a cue-shaped clip so the timeline stops drawing it.
+    let clip_ids: Vec<String> = ids.iter()
+        .filter(|id| g.project.clips.contains_key(*id)).cloned().collect();
+    let mut cue_ids: Vec<String> = ids.iter()
+        .filter(|id| g.project.cues.contains_key(*id)).cloned().collect();
+    for id in &clip_ids {
+        if let Some(cl) = g.project.clips.get(id) {
+            if let Some(cid) = &cl.cue_id {
+                if !cue_ids.contains(cid) { cue_ids.push(cid.clone()); }
+            }
+        }
+    }
     edit(&mut g, |p| {
-        showcore::edit::cut_clips(p, &ids).map_err(|e| e.to_string())?;
+        if !clip_ids.is_empty() { let _ = showcore::edit::cut_clips(p, &clip_ids); }
+        for cid in &cue_ids { p.remove_cue(cid); }
         Ok(())
     })?;
     Ok(())
