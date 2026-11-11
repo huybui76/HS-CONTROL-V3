@@ -1,0 +1,51 @@
+# FRONTEND UNIT TESTS (first ones in this project)
+# date: 2026-11-11T17:12:03+07:00
+
+## The gap
+  The UI had ZERO automated tests. Timecode formatting, nudge arithmetic and
+  next/previous cue selection were only verified by reading the clock on screen.
+
+## What was done
+  src/timecode.ts   pure functions, no React, no Tauri:
+    nominalFps, isDropFrameRate, formatTimecode, secondsToFrames, applyNudge,
+    nextCue, previousCue
+  src/timecode.test.ts  11 tests, node:test (built into Node 26, no dependency)
+  App.tsx now calls these instead of carrying the logic inline, so the tested
+  code is the shipped code.
+
+## A real bug the tests caught immediately
+  isDropFrameRate was implemented as |n*1.001 - round(n*1.001)| < 1e-6.
+  The displayed rate is already rounded (29.970), so 29.970*1.001 = 29.99997
+  and the residual is 3e-5 -- the strict tolerance rejected EVERY drop-frame
+  rate. The function returned false for 29.970, 23.976 and 59.940 alike.
+  Fixed by testing membership of the k*1000/1001 family instead.
+  Nothing in the UI depended on it yet, which is exactly why it survived.
+
+## Tests
+  nominalFps rounds the 1001 family to whole frames
+  nominalFps never returns zero or NaN
+  isDropFrameRate identifies only the 1001 family
+  formatTimecode counts whole frames
+  formatTimecode clamps negatives instead of emitting a minus sign
+  formatTimecode handles fractional frames by flooring
+  secondsToFrames uses the nominal rate
+  applyNudge never goes below frame zero
+  nextCue picks the earliest enabled cue at or after the frame
+  nextCue breaks ties deterministically by id
+  previousCue picks the latest cue strictly before the frame
+
+## Build config split
+  tsconfig.json      excludes *.test.ts (tests import node:test)
+  tsconfig.test.json includes them with types: [node] and allows .ts imports
+  Both are type-checked by tools/check.sh.
+
+## Verified in the app after the refactor
+  play    -> 00:00:00:21 PLAYING
+  pause   -> 00:00:01:27, still 00:00:01:27 after 1.2 s
+  stop    -> 00:00:00:00 STOPPED
+  nudge +5s -> 00:00:05:00 (exactly 150 frames at 30 fps)
+
+## Still not covered
+  - No component/DOM tests: React rendering, event handlers and the canvas
+    remain untested by automation.
+  - No coverage measurement.

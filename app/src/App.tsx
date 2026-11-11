@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, makeMock, type Cue, type Snapshot } from './api';
+import { formatTimecode, applyNudge, nextCue as pickNextCue } from './timecode';
 import Timeline, { type AudioClip } from './Timeline';
 import MediaLibrary from './MediaLibrary';
 import OscPanel from './OscPanel';
@@ -36,7 +37,7 @@ export default function App() {
       if (!api.isTauri) {
         // advance the mock so the UI is exercised in a browser too
         setSnap((s) => s.state === 'playing'
-          ? { ...s, frame: s.frame + 1, timecode: tc(s.frame + 1, fps) }
+          ? { ...s, frame: s.frame + 1, timecode: formatTimecode(s.frame + 1, fps) }
           : s);
         return;
       }
@@ -117,13 +118,13 @@ export default function App() {
   }, 'stop');
 
   const seek = (frame: number) => act(async () => {
-    if (!api.isTauri) { setSnap((s) => ({ ...s, frame, timecode: tc(frame, fps) })); return; }
+    if (!api.isTauri) { setSnap((s) => ({ ...s, frame, timecode: formatTimecode(frame, fps) })); return; }
     await api.seek(frame);
   }, 'seek');
 
   const nudge = (secs: number) => act(async () => {
     if (!api.isTauri) {
-      setSnap((s) => { const f = Math.max(0, s.frame + secs * fps); return { ...s, frame: f, timecode: tc(f, fps) }; });
+      setSnap((s) => { const f = applyNudge(s.frame, secs, fps); return { ...s, frame: f, timecode: formatTimecode(f, fps) }; });
       return;
     }
     await api.nudge(secs);
@@ -353,12 +354,3 @@ export default function App() {
   );
 }
 
-// Local timecode for optimistic UI updates only; the core is authoritative and
-// applies the rational rate and drop-frame rules.
-function tc(frame: number, fps: number): string {
-  const nominal = Math.max(1, Math.round(fps));
-  const f = Math.max(0, Math.floor(frame));
-  const s = Math.floor(f / nominal);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(Math.floor(s / 3600) % 100)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}:${pad(f % nominal)}`;
-}

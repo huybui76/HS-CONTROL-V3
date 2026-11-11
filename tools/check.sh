@@ -51,12 +51,33 @@ else
   ok "app builds"
 fi
 
-step "typescript types"
+step "frontend unit tests"
+ui_out=$(cd app && node --test --experimental-strip-types src/ 2>&1)
+ui_sum=$(printf '%s' "$ui_out" | grep -oE "pass [0-9]+" | head -1)
+if printf '%s' "$ui_out" | grep -qE "^. fail [1-9]" || printf '%s' "$ui_out" | grep -q "fail [1-9]"; then
+  printf '%s\n' "$ui_out" | grep -E "✖|AssertionError" | head -10
+  bad "frontend tests"
+elif printf '%s' "$ui_out" | grep -qE "pass [0-9]+"; then
+  ok "frontend $ui_sum, 0 failed"
+else
+  printf '%s\n' "$ui_out" | tail -10
+  bad "frontend tests produced no summary"
+fi
+
+step "typescript types (app)"
 if (cd app && npx tsc --noEmit 2>&1 | head -10 | grep -q .); then
   (cd app && npx tsc --noEmit 2>&1 | head -10)
   bad "tsc"
 else
   ok "no type errors"
+fi
+
+step "typescript types (tests)"
+if (cd app && npx tsc -p tsconfig.test.json --noEmit 2>&1 | head -10 | grep -q .); then
+  (cd app && npx tsc -p tsconfig.test.json --noEmit 2>&1 | head -10)
+  bad "tsc (tests)"
+else
+  ok "no type errors in tests"
 fi
 
 echo
