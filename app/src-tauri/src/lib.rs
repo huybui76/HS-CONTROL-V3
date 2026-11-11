@@ -174,6 +174,13 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
 ///
 /// `begin_edit` captures the pre-edit state; `commit` only records it if the
 /// document actually changed, so no-op edits do not consume an undo slot.
+/// Bump the document revision. Call this from EVERY command that changes the
+/// project, otherwise the UI never learns about the change.
+fn touch(g: &mut Inner) {
+    g.revision = g.revision.wrapping_add(1);
+    g.dirty = true;
+}
+
 fn edit<F>(g: &mut Inner, f: F) -> Result<(), String>
 where
     F: FnOnce(&mut Project) -> Result<(), String>,
@@ -432,7 +439,7 @@ fn set_cue_field(st: State<AppState>, id: String, field: String, value: serde_js
     }
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
-    g.dirty = true;
+    touch(&mut g);
     Ok(())
 }
 
@@ -462,7 +469,7 @@ fn set_rate(st: State<AppState>, num: u32, den: u32, drop_frame: bool) -> Result
     g.project.rate = rate;
     g.project.drop_frame = drop_frame;
     g.engine.set_rate(rate);
-    g.dirty = true;
+    touch(&mut g);
     Ok(())
 }
 
@@ -646,9 +653,9 @@ fn undo(st: State<AppState>) -> bool {
     let cur = g.project.clone();
     if let Some(prev) = g.history.undo(&cur) {
         g.project = prev;
-        g.dirty = true;
         let s = g.project.clone();
         g.engine.replace_project(s);
+        touch(&mut g);
         true
     } else { false }
 }
@@ -659,9 +666,9 @@ fn redo(st: State<AppState>) -> bool {
     let cur = g.project.clone();
     if let Some(next) = g.history.redo(&cur) {
         g.project = next;
-        g.dirty = true;
         let s = g.project.clone();
         g.engine.replace_project(s);
+        touch(&mut g);
         true
     } else { false }
 }
@@ -702,6 +709,7 @@ fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
     g.package = None;
     g.dirty = false;
     g.history.clear();
+    g.revision = g.revision.wrapping_add(1);
     g.pyramids.clear();
     g.next_id = 0;
     Ok(())
@@ -732,7 +740,7 @@ fn recover_from_autosave(st: State<AppState>) -> Result<(), String> {
     g.project = l.project;
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
-    g.dirty = true;
+    touch(&mut g);
     Ok(())
 }
 
@@ -813,6 +821,7 @@ fn import_media(st: State<AppState>, path: String) -> Result<MediaDto, String> {
             g.project.media.push(m.clone());
         }
         g.package = Some(pkg);
+        touch(&mut g);
     }
     Ok(MediaDto {
         id: m.id, name: m.name, duration_secs: m.duration_secs, sample_rate: m.sample_rate,

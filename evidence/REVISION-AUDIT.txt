@@ -1,0 +1,49 @@
+# REVISION-SYNC AUDIT (the bug class behind five separate failures)
+# date: 2026-11-11T16:54:29+07:00
+
+## The pattern
+  The UI re-reads the cue list, LTC settings and frame rate only when the
+  document 'revision' changes. Any command that mutates the project without
+  bumping it looks to the operator like 'the app ignored my edit', and no unit
+  test can catch it because the tests never cross the IPC boundary.
+
+  This single class of bug has now caused five separate visible failures:
+    - save/load never called from the UI
+    - set_cue_field never called
+    - set_rate did not exist
+    - undo did not update (add_cue not routed through edit())
+    - load_project did not bump revision, so opening a show changed nothing
+
+## Audit result BEFORE
+  mutating commands lacking a revision bump:
+    - set_cue_field
+    - set_rate
+    - undo
+    - redo
+    - new_project
+    - recover_from_autosave
+    - import_media
+
+## Fix
+  Added touch(&mut Inner) which bumps revision and sets dirty, and called it
+  from every mutating command that did not already go through edit().
+  edit() already bumped; the gaps were the commands that bypass it.
+
+## Audit result AFTER
+mutating commands checked: 11
+all mutating commands bump the document revision
+
+## The audit is itself verified
+  Deliberately removing the bump from set_rate makes the script exit 1 and name
+  the command; restoring it exits 0. A guard that cannot fail is worthless.
+  tools/audit_revision.py is runnable in CI: exit code 1 on any gap.
+
+## Behavioural confirmation in the app
+  add 3 cues   -> 3
+  undo         -> 2   (UI updated immediately, no poll wait)
+  redo         -> 3
+
+## Still not covered
+  - The audit reads source text, so a command that mutates through a helper
+    function it does not call directly could still be missed.
+  - It does not check that engine.replace_project was called, only the revision.
