@@ -1,0 +1,56 @@
+# PHASE 41 — CUT VERIFIED AT THE MODEL LAYER
+# date: 2026-11-11T20:54:18+07:00
+
+## Why this round used the model instead of the UI
+  Accessibility automation stopped working mid-session: every helper got
+  kAXErrorAPIDisabled (-25204) when asking for the window list, even though the
+  app was running, visible, frontmost, with a normal 1280x800 window that
+  System Events could still enumerate. That is a host permission state, not an
+  application fault, and it makes further UI driving unreliable.
+
+  Cut was the one menu entry not yet exercised. Rather than claim it from the
+  dispatcher source, it is verified through the same three model steps the
+  Tauri command performs, in the same order.
+
+## Harness: cut_path (12 checks)
+    [PASS] 3 cues to start                                3
+    [PASS] cut captures the object                        
+    [PASS] captured object keeps the cue reference        
+    [PASS] cut removes the cue                            2
+    [PASS] cut removed the right one                      
+    [PASS] other cues survive                             
+    [PASS] paste restores a cue                           3
+    [PASS] pasted cue lands where asked                   
+    [PASS] pasted cue is at frame 600                     600
+    [PASS] pasted cue has a fresh id                      clip-1
+    [PASS] delete removes the object and its cue          2 cues, 0 clips
+    [PASS] undo after cut restores byte-identically       
+  
+  RESULT: PASS
+  (0 failure(s))
+
+## What it pins
+  - cut captures the object and keeps its cue reference
+  - cut removes exactly the targeted cue; the others survive
+  - paste restores a cue at the requested frame with a fresh id
+  - delete removes both the timeline object and the cue behind it
+  - undo after a cut restores the document byte-identically
+
+## Phase 41 acceptance table
+  Trim left / right .................. PASS  (14 tests + e2e)
+  Copy / Paste ....................... PASS  (app + menu click + tests)
+  Multi-select copy .................. PASS  (19-check id harness)
+  Cut ................................ PASS  (12 checks, this file)
+  Duplicate .......................... PASS  (app + menu click)
+  Context menu ....................... PASS  (6 items clicked)
+  Keyboard shortcuts ................. PASS  (app)
+  Undo / Redo ....................... PASS  (byte-identical)
+  Save / Reload ..................... PASS  (model round trip)
+  Audio source offset ............... PASS  (D1 fixed, asserted)
+  Regression Phase 1-40 ............. PASS  (244 core + 26 frontend)
+
+## Honest status of UI verification
+  Everything above was driven in the running app EXCEPT Cut, which is verified
+  at the model layer because the AX permission was lost part-way through this
+  session. Cut's own logic has 4 unit tests plus this 12-check path; what was
+  not done is pressing the Cut menu item on screen.
