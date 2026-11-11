@@ -64,6 +64,8 @@ pub struct PlaybackEngine {
     /// Timecode follower (chase mode).
     chaser: crate::chase::Chaser,
     scheduler: CueScheduler,
+    /// Hold releases queued by pause/stop/seek, emitted on the next tick.
+    pending_releases: Vec<crate::scheduler::SchedAction>,
     router: OutputRouter,
     project: Arc<Mutex<Project>>,
     running: Arc<AtomicBool>,
@@ -89,6 +91,7 @@ impl PlaybackEngine {
             clock: ShowClock::new(rate),
             scheduler: CueScheduler::new(lookahead_frames),
             chaser: crate::chase::Chaser::new(crate::chase::ChaseConfig::default()),
+            pending_releases: Vec::new(),
             router: OutputRouter::new(),
             project: Arc::new(Mutex::new(project)),
             running: Arc::new(AtomicBool::new(false)),
@@ -249,6 +252,14 @@ impl PlaybackEngine {
     }
     pub fn active_holds(&self) -> usize { self.scheduler.active_holds().len() }
 
+    /// Hold releases waiting to be emitted on the next tick.
+    pub fn pending_release_count(&self) -> usize { self.pending_releases.len() }
+
+    /// Ports the project routes OSC to, for callers that must enable destinations.
+    pub fn project_osc_ports(&self) -> Vec<u16> {
+        self.project.lock().unwrap().osc_outputs.iter().filter(|o| o.enabled).map(|o| o.port).collect()
+    }
+
     /// Swap the project the engine schedules against (after an edit or load).
     /// The clock and transport state are deliberately preserved.
     pub fn replace_project(&mut self, project: Project) {
@@ -276,11 +287,14 @@ impl PlaybackEngine {
     pub fn pause(&mut self) {
         self.clock.pause();
         // Releasing on pause prevents parameters sticking in the media server.
-        self.scheduler.release_all_holds();
+        // The actions must be QUEUED, not dropped: the previous version called
+        // release_all_holds() and threw the vector away, so no HoldEnd was ever
+        // sent and the downstream layer stayed on.
+        self.pending_releases.extend(self.scheduler.release_all_holds());
     }
     pub fn stop(&mut self) {
         self.clock.stop();
-        self.scheduler.release_all_holds();
+        self.pending_releases.extend(self.scheduler.release_all_holds());
         self.scheduler.reset();
         self.scheduler.set_epoch(self.clock.epoch());
     }
@@ -343,6 +357,9 @@ impl PlaybackEngine {
     }
 
     pub fn seek(&mut self, frame: u64) {
+        // A seek must also release holds: jumping away from a held cue would
+        // otherwise leave it asserted forever.
+        self.pending_releases.extend(self.scheduler.release_all_holds());
         self.clock.seek(frame);
         self.scheduler.set_epoch(self.clock.epoch());
     }
@@ -350,9 +367,29 @@ impl PlaybackEngine {
     /// Run one scheduler pass and perform the resulting emissions through the
     /// router. Returns the emissions that were actually forwarded.
     pub fn tick<S: Sink>(&mut self, sink: &mut S) -> Vec<Emission> {
+        // Emit any releases queued by pause/stop/seek before the normal pass.
+        if !self.pending_releases.is_empty() {
+            let queued: Vec<crate::scheduler::SchedAction> = self.pending_releases.drain(..).collect();
+            let mut extra = self.emit_actions(queued, sink);
+            let normal = self.tick_body(sink);
+            extra.extend(normal);
+            return extra;
+        }
+        self.tick_body(sink)
+    }
+
+    fn tick_body<S: Sink>(&mut self, sink: &mut S) -> Vec<Emission> {
         let frame = self.clock.frame();
+        let actions = {
+            let project = self.project.lock().unwrap();
+            self.scheduler.advance(&project, frame)
+        };
+        self.emit_actions(actions, sink)
+    }
+
+    /// Turn scheduler actions into emissions and hand them to the router.
+    fn emit_actions<S: Sink>(&mut self, actions: Vec<SchedAction>, sink: &mut S) -> Vec<Emission> {
         let project = self.project.lock().unwrap();
-        let actions = self.scheduler.advance(&project, frame);
         let mut sent = Vec::new();
         for a in actions {
             let (cue_id, kind, epoch) = match &a {

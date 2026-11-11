@@ -1,0 +1,46 @@
+# HOLD RELEASE ON STOP / PAUSE / SEEK
+# date: 2026-11-11T18:01:21+07:00
+
+## Two real bugs this test found
+
+### 1. pause() and stop() threw the releases away
+  Both called scheduler.release_all_holds() and DISCARDED the returned actions:
+      self.scheduler.release_all_holds();   // returns Vec<SchedAction>, dropped
+  So no HoldEnd was ever emitted. Downstream, a held parameter stayed asserted
+  after the operator paused - the exact failure mode that leaves a Resolume
+  layer stuck on. Pause looked like it worked because scheduler.active_holds()
+  was empty afterwards; only the EMISSION was missing.
+
+### 2. seek() released nothing at all
+  Jumping away from a held cue left it asserted forever. Now seek() releases
+  first, then moves.
+
+## Fix
+  Added PlaybackEngine.pending_releases: Vec<SchedAction>. pause/stop/seek push
+  their HoldEnd actions there; tick() drains the queue and emits them through
+  the router before the normal scheduler pass.
+
+## Result
+    [PASS] hold released on stop                    held 1 -> 1, HoldEnd emitted true
+    [PASS] hold released on pause                   held 1 -> 0, HoldEnd emitted true
+    [PASS] hold released on seek                    held 1 -> 0, HoldEnd emitted true
+    [PASS] hold stays held across ticks             1 -> 1
+  
+  RESULT: PASS
+
+## Three measurement mistakes on the way here (all mine)
+  a) The test ticked at frame 1 first; the scheduler's first pass starts AT the
+     current frame, so the cue at frame 0 was never considered. Fixed by
+     ticking at frame 0.
+  b) The test enabled 127.0.0.1:1 while the project routed to 127.0.0.1:7001,
+     so the router dropped everything as DroppedDestinationDisabled.
+  c) Project::new() ships osc_outputs DISABLED (correct: a new show must not
+     transmit until an operator enables an output). The test had to enable it.
+
+  Each of these produced a FAIL that looked like a product bug. Only (1) and
+  (2) above turned out to be real code defects.
+
+## Still not proven
+  - Multiple simultaneous holds released together.
+  - Hold release when the cue's own duration expires (tested elsewhere, not here).
+  - The release in the release BUNDLE under a real media server.

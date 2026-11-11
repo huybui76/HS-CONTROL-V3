@@ -65,7 +65,10 @@ was proved to fail before being trusted:
 | In-app gesture measurement (scroll/zoom FPS) | **UNVERIFIED** | Synthetic events cannot drive those gestures reliably. |
 | MIDI | **NOT STARTED** | No MIDI hardware on this host. |
 | Packaging/signing for distribution | **PARTIAL** | `.app` and `.dmg` build and launch; no signing, notarisation or installer. |
-| Undo/redo in the release bundle | **UNVERIFIED** | Verified in debug; the release AX tree was unstable when tested. |
+| Undo/redo in the release bundle | **PASS** | `RELEASE-UNDO-HOLD.txt` 3→4→5→4→3→4 |
+| Hold cues in the release bundle | **PASS** | `RELEASE-UNDO-HOLD.txt` held 1 during, 0 after stop |
+| SAFE gates output in the release bundle | **PASS** | `RELEASE-OSC-CHAIN.txt` counter frozen in SAFE |
+| Hold release on pause / seek | **PASS** | `HOLD-RELEASE.txt` — two real bugs fixed |
 
 ## 6. Bugs found in my own work (recorded so the pattern is visible)
 
