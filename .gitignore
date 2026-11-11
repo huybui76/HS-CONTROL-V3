@@ -4,3 +4,4 @@ dist/
 *.showproj/
 .DS_Store
 app/src-tauri/gen/
+graphify-out/
