@@ -28,9 +28,24 @@
   an_old_project_without_ltc_still_loads   (backward compatibility)
   a_partial_ltc_block_fills_in_defaults    (forward compatibility)
 
-## Not verified
-  - Reopening the saved file in the app and seeing the device preselected
-    (the restore path exists but was not driven end to end)
+## Reopen verified (and a third bug found)
+  Fresh app start          device = Huy Microphone (system default)
+  Open the saved show      device = Loopback Audio   <- restored from the file
+                           panel shows "this show has chase armed - press Start"
+
+  Two bugs blocked this and both were real:
+  a) The restore ran once at mount and used `cur || match.name`, so an existing
+     selection was never replaced. Opening a different show kept the old device.
+     Fixed by re-reading the config whenever the document revision changes and
+     honouring the saved device when it exists in the device list.
+  b) load_project never bumped `revision`. Since the UI refreshes on revision
+     change, loading a show updated nothing at all - not the LTC config, not the
+     cue list, not the rate. This is the same class of bug as the earlier startup
+     snapshot race: state that changes without the UI being told.
+
+## Still not verified
+  - Two different shows with different devices, alternating open/close in one
+    session (only one transition tested)
   - The chase checkbox is disabled until capture starts, so the persisted value
     can only be changed while a device is open. That is deliberate but means
     arming chase for a future run requires starting capture first.

@@ -16,6 +16,17 @@ export default function LtcPanel() {
     try { setSt(await api.ltcStatus()); } catch (e) { setErr(String(e)); }
   }, []);
 
+  // Re-read the saved LTC config whenever the document revision changes, so
+  // opening a different show actually switches the device.
+  const syncConfig = useCallback(async () => {
+    if (!api.isTauri) return;
+    try {
+      const cfg = await api.ltcConfig();
+      setChaseArmed(cfg.chase);
+      if (cfg.device) setPick(cfg.device);
+    } catch { /* core not ready */ }
+  }, []);
+
   useEffect(() => {
     if (!api.isTauri) return;
     let cancelled = false;
@@ -32,7 +43,8 @@ export default function LtcPanel() {
         if (d.length) {
           // prefer the device saved with the show, then the first available
           const match = d.find((x) => x.name === saved) ?? d[0];
-          setPick((cur) => cur || match.name);
+          // honour the saved device if it exists; otherwise fall back
+          setPick(saved && d.some((x) => x.name === saved) ? saved : match.name);
           return;
         }
       } catch (e) { setErr(`device list: ${e}`); }
@@ -40,9 +52,18 @@ export default function LtcPanel() {
     };
     load();
     refresh();
-    const id = setInterval(refresh, 200);
+    syncConfig();
+    // re-sync when the project revision moves (a different show was opened)
+    let lastRev = -1;
+    const id = setInterval(async () => {
+      refresh();
+      try {
+        const t = await api.transport();
+        if (t.revision !== lastRev) { lastRev = t.revision; await syncConfig(); }
+      } catch { /* ignore */ }
+    }, 200);
     return () => clearInterval(id);
-  }, [refresh]);
+  }, [refresh, syncConfig]);
 
   const start = async () => {
     if (!api.isTauri || !pick) return;

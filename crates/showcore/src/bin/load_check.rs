@@ -11,6 +11,7 @@ fn main() {
                 println!("  cue {} @{}f mode={:?} addr={} args={:?}",
                          c.id, c.trigger_frame, c.mode, c.osc_address, c.args);
             }
+            println!("  ltc: device={:?} chase={}", pr.ltc.device, pr.ltc.chase);
             for o in &pr.osc_outputs {
                 println!("  out {}:{} enabled={}", o.host, o.port, o.enabled);
             }

@@ -743,6 +743,9 @@ fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
     g.project = l.project;
     g.history.clear();
     g.dirty = false;
+    g.revision = g.revision.wrapping_add(1);
+    let r = g.project.rate;
+    g.engine.set_rate(r);
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
     Ok(())
