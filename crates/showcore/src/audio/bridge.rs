@@ -120,6 +120,13 @@ impl Default for AudioBridge {
 pub trait MixerHandle: Send + 'static {
     fn render_block(&mut self, show_frame: f64, out: &mut [f32], channels: u16, sample_rate: u32) -> f64;
     fn add_source(&mut self, id: String, source: Box<dyn AudioSource>, start_frame: u64, duration_frames: u64);
+    /// Register a source that begins `source_offset` frames into the file.
+    ///
+    /// This is what makes a left trim audible: the clip's timeline position moves
+    /// and the source-in moves with it, so the audio under the remaining part does
+    /// not slide.
+    fn add_source_at(&mut self, id: String, source: Box<dyn AudioSource>,
+                     start_frame: u64, duration_frames: u64, source_offset: u64);
     fn remove_source(&mut self, id: &str);
     fn format(&self) -> SourceFormat;
 }
@@ -236,10 +243,15 @@ impl MixerHandle for SharedMixer {
         }
     }
     fn add_source(&mut self, id: String, source: Box<dyn AudioSource>, start_frame: u64, duration_frames: u64) {
+        self.add_source_at(id, source, start_frame, duration_frames, 0);
+    }
+    fn add_source_at(&mut self, id: String, source: Box<dyn AudioSource>,
+                     start_frame: u64, duration_frames: u64, source_offset: u64) {
         let mut m = self.inner.lock().unwrap();
         m.remove_voice(&id);
         let mut v = super::mixer::Voice::new(id, source, start_frame);
         v.duration_frames = duration_frames;
+        v.source_offset = source_offset;
         m.add_voice(v);
     }
     fn remove_source(&mut self, id: &str) { self.inner.lock().unwrap().remove_voice(id); }
@@ -251,8 +263,13 @@ impl MixerHandle for Mixer {
         self.render_at(show_frame, out, channels, sample_rate)
     }
     fn add_source(&mut self, id: String, source: Box<dyn AudioSource>, start_frame: u64, duration_frames: u64) {
+        self.add_source_at(id, source, start_frame, duration_frames, 0);
+    }
+    fn add_source_at(&mut self, id: String, source: Box<dyn AudioSource>,
+                     start_frame: u64, duration_frames: u64, source_offset: u64) {
         let mut v = super::mixer::Voice::new(id, source, start_frame);
         v.duration_frames = duration_frames;
+        v.source_offset = source_offset;
         self.add_voice(v);
     }
     fn remove_source(&mut self, id: &str) { self.remove_voice(id); }

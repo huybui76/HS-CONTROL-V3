@@ -9,6 +9,7 @@
 
 pub mod audio;
 pub mod clock;
+pub mod edit;
 pub mod engine;
 pub mod chase;
 pub mod ltc;

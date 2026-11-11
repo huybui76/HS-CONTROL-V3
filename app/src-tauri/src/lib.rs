@@ -881,7 +881,16 @@ fn audio_start(st: State<AppState>) -> Result<bool, String> {
             let Some(pkg) = g.package.clone() else { continue };
             let Some(real) = showcore::media::resolve(&pkg, &media) else { continue };
             if let Ok(src) = showcore::audio::decode::FileSource::open(&real) {
-                sm.add_source(clip.id.clone(), Box::new(src), clip.start_frame, clip.duration_frames);
+                // source-in: left trim advances audio_offset_secs, so the voice
+                // must start that far into the file or the audio slides.
+                // The source's own rate, so seconds convert to the right frame count.
+                let src_rate = {
+                    use showcore::audio::source::AudioSource as _;
+                    src.format().sample_rate
+                };
+                let off = (clip.audio_offset_secs.max(0.0) * src_rate as f64).round() as u64;
+                sm.add_source_at(clip.id.clone(), Box::new(src), clip.start_frame,
+                                 clip.duration_frames, off);
             }
         }
     }
