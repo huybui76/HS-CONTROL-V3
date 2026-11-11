@@ -1,0 +1,32 @@
+# PHASE 47 — DATA INTEGRITY
+
+## The gap
+  Media is content-addressed (media/<sha256>.wav) but nothing verified that the
+  bytes on disk still hash to that name. An edited, truncated or replaced file
+  would load and play wrong audio with no warning.
+
+## New module: crates/showcore/src/integrity.rs
+  sha256_hex()        dependency-free SHA-256
+  verify_media()      hashes every referenced file and reports missing / corrupt
+  Manifest            records the project hash and media sizes at save time
+  IntegrityIssue      MediaMissing | MediaCorrupt | MediaUnreferenced | ProjectChanged
+
+## Tests: 12, all passing
+  test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 277 filtered out; finished in 0.01s
+
+## SHA-256 is pinned to published test vectors, not to itself
+  empty string  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  "abc"         ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+  896-bit msg   248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
+  1 000 000 x 'a' cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0
+  A hand-written hash that matches itself is worthless; matching NIST vectors is
+  what makes the corruption check meaningful.
+
+## What the other tests pin
+  - a matching file verifies clean
+  - a missing file is reported and is NOT fatal (the show still opens)
+  - a tampered file is detected and the actual hash is shown
+  - a clip pointing at unknown media is reported
+  - the manifest detects a project file rewritten outside the app
+  - the manifest round-trips through disk
+  - a media ref with no hash is skipped, so pre-content-addressing projects open
