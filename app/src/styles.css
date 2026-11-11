@@ -100,3 +100,23 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .modal button{font-size:12px;padding:6px 14px;border-radius:5px;cursor:pointer;
   border:1px solid var(--line);background:#1c2128;color:var(--fg)}
 .modal button.danger{border-color:var(--red);color:var(--red)}
+.insp{padding:2px 0}
+.insp label{display:block;margin:10px 0 4px;font-size:9px;letter-spacing:1px;color:var(--dim);font-weight:600}
+.insp input,.insp select{width:100%;background:#0d1117;border:1px solid var(--line);
+  color:var(--fg);border-radius:4px;padding:4px 6px;font-size:11px}
+.insp .seg{display:flex;gap:4px}
+.insp .seg button{flex:1;font-size:10px;padding:4px 0;border:1px solid var(--line);
+  background:#1c2128;color:var(--fg);border-radius:4px;cursor:pointer}
+.insp .seg button.on{border-color:var(--green);color:var(--green)}
+.insp .args{list-style:none;margin:0;padding:0}
+.insp .args li{display:flex;gap:4px;align-items:center;margin-bottom:4px}
+.insp .args select{width:70px;flex:none}
+.insp .args button{padding:2px 7px;border:1px solid var(--line);background:#1c2128;
+  color:var(--dim);border-radius:3px;cursor:pointer;flex:none}
+.insp .args input[type=checkbox]{width:auto}
+.insp .row2{display:flex;gap:4px;align-items:center}
+.insp .row2 input{width:70px}
+.insp .chk{display:flex;align-items:center;gap:6px;margin-top:12px;font-size:11px;
+  letter-spacing:0;color:var(--fg);font-weight:400}
+.insp .chk input{width:auto}
+.msg.warn{color:var(--amber);font-size:10px;margin-top:8px}

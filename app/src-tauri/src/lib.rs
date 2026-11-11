@@ -307,7 +307,6 @@ fn set_cue_field(st: State<AppState>, id: String, field: String, value: serde_js
         let c = g.project.cues.get_mut(&id).ok_or_else(|| format!("no cue {id}"))?;
         match field.as_str() {
             "name" => c.name = value.as_str().unwrap_or_default().to_string(),
-            "osc_address" => c.osc_address = value.as_str().unwrap_or_default().to_string(),
             "enabled" => c.enabled = value.as_bool().unwrap_or(true),
             "trigger_frame" => c.trigger_frame = value.as_u64().unwrap_or(0),
             "duration_frames" => c.duration_frames = value.as_u64().unwrap_or(1).max(1),
@@ -318,7 +317,28 @@ fn set_cue_field(st: State<AppState>, id: String, field: String, value: serde_js
                     _ => CueMode::Trigger,
                 }
             }
-            "color" => c.color = value.as_str().unwrap_or("#46f0b0").to_string(),
+            "color" => {
+                // accept #rgb / #rrggbb only; anything else keeps the old colour
+                let col = value.as_str().unwrap_or("");
+                let hex = col.trim_start_matches('#');
+                if (hex.len() == 3 || hex.len() == 6) && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    c.color = format!("#{hex}");
+                } else {
+                    return Err(format!("invalid colour {col:?}"));
+                }
+            }
+            "osc_address" => {
+                let a = value.as_str().unwrap_or_default().trim().to_string();
+                eprintln!("[set_cue_field] osc_address = {a:?}");
+                if !a.is_empty() && !a.starts_with('/') {
+                    eprintln!("[set_cue_field] REJECTED");
+                    return Err(format!("OSC address must start with '/': {a:?}"));
+                }
+                c.osc_address = a;
+            }
+            "args" => {
+                c.args = serde_json::from_value(value).map_err(|e| format!("bad args: {e}"))?;
+            }
             other => return Err(format!("unknown cue field {other}")),
         }
     }

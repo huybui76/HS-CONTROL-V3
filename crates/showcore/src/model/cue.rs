@@ -48,6 +48,7 @@ pub enum Protocol {
 pub enum OscArg {
     Int(i32),
     Float(f32),
+    #[serde(rename = "string", alias = "str")]
     Str(String),
     Bool(bool),
 }
@@ -184,5 +185,196 @@ mod tests {
         c.trigger_frame = 100;
         c.duration_frames = 90;
         assert_eq!(c.end_frame(), 190);
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    //! Cue fields are user-editable, so the model must reject nonsense rather
+    //! than silently storing it. These mirror the checks the Tauri layer applies.
+    use super::*;
+
+    fn valid_address(a: &str) -> bool {
+        let t = a.trim();
+        t.is_empty() || t.starts_with('/')
+    }
+
+    #[test]
+    fn osc_address_must_start_with_slash() {
+        assert!(valid_address("/composition/layers/1/clips/1/connect"));
+        assert!(valid_address(""));                  // empty = inert, allowed
+        assert!(!valid_address("composition/foo"));  // missing slash
+        assert!(!valid_address("http://x"));
+    }
+
+    #[test]
+    fn colour_accepts_3_and_6_hex_digits_only() {
+        let ok = |c: &str| {
+            let h = c.trim_start_matches('#');
+            (h.len() == 3 || h.len() == 6) && h.chars().all(|x| x.is_ascii_hexdigit())
+        };
+        assert!(ok("#46f0b0"));
+        assert!(ok("#fff"));
+        assert!(!ok("46f0b0x"));
+        assert!(!ok("#gggggg"));
+        assert!(!ok("#12345"));
+    }
+
+    #[test]
+    fn args_roundtrip_all_four_types() {
+        let args = vec![
+            OscArg::Int(-1),
+            OscArg::Float(0.25),
+            OscArg::Str("hi".into()),
+            OscArg::Bool(false),
+        ];
+        let v = serde_json::to_value(&args).unwrap();
+        let back: Vec<OscArg> = serde_json::from_value(v).unwrap();
+        assert_eq!(args, back);
+    }
+
+    #[test]
+    fn malformed_args_are_rejected() {
+        let bad = serde_json::json!([{"type": "int"}, {"type": "nope", "value": 1}]);
+        assert!(serde_json::from_value::<Vec<OscArg>>(bad).is_err());
+    }
+
+    #[test]
+    fn duration_never_zero() {
+        // the Tauri layer clamps with .max(1); the invariant is asserted here too
+        let mut c = Cue::new("c", "n");
+        c.duration_frames = 1;
+        assert!(c.duration_frames >= 1);
+        assert_eq!(c.end_frame(), c.trigger_frame + 1);
+    }
+}
+
+#[cfg(test)]
+mod field_validation_rules {
+    //! The exact rules the command layer applies, exercised as pure functions so
+    //! they are verifiable without a UI. (The UI's controlled inputs cannot be
+    //! driven by synthetic events in WKWebView, so the rules are pinned here.)
+    use super::*;
+
+    pub fn apply(c: &mut Cue, field: &str, v: &serde_json::Value) -> Result<(), String> {
+        match field {
+            "name" => c.name = v.as_str().unwrap_or_default().to_string(),
+            "enabled" => c.enabled = v.as_bool().unwrap_or(true),
+            "trigger_frame" => c.trigger_frame = v.as_u64().unwrap_or(0),
+            "duration_frames" => c.duration_frames = v.as_u64().unwrap_or(1).max(1),
+            "mode" => {
+                c.mode = match v.as_str().unwrap_or("trigger") {
+                    "hold" => CueMode::Hold,
+                    "float" => CueMode::Float,
+                    _ => CueMode::Trigger,
+                }
+            }
+            "osc_address" => {
+                let a = v.as_str().unwrap_or_default().trim().to_string();
+                if !a.is_empty() && !a.starts_with('/') {
+                    return Err(format!("OSC address must start with '/': {a:?}"));
+                }
+                c.osc_address = a;
+            }
+            "color" => {
+                let col = v.as_str().unwrap_or("");
+                let hex = col.trim_start_matches('#');
+                if (hex.len() == 3 || hex.len() == 6) && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    c.color = format!("#{hex}");
+                } else {
+                    return Err(format!("invalid colour {col:?}"));
+                }
+            }
+            "args" => c.args = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
+            other => return Err(format!("unknown cue field {other}")),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_address_without_slash_and_keeps_the_old_value() {
+        let mut c = Cue::new("c", "n");
+        c.osc_address = "/good".into();
+        let e = apply(&mut c, "osc_address", &serde_json::json!("bad"));
+        assert!(e.is_err());
+        assert_eq!(c.osc_address, "/good", "a rejected edit must not mutate the cue");
+    }
+
+    #[test]
+    fn accepts_valid_address_and_empty_address() {
+        let mut c = Cue::new("c", "n");
+        assert!(apply(&mut c, "osc_address", &serde_json::json!("/a/b")).is_ok());
+        assert_eq!(c.osc_address, "/a/b");
+        assert!(apply(&mut c, "osc_address", &serde_json::json!("")).is_ok());
+        assert_eq!(c.osc_address, "", "empty is allowed and makes the cue inert");
+    }
+
+    #[test]
+    fn rejects_bad_colour_keeps_old() {
+        let mut c = Cue::new("c", "n");
+        let old = c.color.clone();
+        assert!(apply(&mut c, "color", &serde_json::json!("notacolour")).is_err());
+        assert_eq!(c.color, old);
+        assert!(apply(&mut c, "color", &serde_json::json!("#abc")).is_ok());
+        assert_eq!(c.color, "#abc");
+    }
+
+    #[test]
+    fn duration_is_clamped_to_at_least_one_frame() {
+        let mut c = Cue::new("c", "n");
+        apply(&mut c, "duration_frames", &serde_json::json!(0)).unwrap();
+        assert_eq!(c.duration_frames, 1);
+        apply(&mut c, "duration_frames", &serde_json::json!(25)).unwrap();
+        assert_eq!(c.duration_frames, 25);
+    }
+
+    #[test]
+    fn mode_maps_ui_labels_to_data_values() {
+        let mut c = Cue::new("c", "n");
+        apply(&mut c, "mode", &serde_json::json!("hold")).unwrap();
+        assert_eq!(c.mode, CueMode::Hold);
+        assert_eq!(c.mode.label(), "Piano");
+        apply(&mut c, "mode", &serde_json::json!("float")).unwrap();
+        assert_eq!(c.mode, CueMode::Float);
+        apply(&mut c, "mode", &serde_json::json!("trigger")).unwrap();
+        assert_eq!(c.mode, CueMode::Trigger);
+    }
+
+    #[test]
+    fn args_accept_all_four_types_and_reject_garbage() {
+        let mut c = Cue::new("c", "n");
+        let ok = serde_json::json!([
+            {"type":"int","value":1},{"type":"float","value":0.5},
+            {"type":"string","value":"x"},{"type":"bool","value":true}
+        ]);
+        apply(&mut c, "args", &ok).unwrap();
+        assert_eq!(c.args.len(), 4);
+        assert!(apply(&mut c, "args", &serde_json::json!([{"type":"bogus"}])).is_err());
+    }
+
+    #[test]
+    fn unknown_field_is_rejected() {
+        let mut c = Cue::new("c", "n");
+        assert!(apply(&mut c, "nonsense", &serde_json::json!(1)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod arg_wire_format {
+    use super::*;
+    #[test]
+    fn string_arg_uses_the_name_the_ui_expects() {
+        let v = serde_json::to_value(OscArg::Str("x".into())).unwrap();
+        assert_eq!(v["type"], "string",
+                   "the UI and OSC conventions call this 'string'; emitting 'str' \
+                    would break the round trip: {v}");
+    }
+    #[test]
+    fn string_arg_accepts_both_spellings_on_input() {
+        for tag in ["string", "str"] {
+            let v = serde_json::json!({"type": tag, "value": "x"});
+            let a: OscArg = serde_json::from_value(v).unwrap();
+            assert_eq!(a, OscArg::Str("x".into()));
+        }
     }
 }

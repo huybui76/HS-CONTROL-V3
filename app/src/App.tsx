@@ -4,6 +4,7 @@ import Timeline, { type AudioClip } from './Timeline';
 import MediaLibrary from './MediaLibrary';
 import OscPanel from './OscPanel';
 import ProjectBar from './ProjectBar';
+import Inspector from './Inspector';
 
 const FPS = 30;
 
@@ -165,6 +166,12 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   });
 
+  const inspectedCue = useMemo(() => {
+    const sel = [...selected][0];
+    if (sel) return snap.cues.find((c) => c.id === sel) ?? null;
+    return nextCue;
+  }, [selected, snap.cues, nextCue]);
+
   const upcoming = useMemo(
     () => snap.cues.filter((c) => c.enabled && c.trigger_frame > snap.frame)
       .sort((a, b) => a.trigger_frame - b.trigger_frame).slice(0, 5),
@@ -226,6 +233,7 @@ export default function App() {
               ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · voices ${audioDiag.voices}`
               : 'audio not started'}
           </div>
+          <Inspector cue={inspectedCue} onChanged={() => setStatus('cue edited')} />
           <OscPanel />
           <h3>SELECTION</h3>
           <div className="k">{selected.size} selected</div>

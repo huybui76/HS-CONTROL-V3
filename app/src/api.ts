@@ -5,7 +5,7 @@ export type CueMode = 'trigger' | 'hold' | 'float';
 
 export interface Cue {
   id: string; name: string; mode: CueMode;
-  osc_address: string; args: unknown[];
+  osc_address: string; args: OscArgValue[];
   enabled: boolean; duration_frames: number; trigger_frame: number; color: string;
 }
 
@@ -31,6 +31,12 @@ export interface OscInEvent { t: number; address: string; args: string[]; }
 
 export interface OscBinding { address: string; action: string; trigger: string; enabled: boolean; }
 export interface RemoteAction { t: number; action: string; }
+
+export type OscArgValue =
+  | { type: 'int'; value: number }
+  | { type: 'float'; value: number }
+  | { type: 'string'; value: string }
+  | { type: 'bool'; value: boolean };
 
 export interface ProjectStatus {
   package: string | null;
