@@ -1,0 +1,10 @@
+=== sample-rate conversion on a real file ===
+file: testmedia/rate-44k-1khz.wav
+  44100 Hz, 1 ch, 6.00 s
+device: 48000 Hz (typical macOS output)
+(analysed the rendered WAV: /var/folders/qr/r1x_kf456nb5v6shtg_48cm00000gn/T/src_real_out.wav)
+measured pitch: 1007.5 Hz (+0.8% from 1000 Hz)
+mixer stats: resampled_blocks=281 resyncs=0
+without conversion it would read ~1088 Hz
+
+RESULT: pitch correct within 3%: true

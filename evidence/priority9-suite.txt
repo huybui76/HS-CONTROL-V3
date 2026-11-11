@@ -1,0 +1,275 @@
+# Priority 9 — sample-rate conversion (macOS 15.8.1 arm64)
+# date: 2026-11-11T10:37:29+07:00  rust: rustc 1.99.1 (58cf8f9c3 2026-10-13)
+
+## automated tests
+warning: unused import: `SourceFormat`
+ --> src/audio/mixer.rs:8:34
+  |
+8 | use super::source::{AudioSource, SourceFormat};
+  |                                  ^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `AudioSink`
+  --> src/engine.rs:11:49
+   |
+11 | use crate::audio::{AudioBackend, AudioClockRef, AudioSink};
+   |                                                 ^^^^^^^^^
+
+warning: unused variable: `info_out`
+  --> src/audio/backend/cpal_backend.rs:97:13
+   |
+97 |         let info_out = info_slot.clone();
+   |             ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_info_out`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> src/audio/mixer.rs:270:17
+    |
+270 |             let mut s = ToneSource::new(fmt(48_000), 48_000, 200.0);
+    |                 ----^
+    |                 |
+    |                 help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `showcore` (lib) generated 3 warnings (run `cargo fix --lib -p showcore` to apply 3 suggestions)
+warning: `showcore` (lib test) generated 4 warnings (3 duplicates) (run `cargo fix --lib -p showcore --tests` to apply 1 suggestion)
+warning: unused import: `showcore::audio::source::AudioSource`
+ --> src/bin/src_real.rs:7:5
+  |
+7 | use showcore::audio::source::AudioSource;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `s0` is never read
+  --> src/bin/src_real.rs:19:10
+   |
+19 |     let (mut s0, mut s1, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+   |          ^^^^^^ this value is reassigned later and never used
+20 |     for &x in mono {
+21 |         s0 = x as f64 + coeff * s1 - s2;
+   |         ------------------------------- `s0` is overwritten here before the previous value is read
+   |
+   = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> src/bin/src_real.rs:48:9
+   |
+48 |     let mut src = match FileSource::open(&path) {
+   |         ----^^^
+   |         |
+   |         help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `showcore::clock::ShowClock`
+ --> src/bin/audio_device.rs:8:5
+  |
+8 | use showcore::clock::ShowClock;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `showcore::time::Rate`
+  --> src/bin/audio_device.rs:11:5
+   |
+11 | use showcore::time::Rate;
+   |     ^^^^^^^^^^^^^^^^^^^^
+
+warning: variable does not need to be mutable
+  --> src/bin/audio_device.rs:58:9
+   |
+58 |     let mut buf = vec![0.0f32; 512 * info.channels as usize];
+   |         ----^^^
+   |         |
+   |         help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `showcore` (bin "src_real" test) generated 3 warnings (run `cargo fix --bin "src_real" -p showcore --tests` to apply 2 suggestions)
+warning: `showcore` (bin "audio_device" test) generated 3 warnings (run `cargo fix --bin "audio_device" -p showcore --tests` to apply 3 suggestions)
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running unittests src/lib.rs (target/release/deps/showcore-fbde8b2e8b0742b4)
+
+running 117 tests
+test audio::bridge::tests::sink_is_silent_when_not_running ... ok
+test audio::bridge::tests::sink_reports_stale_positions ... ok
+test audio::bridge::tests::publish_and_read_position ... ok
+test audio::decode::tests::missing_file_reports_error ... ok
+test audio::bridge::tests::bridge_is_shareable_across_threads ... ok
+test audio::mixer::src_tests::matching_rate_is_exact ... ok
+test audio::mixer::src_debug::mapping_from_device_frames_to_source_frames_is_exact ... ok
+test audio::mixer::src_tests::source_faster_than_device_is_downsampled_to_correct_pitch ... ok
+test audio::mixer::tests::consecutive_buffers_are_contiguous ... ok
+test audio::mixer::src_tests::resampling_does_not_break_monotonic_position ... ok
+test audio::mixer::src_tests::source_slower_than_device_is_upsampled_to_correct_pitch ... ok
+test audio::mixer::tests::large_position_jump_is_counted_as_resync ... ok
+test audio::mixer::tests::mono_source_upmixes_to_stereo ... ok
+test audio::mixer::tests::output_is_legal_range ... ok
+test audio::mixer::tests::position_advances_by_the_buffer_duration ... ok
+test audio::mixer::tests::silence_when_no_voice_is_active ... ok
+test audio::mixer::tests::voice_starts_at_its_frame ... ok
+test audio::peak::tests::empty_input_is_safe ... ok
+test audio::mixer::tests::silent_source_plays_to_its_end_then_stops ... ok
+test audio::decode::tests::opens_wav_when_available ... ok
+test audio::peak::tests::level_selection_is_monotonic_in_px ... ok
+test audio::peak::tests::query_beyond_end_is_clamped ... ok
+test audio::decode::tests::seek_repositions_the_source ... ok
+test audio::source::tests::seek_is_clamped ... ok
+test audio::source::tests::silent_source_produces_zeros_and_stops ... ok
+test audio::source::tests::tone_is_bounded_and_deterministic ... ok
+test audio::decode::tests::decodes_mp3_when_available ... ok
+test clock::tests::nudge_clamps_at_zero ... ok
+test audio::peak::tests::query_returns_requested_width_at_any_zoom ... ok
+test audio::peak::tests::levels_halve_and_are_ordered ... ok
+test clock::tests::nudge_seconds_moves_by_fps ... ok
+test audio::peak::tests::zoom_never_changes_peaks_beyond_resolution ... ok
+test clock::tests::seek_sets_position_and_bumps_epoch ... ok
+test audio::mixer::src_tests::a_one_second_clip_lasts_one_second_at_any_rate ... ok
+test clock::tests::starts_stopped_at_zero ... ok
+test clock::tests::stop_returns_to_zero_and_bumps_epoch ... ok
+test audio::peak::tests::serialises_for_cache ... ok
+test engine::audio_tests::audio_voices_are_visible_through_the_engine ... ok
+test engine::audio_tests::engine_works_without_any_audio_backend ... ok
+test engine::audio_tests::render_audio_follows_the_clock_not_its_own_counter ... ok
+test engine::tests::hold_released_on_pause ... ok
+test engine::tests::live_mode_drops_when_no_output_is_enabled ... ok
+test engine::tests::live_mode_emits_with_enabled_destination ... ok
+test engine::tests::safe_mode_forwards_nothing ... ok
+test engine::tests::seek_bumps_epoch_and_allows_refire ... ok
+test media::tests::import_copies_media_and_builds_cache ... ok
+test media::tests::importing_same_content_deduplicates ... ok
+test media::tests::missing_source_reports_io_error ... ok
+test audio::decode::tests::reads_full_file_without_panicking ... ok
+test media::tests::pyramid_roundtrips_through_cache ... ok
+test media::tests::sha256_matches_known_vectors ... ok
+test model::cue::tests::cue_end_frame ... ok
+test media::tests::resolve_prefers_package_copy ... ok
+test model::cue::tests::defaults_match_reference ... ok
+test model::cue::tests::empty_address_does_not_emit ... ok
+test model::cue::tests::mode_labels_match_reference_ui ... ok
+test model::cue::tests::mode_serialises_lowercase ... ok
+test model::cue::tests::osc_args_roundtrip_all_four_types ... ok
+test model::project::tests::add_and_remove_cue_maintains_folder_order ... ok
+test model::project::tests::duplicate_cue_rejected ... ok
+test model::project::tests::move_cue_respects_bounds ... ok
+test model::project::tests::new_project_matches_reference_defaults ... ok
+test model::project::tests::removing_cue_removes_dependent_clips ... ok
+test model::project::tests::roundtrip_preserves_all_fields ... ok
+test model::project::tests::unknown_fields_are_preserved ... ok
+test model::project::tests::validate_catches_dangling_refs ... ok
+test model::project::tests::validate_rejects_drop_frame_at_30fps ... ok
+test model::project::tests::validate_rejects_missing_active_folder ... ok
+test model::timeline::tests::clip_end_frame ... ok
+test model::timeline::tests::clip_kind_detection ... ok
+test model::timeline::tests::default_folder_has_reference_track_layout ... ok
+test model::timeline::tests::track_kind_serialises_lowercase ... ok
+test persist::tests::future_schema_is_refused ... ok
+test persist::tests::malformed_document_reports_error ... ok
+test persist::tests::manifest_is_valid_json_with_schema_first ... ok
+test persist::tests::rate_and_dropframe_survive_disk ... ok
+test persist::tests::save_and_load_roundtrip ... ok
+test persist::tests::save_refuses_invalid_project ... ok
+test persist::tests::v0_document_is_migrated ... ok
+test router::tests::defaults_to_safe ... ok
+test router::tests::destination_keys_are_distinct ... ok
+test router::tests::disabling_restores_drop ... ok
+test router::tests::live_requires_explicit_destination_enable ... ok
+test router::tests::safe_mode_drops_everything_even_when_enabled ... ok
+test scheduler::tests::catches_up_when_late ... ok
+test scheduler::tests::disabled_or_empty_cues_do_not_fire ... ok
+test scheduler::tests::epoch_change_clears_state ... ok
+test scheduler::tests::fires_at_trigger_frame ... ok
+test scheduler::tests::fires_in_trigger_order ... ok
+test scheduler::tests::hold_starts_and_releases_after_duration ... ok
+test scheduler::tests::lookahead_arms_cues_early ... ok
+test persist::tests::autosave_is_separate_and_detected ... ok
+test scheduler::tests::never_fires_twice_for_the_same_occurrence ... ok
+test scheduler::tests::reset_allows_refiring ... ok
+test scheduler::tests::same_epoch_does_not_clear ... ok
+test scheduler::tests::stop_releases_all_holds ... ok
+test time::tests::drop_frame_known_values ... ok
+test time::tests::drop_frame_rejected_on_non_df_rates ... ok
+test time::tests::drop_frame_roundtrip_one_hour ... ok
+test time::tests::drop_frame_skips_labels_but_not_frames ... ok
+test time::tests::frame_pos_seconds ... ok
+test time::tests::invalid_rates_rejected ... ok
+test time::tests::nominal_rate ... ok
+test time::tests::non_drop_basic ... ok
+test time::tests::non_drop_roundtrip ... ok
+test time::tests::only_2997_and_5994_support_drop_frame ... ok
+test time::tests::parse_variants ... ok
+test time::tests::rates_reduce_and_compare ... ok
+test scheduler::tests::many_cues_all_fire_exactly_once ... ok
+test clock::tests::phase_is_fractional ... ok
+test clock::tests::set_rate_preserves_position ... ok
+test engine::audio_tests::drift_is_none_without_a_device_and_reported_with_one ... ok
+test audio::peak::tests::pyramid_is_much_smaller_than_pcm ... ok
+test clock::tests::advances_at_rate ... ok
+test clock::tests::pause_freezes_position ... ok
+test clock::tests::resume_does_not_count_paused_time ... ok
+test engine::tests::threaded_engine_delivers_and_stops ... ok
+
+test result: ok. 117 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.91s
+
+     Running unittests src/bin/audio_device.rs (target/release/deps/audio_device-595bfe9427349da0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/audio_sync.rs (target/release/deps/audio_sync-6428df99ed15e491)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/core_demo.rs (target/release/deps/core_demo-3fdf88527b9f33ff)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/e2e_osc.rs (target/release/deps/e2e_osc-33a2c7ed371aea86)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/src_dump.rs (target/release/deps/src_dump-e1a8e33cba01de04)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/src_real.rs (target/release/deps/src_real-ffac6aa13ed2edd3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests showcore
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+## SRC on a real 44.1k file at 48k device rate
+=== sample-rate conversion on a real file ===
+file: testmedia/rate-44k-1khz.wav
+  44100 Hz, 1 ch, 6.00 s
+device: 48000 Hz (typical macOS output)
+(analysed the rendered WAV: /var/folders/qr/r1x_kf456nb5v6shtg_48cm00000gn/T/src_real_out.wav)
+measured pitch: 1007.5 Hz (+0.8% from 1000 Hz)
+mixer stats: resampled_blocks=281 resyncs=0
+without conversion it would read ~1088 Hz
+
+RESULT: pitch correct within 3%: true
+
+## independent analysis of the rendered device output
+wrote /tmp/src_verify.wav: src 44100Hz -> dev 48000Hz
+device output 48000Hz 2ch -> measured 1007.40 Hz (target 1000)

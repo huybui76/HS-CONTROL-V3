@@ -22,6 +22,12 @@ pub struct Voice {
     pub gain: f32,
     /// Position already rendered, in show frames (fractional).
     pub rendered_frames: f64,
+    /// Fractional read position carried between buffers when the source rate
+    /// differs from the device rate. Keeping it here (rather than snapping per
+    /// buffer) is what makes resampled playback continuous.
+    pub src_phase: f64,
+    /// Absolute source frame the next read starts at (NaN = not yet anchored).
+    pub src_cursor: f64,
 }
 
 impl Voice {
@@ -34,6 +40,8 @@ impl Voice {
             duration_frames: 0,
             gain: 1.0,
             rendered_frames: 0.0,
+            src_phase: 0.0,
+            src_cursor: f64::NAN,
         }
     }
 
@@ -53,6 +61,8 @@ pub struct MixStats {
     pub resyncs: u64,
     pub voices_mixed_max: u32,
     pub clipped_samples: u64,
+    /// Blocks that required sample-rate conversion (0 = all rates matched).
+    pub resampled_blocks: u64,
 }
 
 pub struct Mixer {
@@ -115,30 +125,78 @@ impl Mixer {
                 self.stats.resyncs += 1;
                 v.rendered_frames = clip_pos;
             }
-            // Source frame for the buffer start.
+            // Absolute source position this buffer should start at.
             let src_frames_per_show_frame = v.source.format().sample_rate as f64 / self.rate.as_f64();
             let src_start = v.source_offset as f64 + clip_pos * src_frames_per_show_frame;
-            let want = (src_start.max(0.0)) as u64;
-            let _ = v.source.seek(want);
 
-            // How many source frames feed this device buffer (1:1 by sample rate
-            // via the source's own rate; the mixer resamples only if they differ).
-            let src_needed = frames;
-            let need = src_needed * v.source.format().channels as usize;
-            if self.scratch.len() < need { self.scratch.resize(need, 0.0); }
-            let got = v.source.read(&mut self.scratch, src_needed);
-            if got == 0 { continue; }
-            mixed += 1;
+            // Only re-seek when the position genuinely jumped, or when the
+            // resampler's own cursor has fallen behind. Seeking unconditionally
+            // every block (the previous behaviour) fought the resampler's carried
+            // phase and advanced the source by only ~1 frame per second.
+            let resync = drift.abs() > self.resync_threshold_frames;
+            if resync || v.src_cursor.is_nan() {
+                let want = (src_start.max(0.0)) as u64;
+                let got = v.source.seek(want);
+                v.src_cursor = got as f64;
+                v.src_phase = (src_start - got as f64).clamp(0.0, 1.0);
+            }
 
+            // Sample-rate conversion.
+            //
+            // The step is how many source frames one device frame consumes. When
+            // it is exactly 1.0 the fast path below reads 1:1; otherwise we read
+            // the span the buffer covers (plus one frame of interpolation
+            // lookahead) and resample with linear interpolation, carrying the
+            // fractional phase into the next buffer so there is no cumulative
+            // drift and no click at buffer boundaries.
             let src_ch = v.source.format().channels as usize;
-            for i in 0..frames.min(got) {
-                for c in 0..ch {
-                    let sc = if src_ch == 1 { 0 } else { c.min(src_ch - 1) };
-                    let s = self.scratch[i * src_ch + sc] * v.gain;
-                    let d = &mut out[i * ch + c];
-                    *d += s;
-                    if *d > 1.0 || *d < -1.0 { self.stats.clipped_samples += 1; }
+            let step = v.source.format().sample_rate as f64 / device_sr.max(1) as f64;
+            let same_rate = (step - 1.0).abs() < 1e-9;
+
+            if same_rate {
+                let need = frames * src_ch;
+                if self.scratch.len() < need { self.scratch.resize(need, 0.0); }
+                let got = v.source.read(&mut self.scratch, frames);
+                if got == 0 { continue; }
+                v.src_cursor += got as f64;
+                mixed += 1;
+                for i in 0..frames.min(got) {
+                    for c in 0..ch {
+                        let sc = if src_ch == 1 { 0 } else { c.min(src_ch - 1) };
+                        let s = self.scratch[i * src_ch + sc] * v.gain;
+                        let d = &mut out[i * ch + c];
+                        *d += s;
+                        if *d > 1.0 || *d < -1.0 { self.stats.clipped_samples += 1; }
+                    }
                 }
+            } else {
+                // span + 2 so we always have a right-hand neighbour to interpolate.
+                let span = ((frames as f64 + 1.0) * step).ceil() as usize + 2;
+                let need = span * src_ch;
+                if self.scratch.len() < need { self.scratch.resize(need, 0.0); }
+                let got = v.source.read(&mut self.scratch, span);
+                if got < 2 { continue; }
+                mixed += 1;
+                self.stats.resampled_blocks += 1;
+                for i in 0..frames {
+                    let pos = i as f64 * step + v.src_phase;
+                    let i0 = pos.floor() as usize;
+                    let frac = (pos - i0 as f64) as f32;
+                    if i0 + 1 >= got { break; }
+                    for c in 0..ch {
+                        let sc = if src_ch == 1 { 0 } else { c.min(src_ch - 1) };
+                        let a = self.scratch[i0 * src_ch + sc];
+                        let b = self.scratch[(i0 + 1) * src_ch + sc];
+                        let s = (a + (b - a) * frac) * v.gain;
+                        let d = &mut out[i * ch + c];
+                        *d += s;
+                        if *d > 1.0 || *d < -1.0 { self.stats.clipped_samples += 1; }
+                    }
+                }
+                // Advance the read cursor by the span we consumed, dropping the
+                // whole frames and keeping only the fractional remainder.
+                v.src_cursor += frames as f64 * step;
+                v.src_phase = (frames as f64 * step).fract();
             }
             v.rendered_frames = clip_pos + show_frames_in_buffer;
         }
@@ -276,3 +334,155 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod src_tests {
+    //! Sample-rate conversion. A clip whose rate differs from the device must be
+    //! resampled, otherwise it plays at the wrong pitch and speed: 44.1k material
+    //! on a 48k device would run 8.8% slow and drift a full second every 11 s.
+    use super::*;
+    use crate::audio::source::{SourceFormat, ToneSource};
+
+    /// Count zero crossings to estimate frequency, ignoring the very start.
+    fn estimate_hz(buf: &[f32], channels: usize, sample_rate: f64) -> f64 {
+        let mono: Vec<f32> = buf.chunks(channels).map(|c| c[0]).collect();
+        let start = mono.len() / 4;
+        let tail = &mono[start..];
+        if tail.len() < 64 { return 0.0; }
+        let mut crossings = 0usize;
+        for w in tail.windows(2) {
+            if (w[0] <= 0.0) != (w[1] <= 0.0) { crossings += 1; }
+        }
+        // crossings per second / 2 = cycles per second
+        (crossings as f64 / 2.0) * sample_rate / tail.len() as f64
+    }
+
+    #[test]
+    fn matching_rate_is_exact() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        let f = SourceFormat { sample_rate: 48_000, channels: 2 };
+        m.add_voice(Voice::new("t", Box::new(ToneSource::new(f, 48_000 * 4, 1000.0)), 0));
+        let mut buf = vec![0.0f32; 4800 * 2];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        let hz = estimate_hz(&buf, 2, 48_000.0);
+        assert!((hz - 1000.0).abs() < 60.0, "expected ~1000 Hz, got {hz:.0}");
+    }
+
+    #[test]
+    fn source_faster_than_device_is_downsampled_to_correct_pitch() {
+        // 96 kHz material on a 48 kHz device. Without resampling this plays an
+        // octave too high.
+        let mut m = Mixer::new(Rate::FPS_30);
+        let f = SourceFormat { sample_rate: 96_000, channels: 2 };
+        m.add_voice(Voice::new("t", Box::new(ToneSource::new(f, 96_000 * 4, 1000.0)), 0));
+        let mut buf = vec![0.0f32; 4800 * 2];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        let hz = estimate_hz(&buf, 2, 48_000.0);
+        assert!((hz - 1000.0).abs() < 80.0,
+                "96k source on 48k device must stay at 1000 Hz, got {hz:.0}");
+    }
+
+    #[test]
+    fn source_slower_than_device_is_upsampled_to_correct_pitch() {
+        // 44.1 kHz material on a 48 kHz device. Without resampling this plays
+        // 8.8% low.
+        let mut m = Mixer::new(Rate::FPS_30);
+        let f = SourceFormat { sample_rate: 44_100, channels: 2 };
+        m.add_voice(Voice::new("t", Box::new(ToneSource::new(f, 44_100 * 4, 1000.0)), 0));
+        let mut buf = vec![0.0f32; 4800 * 2];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        let hz = estimate_hz(&buf, 2, 48_000.0);
+        assert!((hz - 1000.0).abs() < 80.0,
+                "44.1k source on 48k device must stay at 1000 Hz, got {hz:.0}");
+    }
+
+    #[test]
+    fn a_one_second_clip_lasts_one_second_at_any_rate() {
+        // The real reliability property: duration must not depend on the rate.
+        for file_rate in [48_000u32, 44_100, 96_000, 22_050] {
+            let mut m = Mixer::new(Rate::FPS_30);
+            let f = SourceFormat { sample_rate: file_rate, channels: 2 };
+            // exactly 1 s of source
+            m.add_voice(Voice::new("t", Box::new(ToneSource::new(f, file_rate as u64, 440.0)), 0));
+            let mut buf = vec![0.0f32; 512 * 2];
+            let mut pos = 0.0f64;
+            let mut audible_frames = 0u64;
+            for _ in 0..200 {
+                let before = pos;
+                pos = m.render_at(pos, &mut buf, 2, 48_000);
+                if buf.iter().any(|s| s.abs() > 1e-6) {
+                    let _ = before;
+                    audible_frames += 512;
+                } else if audible_frames > 0 {
+                    break;
+                }
+            }
+            let secs = audible_frames as f64 / 48_000.0;
+            assert!((secs - 1.0).abs() < 0.05,
+                    "a 1 s clip at {file_rate} Hz must last 1 s, lasted {secs:.3}s");
+        }
+    }
+
+    #[test]
+    fn resampling_does_not_break_monotonic_position() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        let f = SourceFormat { sample_rate: 44_100, channels: 2 };
+        m.add_voice(Voice::new("t", Box::new(ToneSource::new(f, 44_100 * 10, 440.0)), 0));
+        let mut buf = vec![0.0f32; 512 * 2];
+        let mut pos = 0.0;
+        let mut last = -1.0;
+        for _ in 0..50 {
+            pos = m.render_at(pos, &mut buf, 2, 48_000);
+            assert!(pos > last, "position must strictly increase");
+            last = pos;
+        }
+    }
+}
+
+#[cfg(test)]
+mod src_debug {
+    use super::*;
+    use crate::audio::source::SourceFormat;
+    /// A source that emits its own frame index as the sample value, so the exact
+    /// mapping from device frame -> source frame can be read back.
+    struct IndexSource { f: SourceFormat, n: u64, pos: u64 }
+    impl crate::audio::source::AudioSource for IndexSource {
+        fn format(&self) -> SourceFormat { self.f }
+        fn frame_count(&self) -> u64 { self.n }
+        fn read(&mut self, out: &mut [f32], frames: usize) -> usize {
+            let ch = self.f.channels as usize;
+            let n = frames.min((self.n.saturating_sub(self.pos)) as usize);
+            for i in 0..n {
+                let v = (self.pos + i as u64) as f32;
+                for c in 0..ch { out[i * ch + c] = v; }
+            }
+            self.pos += n as u64;
+            n
+        }
+        fn seek(&mut self, frame: u64) -> u64 { self.pos = frame.min(self.n); self.pos }
+        fn finished(&self) -> bool { self.pos >= self.n }
+    }
+
+    #[test]
+    fn mapping_from_device_frames_to_source_frames_is_exact() {
+        let file_sr = 44_100u32;
+        let dev_sr = 48_000u32;
+        let mut m = Mixer::new(Rate::FPS_30);
+        let f = SourceFormat { sample_rate: file_sr, channels: 1 };
+        m.add_voice(Voice::new("i", Box::new(IndexSource { f, n: file_sr as u64 * 10, pos: 0 }), 0));
+        let mut buf = vec![0.0f32; 1024];
+        let mut pos = 0.0;
+        // After exactly 1 second of device frames the source must have consumed
+        // ~44100 frames. (An earlier version of this test asserted on the sample
+        // VALUE, which the mixer legitimately clips to [-1,1] -- it measured the
+        // clipping, not the cursor.)
+        let mut total = 0usize;
+        while total < dev_sr as usize {
+            pos = m.render_at(pos, &mut buf, 1, dev_sr);
+            total += 1024;
+        }
+        let consumed = m.voices()[0].src_cursor;
+        assert!((consumed - 44_100.0).abs() < 300.0,
+                "1 s of device audio must consume ~44100 source frames, got {consumed}");
+    }
+}

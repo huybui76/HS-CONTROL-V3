@@ -13,6 +13,14 @@ name = "audio_device"
 path = "src/bin/audio_device.rs"
 
 [[bin]]
+name = "src_dump"
+path = "src/bin/src_dump.rs"
+
+[[bin]]
+name = "src_real"
+path = "src/bin/src_real.rs"
+
+[[bin]]
 name = "audio_sync"
 path = "src/bin/audio_sync.rs"
 
