@@ -126,3 +126,29 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   color:var(--fg);border-radius:4px;padding:3px 6px}
 .projbar .df{color:var(--amber);font-size:10px;font-weight:700;letter-spacing:.5px}
 .projbar .perr{color:var(--red);font-size:10px;margin-left:6px}
+/* mini show-control window */
+.mini{display:flex;flex-direction:column;height:100vh;background:#0d1117;
+      padding:8px 10px;gap:6px;user-select:none}
+.mini-head{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--dim)}
+.mini-title{font-weight:600;color:var(--fg)}
+.mini-head button{width:22px;height:20px;border:1px solid var(--line);background:#1c2128;
+  color:var(--dim);border-radius:4px;cursor:pointer;font-size:11px;line-height:1}
+.mini-head button.on{color:var(--amber);border-color:var(--amber)}
+.mini-tc{font:600 40px ui-monospace;color:var(--green);text-align:center;
+         font-variant-numeric:tabular-nums;letter-spacing:1px;line-height:1.1}
+.mini-state{text-align:center;font-size:10px;letter-spacing:2px;color:var(--dim);
+            text-transform:uppercase}
+.mini-cues{display:flex;gap:6px;font-size:10px}
+.mini-cue{flex:1;background:#11161d;border:1px solid var(--line);border-radius:5px;
+          padding:4px 6px;cursor:pointer;min-width:0}
+.mini-cue .lbl{display:block;color:var(--dim);font-size:8px;letter-spacing:1px}
+.mini-cue .val{display:block;color:var(--fg);overflow:hidden;text-overflow:ellipsis;
+               white-space:nowrap;font-size:11px}
+.mini-cue.next .val{color:var(--green)}
+.mini-cue.rem{cursor:default}
+.mini-transport{display:flex;gap:6px;margin-top:auto}
+.mini-transport button{flex:1;height:38px;border:1px solid var(--line);background:#1c2128;
+  color:var(--fg);border-radius:6px;cursor:pointer;font-size:14px}
+.mini-transport button:hover{border-color:var(--blue)}
+.mini-transport button.active{border-color:var(--green);color:var(--green)}
+.mini-err{color:var(--red);font-size:10px}

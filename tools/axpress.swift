@@ -13,7 +13,10 @@ let a = CommandLine.arguments
 guard a.count >= 3, let pid = pid_t(a[1]) else { print("usage: axpress <pid> <titleMatch>"); exit(2) }
 let want = a[2].lowercased()
 let app = AXUIElementCreateApplication(pid)
-guard let ws = attr(app, kAXWindowsAttribute) as? [AXUIElement], let w = ws.first else { print("no window"); exit(1) }
+guard let ws = attr(app, kAXWindowsAttribute) as? [AXUIElement] else { print("no windows"); exit(1) }
+// optional 4th arg: window title substring (defaults to the first window)
+let winWant = a.count >= 4 ? a[3].lowercased() : ""
+let w = ws.first(where: { winWant.isEmpty || str($0, kAXTitleAttribute).lowercased().contains(winWant) }) ?? ws[0]
 
 var found: AXUIElement?
 func walk(_ el: AXUIElement, _ d: Int) {

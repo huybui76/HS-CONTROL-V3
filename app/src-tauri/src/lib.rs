@@ -411,6 +411,50 @@ fn available_rates() -> serde_json::Value {
     serde_json::json!(rows)
 }
 
+/// Open (or focus) the mini show-control window.
+///
+/// It is a second *view* onto the same `AppState`: there is exactly one
+/// PlaybackEngine and one clock, so the two windows can never disagree about the
+/// show position. Creating a separate engine here would be the classic bug.
+#[tauri::command]
+fn mini_toggle(app: tauri::AppHandle, show: Option<bool>) -> bool {
+    use tauri::Manager;
+    let existing = app.get_webview_window("mini");
+    if let Some(w) = existing {
+        let want = show.unwrap_or(false);
+        if want {
+            let _ = w.show();
+            let _ = w.set_focus();
+        } else {
+            let _ = w.hide();
+        }
+        return want;
+    }
+    if show == Some(false) { return false; }
+    let url = tauri::WebviewUrl::App("mini.html".into());
+    let built = tauri::WebviewWindowBuilder::new(&app, "mini", url)
+        .title("Show Control · Mini")
+        .inner_size(520.0, 300.0)
+        .min_inner_size(420.0, 240.0)
+        .always_on_top(true)
+        .resizable(true)
+        .devtools(true)
+        .build();
+    match built {
+        Ok(w) => { let _ = w.set_focus(); true }
+        Err(e) => { eprintln!("[mini] build failed: {e}"); false }
+    }
+}
+
+/// Pin/unpin the mini window (always-on-top), matching the reference's pin.
+#[tauri::command]
+fn mini_set_pinned(app: tauri::AppHandle, pinned: bool) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("mini") {
+        let _ = w.set_always_on_top(pinned);
+    }
+}
+
 /// Quit after the frontend has run its unsaved-changes guard.
 /// Quit after the frontend has run its unsaved-changes guard.
 ///
@@ -897,7 +941,7 @@ pub fn run() {
             transport_seek, transport_nudge, set_output_mode,
             add_cue, remove_cue, move_cue, move_cue_to_frame, set_cue_field,
             save_project, load_project, diagnostics,
-            quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
+            mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,

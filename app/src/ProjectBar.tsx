@@ -128,6 +128,8 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
       <button onClick={doOpen} data-testid="proj-open">Open…</button>
       <button onClick={() => doSave(false)} data-testid="proj-save">Save</button>
       <span className="sep" />
+      <button data-testid="mini-toggle" title="open the mini show-control window"
+              onClick={async () => { if (api.isTauri) await api.miniToggle(true); }}>MINI</button>
       <button data-testid="undo" disabled={!hist.undo}
               title={`Undo (${hist.depth})`}
               onClick={async () => { if (api.isTauri) { await api.undo(); onChanged(); await refresh(); } }}>↶</button>

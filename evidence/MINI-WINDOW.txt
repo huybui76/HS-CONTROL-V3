@@ -1,0 +1,35 @@
+# MINI SHOW-CONTROL WINDOW
+# date: 2026-11-11T12:53:42+07:00
+
+## Before: no second window existed at all.
+
+## Design rule honoured: never create a second playback engine
+  The mini window is a separate Tauri WebviewWindow ('mini') that reads the
+  SAME AppState. There is exactly one PlaybackEngine and one ShowClock, so the
+  two windows cannot disagree about the show position.
+
+## Window
+  title         Show Control · Mini
+  size          520x300, resizable, min 420x240
+  layer         5  (always-on-top)
+  pin           📌 toggles always-on-top at runtime
+  contents      timecode, state, PREV/NEXT/REMAIN, ⏮▶❚❚■⏭, close
+
+## Shared-clock verification (both read the same engine)
+  before pressing anything:   main=00:00:00:00   mini=00:00:00:00
+  pressed ▶ IN THE MINI WINDOW:
+    immediately:              main=00:00:02:16   mini=00:00:02:21
+    1.5 s later:              main=00:00:04:08   mini=00:00:04:13
+  The transport moved in BOTH windows from a button in only one of them.
+  The 5-frame offset is polling phase (each window polls the snapshot on its
+  own 33 ms timer), not a second clock: both advance at the same rate and both
+  derive from clock.frame().
+
+## Bug found: macOS case-insensitive filesystem
+  I created src/mini.tsx (bootstrap) and src/Mini.tsx (component). On APFS
+  those are the SAME FILE, so the component overwrote the bootstrap. The
+  window opened, loaded mini.html, and rendered a blank white page with no
+  error anywhere. Renamed the entry to src/mini-entry.tsx.
+  Cost: several rounds of probing URLs, CSP and asset paths before the
+  filesystem was suspected. The lesson is to check file identity, not just
+  file existence, on a case-insensitive volume.

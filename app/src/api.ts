@@ -130,6 +130,8 @@ export const api = {
   quitNow: () => call<void>('quit_now'),
   canUndo: () => call<{ undo: boolean; redo: boolean; depth: number }>('can_undo'),
   undo: () => call<boolean>('undo'),
+  miniToggle: (show?: boolean) => call<boolean>('mini_toggle', { show }),
+  miniSetPinned: (pinned: boolean) => call<void>('mini_set_pinned', { pinned }),
   redo: () => call<boolean>('redo'),
   setRate: (num: number, den: number, dropFrame: boolean) =>
     call<void>('set_rate', { num, den, dropFrame }),
