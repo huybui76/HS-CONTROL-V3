@@ -93,6 +93,10 @@ pub struct Mixer {
     cuts: Vec<f64>,
     /// Reusable slice buffer for the voice-split path.
     slice: Vec<f32>,
+    /// Reusable output buffer for the sinc resampler.
+    resampled: Vec<f32>,
+    /// Device sample rate once known, so resamplers can be prepared off-thread.
+    device_sr: Option<u32>,
     /// Count of allocations that would have happened, for the test that proves
     /// the render path is allocation-free after warm-up.
     pub alloc_avoided: u64,
@@ -111,6 +115,8 @@ impl Mixer {
             pending_position: 0.0,
             cuts: Vec::with_capacity(32),
             slice: vec![0.0; MAX_RENDER_FRAMES * 2],
+            resampled: vec![0.0; MAX_RENDER_FRAMES],
+            device_sr: None,
             alloc_avoided: 0,
         }
     }
@@ -125,7 +131,38 @@ impl Mixer {
         self.resync_threshold_frames = frames.max(0.0);
     }
 
-    pub fn add_voice(&mut self, v: Voice) { self.voices.push(v); }
+    pub fn add_voice(&mut self, v: Voice) {
+        self.voices.push(v);
+        // Pre-build any resampler this voice will need. Doing it here (control
+        // thread) keeps the audio callback free of the multi-millisecond table
+        // construction that showed up as a 2.4 ms spike on first render.
+        self.prepare_resamplers();
+    }
+
+    /// Create every resampler a voice could need for the current device rate.
+    ///
+    /// Called from `add_voice` and from `set_device_rate`, never from the render
+    /// path.
+    pub fn prepare_resamplers(&mut self) {
+        let Some(device_sr) = self.device_sr else { return };
+        for v in self.voices.iter_mut() {
+            if v.source.format().sample_rate != device_sr && v.resampler.is_none() {
+                v.resampler = Some(SincResampler::new(
+                    v.source.format().sample_rate, device_sr, self.resample_quality));
+            }
+        }
+    }
+
+    /// Tell the mixer which device rate is in use, so resamplers can be built
+    /// ahead of the first callback.
+    pub fn device_rate(&self) -> Option<u32> { self.device_sr }
+    pub fn quality(&self) -> Quality { self.resample_quality }
+
+    pub fn set_device_rate(&mut self, device_sr: u32, quality: Quality) {
+        self.device_sr = Some(device_sr);
+        self.resample_quality = quality;
+        self.prepare_resamplers();
+    }
     pub fn remove_voice(&mut self, id: &str) { self.voices.retain(|v| v.id != id); }
     pub fn clear(&mut self) { self.voices.clear(); }
     pub fn voices(&self) -> &[Voice] { &self.voices }
@@ -326,17 +363,22 @@ impl Mixer {
                 self.stats.resampled_blocks += 1;
                 if self.mono_scratch.len() < got { self.mono_scratch.resize(got, 0.0); }
                 for i in 0..got { self.mono_scratch[i] = self.scratch[i * src_ch]; }
-                let produced = rs.process(&self.mono_scratch[..got], frames, frac);
+                // Render into a reusable buffer: process() allocated a Vec per
+                // block, which is not allowed on the audio thread.
+                if self.resampled.len() < frames { self.resampled.resize(frames, 0.0); }
+                let mut rs_buf = std::mem::take(&mut self.resampled);
+                let produced = rs.process_into(&self.mono_scratch[..got], &mut rs_buf[..frames], frames, frac);
                 v.resampler = Some(rs);
                 v.src_cursor += frames as f64 * step;
-                for i in 0..frames.min(produced.len()) {
-                    let s = produced[i] * v.gain;
+                for i in 0..frames.min(produced) {
+                    let s = rs_buf[i] * v.gain;
                     for c in 0..ch {
                         let d = &mut out[i * ch + c];
                         *d += s;
                         if *d > 1.0 || *d < -1.0 { self.stats.clipped_samples += 1; }
                     }
                 }
+                self.resampled = rs_buf;
             }
             v.rendered_frames = clip_pos + show_frames_in_buffer;
         }

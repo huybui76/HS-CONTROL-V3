@@ -140,7 +140,15 @@ impl MixerHandle for SharedMixer {
         // If the lock is contended we output silence for this block and let the
         // mixer's position logic absorb it on the next one.
         match self.inner.try_lock() {
-            Ok(mut m) => m.render_at(show_frame, out, channels, sample_rate),
+            Ok(mut m) => {
+                // Record the device rate the first time we see it, so voices added
+                // LATER can prebuild their resampler off the audio thread.
+                if m.device_rate() != Some(sample_rate) {
+                    let q = m.quality();
+                    m.set_device_rate(sample_rate, q);
+                }
+                m.render_at(show_frame, out, channels, sample_rate)
+            }
             Err(_) => {
                 for s in out.iter_mut() { *s = 0.0; }
                 show_frame

@@ -54,7 +54,15 @@ pub struct SincResampler {
 }
 
 impl SincResampler {
+    /// Build the table eagerly. The table depends only on the rates and quality,
+    /// so there is no reason to defer it to the audio thread.
     pub fn new(src_rate: u32, dst_rate: u32, q: Quality) -> Self {
+        let mut r = Self::new_lazy(src_rate, dst_rate, q);
+        r.ensure_table();
+        r
+    }
+
+    fn new_lazy(src_rate: u32, dst_rate: u32, q: Quality) -> Self {
         let src = src_rate.max(1) as f64;
         let dst = dst_rate.max(1) as f64;
         let step = src / dst;
@@ -118,12 +126,13 @@ impl SincResampler {
         self.table = t;
     }
 
-    pub fn process(&mut self, input: &[f32], out_len: usize, phase: f64) -> Vec<f32> {
-        self.ensure_table();
-        let mut out = Vec::with_capacity(out_len);
+    /// Render into a caller-owned buffer. Allocation-free once warm.
+    pub fn process_into(&mut self, input: &[f32], out: &mut [f32], out_len: usize, phase: f64) -> usize {
+        if self.table.is_empty() { self.ensure_table(); }
+        let n = out_len.min(out.len());
         let half = self.zc as isize;
         let taps = self.zc * 2 + 1;
-        for i in 0..out_len {
+        for i in 0..n {
             let center = phase + i as f64 * self.step;
             let base = center.floor() as isize;
             let frac = center - base as f64;
@@ -137,8 +146,16 @@ impl SincResampler {
                 if idx < 0 || idx >= input.len() as isize { continue; }
                 acc += input[idx as usize] * h;
             }
-            out.push(acc);
+            out[i] = acc;
         }
+        n
+    }
+
+    /// Allocating wrapper retained for tests and offline callers.
+    pub fn process(&mut self, input: &[f32], out_len: usize, phase: f64) -> Vec<f32> {
+        let mut out = vec![0.0f32; out_len];
+        let n = self.process_into(input, &mut out, out_len, phase);
+        out.truncate(n);
         out
     }
 
