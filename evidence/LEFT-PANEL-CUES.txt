@@ -1,4 +1,4 @@
-# +#{PHASE_LEFT_PANEL_CUES}
+# PHASE — LEFT PANEL CUES
 
 ## Yêu cầu
   1. Thêm nút + Bài trong mục Bài
