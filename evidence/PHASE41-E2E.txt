@@ -1,0 +1,26 @@
+  [PASS] trim left: position                            360
+  [PASS] trim left: duration                            90
+  [PASS] trim left: source-in +2.000 s                  2.0000
+  [PASS] trim right: duration                           60
+  [PASS] trim right: source-in unchanged                
+  [PASS] cue clip refuses trim                          
+  [PASS] paste: two new clips                           2
+  [PASS] paste: relative spacing kept                   240
+  [PASS] paste: fresh ids                               ["clip-4", "clip-5"]
+  [PASS] paste: media reference preserved               
+  [PASS] paste: source-in preserved                     2.0000
+  [PASS] move: position                                 2400
+  [PASS] move: duration kept                            90
+  [PASS] duplicate: lands after the original            450
+  [PASS] cut: removed                                   
+  [PASS] save/reload: document identical                
+  [PASS] save/reload: clip count                        5
+  [PASS] save/reload: source-in preserved               2.0000
+  [PASS] save/reload: media intact                      
+  [PASS] save/reload: cue clip still an event           
+  [PASS] undo: document restored byte-for-byte          
+  [PASS] redo: edit reapplied                           
+  [PASS] no duplicate clip ids                          5 clips
+
+RESULT: PASS
+(0 failure(s))
