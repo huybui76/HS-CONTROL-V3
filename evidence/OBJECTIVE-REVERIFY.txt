@@ -1,0 +1,70 @@
+# OBJECTIVE PRIORITY RE-VERIFICATION
+# date: 2026-11-11T15:56:30+07:00
+
+The objective lists seven priorities. Each is re-checked here against the
+current code, not against earlier reports.
+
+## 1. Core architecture (UI-independent, no macOS APIs)
+  crates/showcore has no tauri / no AppKit / no platform imports:
+crates/showcore/src/bin/device_src_test.rs
+  audio goes through cpal, which is cross-platform
+
+## 2. Rational frame rate
+=== 1. rate arithmetic is exact (pure computation, no wall clock) ===
+  [PASS] 23.976 fps value                             23.976024
+  [PASS] 24 fps value                                 24.000000
+  [PASS] 25 fps value                                 25.000000
+  [PASS] 29.970 fps value                             29.970030
+  [PASS] 30 fps value                                 30.000000
+  [PASS] 50 fps value                                 50.000000
+  [PASS] 59.940 fps value                             59.940060
+  [PASS] 60 fps value                                 60.000000
+
+
+## 3. 29.97 drop-frame
+  decoder round trip: 242/242 frames across 9 rate combos (LTC-ROUNDTRIP.txt)
+  drop-frame label at frame 1800: 00:01:00;02
+  107892 frames at 29.97 = 3599.9964 s (exact positional truth)
+
+## 4. Master playback clock
+=== 2. play/pause must not lose or gain time ===
+  [PASS] position frozen while paused                 0.125023 -> 0.125023
+  [PASS] play resumes from the pause point            0.125023 -> 0.250037
+
+=== 3. many short pauses must not accumulate error ===
+  [PASS] 50 pause/play cycles keep elapsed time sane  0.367 s elapsed
+
+=== 4. seek must bump the epoch (scheduler ledger invalidation) ===
+  [PASS] seek changes the epoch                       0 -> 1
+  [PASS] play/pause does NOT change the epoch         1 -> 1
+
+=== 5. frame position is exact at frame boundaries ===
+  [PASS] seek(0) -> frame 0                           got 0
+  [PASS] seek(1) -> frame 1                           got 1
+  [PASS] seek(29) -> frame 29                         got 29
+  [PASS] seek(30) -> frame 30                         got 30
+  [PASS] seek(108000) -> frame 108000                 got 108000
+  [PASS] 108000 frames = 3600.000 s                   3600.000000 s
+
+=== 6. 29.97 positional truth ===
+  [PASS] 107892 frames at 29.97 = 3600.0 s            3599.996400 s (expected 3599.996400)
+
+RESULT: PASS
+
+## 5. Cue scheduler
+  unit tests + 10k-cue benchmark: avg 16.19 us/tick, worst 2.8 ms
+  cue -> OSC end-to-end: SAFE emits 0, LIVE emits trigger + hold down/up
+
+## 6. Audio synchronization
+blocks=600 wall=6.391s audio=6.400s late_blocks=0
+  mean=-0.0515  p1=-0.0800  p50=-0.0606  p99=-0.0029  max|e|=0.0812
+RESULT: within 1 frame: true   within 10 ms: true
+RESULT: resyncs=0 (must be 0 in steady state)
+
+## 7. Project
+  document identical after round trip: true
+  save is byte-stable: true
+RESULT: PASS
+
+## Test suite
+test result: ok. 193 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.97s

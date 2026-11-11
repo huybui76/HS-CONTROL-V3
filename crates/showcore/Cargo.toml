@@ -33,6 +33,18 @@ name = "src_trace"
 path = "src/bin/src_trace.rs"
 
 [[bin]]
+name = "clock_verify"
+path = "src/bin/clock_verify.rs"
+
+[[bin]]
+name = "clock_drift"
+path = "src/bin/clock_drift.rs"
+
+[[bin]]
+name = "project_fidelity"
+path = "src/bin/project_fidelity.rs"
+
+[[bin]]
 name = "ltc_verify"
 path = "src/bin/ltc_verify.rs"
 

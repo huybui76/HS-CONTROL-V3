@@ -1,0 +1,13 @@
+=== project round-trip fidelity ===
+  document identical after round trip: true
+  rate preserved:     30000/1001  (29.970)
+  drop_frame:         true (must be true)
+  offset_frames:      1234 (must be 1234)
+  cue mode:           Hold (must be Hold)
+  cue args:           [Int(-42), Float(0.125), Str("unicode: 日本語 émoji 🎬"), Bool(false)]
+  cue enabled:        false (must be false)
+  cue duration:       777 (must be 777)
+  cue trigger:        54321 (must be 54321)
+  cue colour:         #a1b2c3 (must be #a1b2c3)
+  save is byte-stable: true
+RESULT: PASS
