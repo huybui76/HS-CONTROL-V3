@@ -1,0 +1,36 @@
+# PHASE 41/42 — BUG FOUND: stale canvas after cue deletion
+# date: 2026-11-11T20:01:56+07:00
+
+## How it surfaced
+  Taking a screenshot of the running app to locate the timeline showed an
+  inconsistency no test had reported: the HUD read '1 cue' while the canvas
+  drew SIX cue bars labelled Cue 1..Cue 6, and the accessibility tree contained
+  only 'Cue 1'.
+
+## Root cause
+  Timeline.draw() read the cue list through a ref (sorted.current) that was
+  filled by a SEPARATE effect. The draw effect's dependency array was
+      [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf]
+  - it did not include  or . So when the cue list changed, draw()
+  was never rebuilt, and the canvas kept whatever was last painted until an
+  unrelated input (zoom, scroll, playhead) happened to trigger a redraw.
+
+  Deleting cues therefore left their bars on screen. The model was correct the
+  whole time; only the picture was stale.
+
+## Fix
+  - the sorted view is now a useMemo over 
+  - the draw effect depends on  and 
+
+## Verified in the running app
+  add 6 cues      HUD 6, canvas 6
+  undo x3         HUD 3, canvas 3   <- before the fix this showed 6 bars
+  screenshot after the undo: exactly three bars, Cue 1, Cue 2, Cue 3, on the
+  three lanes, matching the HUD count.
+
+## Why no test caught it
+  The frontend tests cover pure logic (timecode, pointer decisions). Nothing
+  renders the canvas, so a stale-draw bug had no way to fail a test. It was
+  found by looking at the application, which is exactly what the instruction
+  'do not claim functionality is complete based on screenshots' is meant to
+  complement, not replace.

@@ -1,6 +1,6 @@
 // Canvas timeline. The Phase 2 benchmark proved DOM-per-cue cannot scale; this
 // keeps a single canvas with binary-search culling and draws only what is visible.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Cue } from './api';
 import {
   audioRect as twAudioRect, dragFrame as twDragFrame,
@@ -58,10 +58,15 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
   const TRIM_PX = 6;   // hit zone width at each clip edge, in pixels
   const [stats, setStats] = useState({ peakFetches: 0, lastDrawMs: 0, maxMs: 0, zoomEvents: 0, draws: 0, fps: 0 });
 
+  // Sorted view for hit-testing. Kept in a ref so pointer handlers can read it
+  // without re-subscribing, but the DRAW effect below depends on `cues` directly:
+  // relying on this ref alone meant the canvas was never invalidated when the cue
+  // list changed, and deleted cues stayed drawn until an unrelated redraw.
   const sorted = useRef<Cue[]>([]);
-  useEffect(() => {
-    sorted.current = [...cues].sort((a, b) => a.trigger_frame - b.trigger_frame);
-  }, [cues]);
+  sorted.current = useMemo(
+    () => [...cues].sort((a, b) => a.trigger_frame - b.trigger_frame),
+    [cues],
+  );
 
   useEffect(() => {
     const el = cv.current;
@@ -211,7 +216,7 @@ export default function Timeline({ cues, audio = [], frame, fps, selected, onSel
       if (d.frames.length > 240) d.frames.shift();
     }
     d.lastAt = now;
-  }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf]);
+  }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf, cues, audio]);
 
   useEffect(() => { draw(); }, [draw]);
 
