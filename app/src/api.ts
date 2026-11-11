@@ -32,6 +32,16 @@ export interface OscInEvent { t: number; address: string; args: string[]; }
 export interface OscBinding { address: string; action: string; trigger: string; enabled: boolean; }
 export interface RemoteAction { t: number; action: string; }
 
+export interface ProjectStatus {
+  package: string | null;
+  dirty: boolean;
+  name: string;
+  cue_count: number;
+  media_count: number;
+  rate: string;
+  drop_frame: boolean;
+}
+
 export interface Snapshot {
   frame: number; state: 'stopped' | 'playing' | 'paused';
   epoch: number; timecode: string; rate: string;
@@ -102,6 +112,11 @@ export const api = {
   audioAddClip: (clipId: string) => call<void>('audio_add_clip', { clipId }),
   audioStop: () => call<void>('audio_stop'),
   audioLevel: () => call<AudioDiag>('audio_level'),
+  projectStatus: () => call<ProjectStatus>('project_status'),
+  newProject: (name: string) => call<void>('new_project', { name }),
+  autosaveNow: () => call<string | null>('autosave_now'),
+  recoveryAvailable: () => call<boolean>('recovery_available'),
+  recoverFromAutosave: () => call<void>('recover_from_autosave'),
   save: (path: string) => call<void>('save_project', { path }),
   load: (path: string) => call<void>('load_project', { path }),
 };

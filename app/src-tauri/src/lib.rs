@@ -79,6 +79,8 @@ pub struct Inner {
     pub package: Option<std::path::PathBuf>,
     /// Cached waveform pyramids for the UI, keyed by media id.
     pub pyramids: std::collections::HashMap<String, PeakPyramid>,
+    /// True when the project has unsaved edits.
+    pub dirty: bool,
     /// Present once audible playback has been started.
     pub audio_bridge: Option<showcore::audio::bridge::AudioBridge>,
     /// Shared mixer the device callback pulls from. Kept here so clips can be
@@ -250,6 +252,7 @@ fn add_cue(st: State<AppState>, frame: u64) -> Result<String, String> {
     c.args = vec![OscArg::Int(1)];
     c.mode = CueMode::Trigger;
     g.project.add_cue(c).map_err(|e| e.to_string())?;
+    g.dirty = true;
     // keep the engine's project view in sync
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
@@ -260,6 +263,7 @@ fn add_cue(st: State<AppState>, frame: u64) -> Result<String, String> {
 fn remove_cue(st: State<AppState>, id: String) {
     let mut g = st.lock();
     g.project.remove_cue(&id);
+    g.dirty = true;
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
 }
@@ -274,6 +278,7 @@ fn move_cue(st: State<AppState>, id: String, delta: i64) {
 fn move_cue_to_frame(st: State<AppState>, id: String, frame: u64) {
     let mut g = st.lock();
     if let Some(c) = g.project.cues.get_mut(&id) { c.trigger_frame = frame; }
+    g.dirty = true;
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
 }
@@ -302,15 +307,80 @@ fn set_cue_field(st: State<AppState>, id: String, field: String, value: serde_js
     }
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
+    g.dirty = true;
     Ok(())
 }
 
 #[tauri::command]
 fn save_project(st: State<AppState>, path: String) -> Result<(), String> {
+    let mut g = st.lock();
+    showcore::save_package(std::path::Path::new(&path), &g.project).map_err(|e| e.to_string())?;
+    g.dirty = false;
+    g.package = Some(std::path::PathBuf::from(&path));
+    // keep an autosave mirror alongside, so a crash still leaves a recoverable copy
+    let _ = showcore::persist::write_autosave(std::path::Path::new(&path), &g.project);
+    Ok(())
+}
+
+/// Project state for the UI: which file, and whether it has unsaved edits.
+#[tauri::command]
+fn project_status(st: State<AppState>) -> serde_json::Value {
     let g = st.lock();
-    showcore::save_package(std::path::Path::new(&path), &g.project)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    serde_json::json!({
+        "package": g.package.as_ref().map(|p| p.display().to_string()),
+        "dirty": g.dirty,
+        "name": g.project.name,
+        "cue_count": g.project.cues.len(),
+        "media_count": g.project.media.len(),
+        "rate": format!("{}", g.project.rate),
+        "drop_frame": g.project.drop_frame,
+    })
+}
+
+/// New empty project. Refuses silently-nothing: the caller must have checked dirty.
+#[tauri::command]
+fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
+    let mut g = st.lock();
+    let mut p = Project::new(if name.is_empty() { "Untitled".to_string() } else { name });
+    if let Some(o) = p.osc_outputs.first_mut() { o.enabled = true; }
+    g.project = p;
+    let snapshot = g.project.clone();
+    g.engine.replace_project(snapshot);
+    g.engine.stop();
+    g.package = None;
+    g.dirty = false;
+    g.pyramids.clear();
+    g.next_id = 0;
+    Ok(())
+}
+
+/// Autosave the current session without touching the user's document.
+#[tauri::command]
+fn autosave_now(st: State<AppState>) -> Result<Option<String>, String> {
+    let g = st.lock();
+    let Some(pkg) = g.package.clone() else { return Ok(None) };
+    let p = showcore::persist::write_autosave(&pkg, &g.project).map_err(|e| e.to_string())?;
+    Ok(Some(p.display().to_string()))
+}
+
+/// Is there an autosave newer than the saved document? (recovery prompt)
+#[tauri::command]
+fn recovery_available(st: State<AppState>) -> bool {
+    let g = st.lock();
+    g.package.as_ref().map(|p| showcore::persist::autosave_is_newer(p)).unwrap_or(false)
+}
+
+/// Recover from the autosave mirror.
+#[tauri::command]
+fn recover_from_autosave(st: State<AppState>) -> Result<(), String> {
+    let pkg = { let g = st.lock(); g.package.clone() }.ok_or("no package")?;
+    let l = showcore::persist::recover_autosave(&pkg).map_err(|e| e.to_string())?;
+    let mut g = st.lock();
+    g.project = l.project;
+    let snapshot = g.project.clone();
+    g.engine.replace_project(snapshot);
+    g.dirty = true;
+    Ok(())
 }
 
 #[tauri::command]
@@ -654,7 +724,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {
@@ -671,6 +741,7 @@ pub fn run() {
             transport_seek, transport_nudge, set_output_mode,
             add_cue, remove_cue, move_cue, move_cue_to_frame, set_cue_field,
             save_project, load_project, diagnostics,
+            project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,

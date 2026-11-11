@@ -3,6 +3,7 @@ import { api, makeMock, type Cue, type Snapshot } from './api';
 import Timeline, { type AudioClip } from './Timeline';
 import MediaLibrary from './MediaLibrary';
 import OscPanel from './OscPanel';
+import ProjectBar from './ProjectBar';
 
 const FPS = 30;
 
@@ -191,6 +192,8 @@ export default function App() {
         <div className="field">SAFE-DROP <b data-testid="dropped">{snap.dropped_safe}</b></div>
         <div className="field">HELD <b data-testid="held">{snap.held}</b></div>
       </div>
+
+      <ProjectBar onChanged={() => setStatus('project changed')} />
 
       <nav className="transport">
         <button onClick={() => nudge(-5)} title="-5 s">«</button>

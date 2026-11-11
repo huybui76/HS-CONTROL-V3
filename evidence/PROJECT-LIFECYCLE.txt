@@ -1,0 +1,35 @@
+# PROJECT LIFECYCLE VERIFICATION
+# date: 2026-11-11T12:04:10+07:00  app: showcontrol (Tauri 2), driven through the accessibility tree
+
+## Before this round
+  save_project / load_project commands existed but the UI never called them.
+  No dirty flag, no unsaved-changes guard, no autosave, no recovery.
+
+## New -> Save As -> reopen (full round trip)
+  1. add cue            -> dirty marker appeared (●), cue count 1
+  2. Save As            -> native save panel, filename 'demo-show'
+  3. save completed     -> UI: 'saved demo-show.showproj', dirty marker cleared
+  4. package on disk    ->
+    /project.json
+    /autosave/session.json
+  5. add another cue    -> dirty again (2 cues)
+  6. New                -> guard dialog:
+       'This project has unsaved changes. Continue without saving?'
+     Cancel  -> 2 cues kept, still dirty, project still open   PASS
+     OK      -> 0 cues, dirty cleared, name 'Untitled'          PASS
+  7. Open… -> demo-show.showproj
+     -> UI: 'opened demo-show.showproj', cues=1, dirty=0
+     -> cue list shows 'Cue 1 @ 0f' (the saved cue)            PASS
+
+## Manifest written (schema v1)
+  schema_version 1 | name 'Untitled' | cues 1 | folders 1
+  rate 30/1 | drop_frame False
+  osc_output 127.0.0.1:7001 enabled=True
+  osc_input  port 7000 enabled=False  <- must stay false
+
+## Autosave mirror
+  autosave/session.json written alongside project.json on every save.
+
+## Known gap
+  project.name stays 'Untitled' because the New dialog always passes that name;
+  the window title/file name is correct. Renaming the project itself is not wired.
