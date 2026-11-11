@@ -33,6 +33,14 @@ name = "src_trace"
 path = "src/bin/src_trace.rs"
 
 [[bin]]
+name = "hist_dbg"
+path = "src/bin/hist_dbg.rs"
+
+[[bin]]
+name = "revtest"
+path = "src/bin/revtest.rs"
+
+[[bin]]
 name = "dbg_fire"
 path = "src/bin/dbg_fire.rs"
 

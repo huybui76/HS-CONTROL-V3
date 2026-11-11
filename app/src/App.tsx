@@ -44,10 +44,12 @@ export default function App() {
         setSnap((prev) => ({ ...prev, ...t }));
         // The cue list is refetched only when the document revision changed.
         if (t.revision !== cueRev.current) {
-          cueRev.current = t.revision;
           const c = await api.cues();
-          if (alive) setSnap((prev) => ({ ...prev, cues: c.cues,
-            active_folder: prev.active_folder, folders: prev.folders }));
+          if (!alive) return;
+          // commit the revision only after a successful fetch, otherwise a single
+          // failure would permanently stop the cue list from updating
+          cueRev.current = c.revision;
+          setSnap((prev) => ({ ...prev, cues: c.cues }));
         }
       } catch (e) { if (alive) setStatus(String(e)); }
     };
@@ -55,8 +57,16 @@ export default function App() {
     if (api.isTauri) {
       api.snapshot().then((s) => {
         if (!alive) return;
-        setSnap(s);
-        cueRev.current = -1;
+        setSnap((prev) => ({
+          ...prev,
+          // folders/media come from the full snapshot; the cue list is owned by
+          // the revision-driven refetch and must not be clobbered by a late
+          // startup response (that race froze the cue count in the release build)
+          active_folder: s.active_folder,
+          folders: s.folders,
+          cues: prev.cues.length ? prev.cues : s.cues,
+        }));
+        if (cueRev.current < 0) cueRev.current = -1;
       }).catch(() => {});
     }
     const id = setInterval(pull, 33);
@@ -72,10 +82,19 @@ export default function App() {
     setNextCue(upcoming[0] ?? null);
   }, [snap.frame, snap.cues]);
 
-  const act = useCallback(async (fn: () => Promise<unknown>, label: string) => {
-    try { await fn(); setStatus(label); }
-    catch (e) { setStatus(`${label} failed: ${e}`); }
+  const refreshCues = useCallback(async () => {
+    if (!api.isTauri) return;
+    try {
+      const c = await api.cues();
+      cueRev.current = c.revision;
+      setSnap((prev) => ({ ...prev, cues: c.cues }));
+    } catch { /* transport poll will retry */ }
   }, []);
+
+  const act = useCallback(async (fn: () => Promise<unknown>, label: string) => {
+    try { await fn(); setStatus(label); await refreshCues(); }
+    catch (e) { setStatus(`${label} failed: ${e}`); }
+  }, [refreshCues]);
 
   const play = () => act(async () => {
     if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'playing' })); return; }
@@ -185,7 +204,7 @@ export default function App() {
       else if (e.key === 'ArrowLeft') { e.preventDefault(); nudge(e.shiftKey ? -5 : -1); }
       else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        if (api.isTauri) { (e.shiftKey ? api.redo() : api.undo()).then(() => setStatus('history')); }
+        if (api.isTauri) { (e.shiftKey ? api.redo() : api.undo()).then(() => { setStatus('history'); refreshCues(); }); }
       }
       else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();

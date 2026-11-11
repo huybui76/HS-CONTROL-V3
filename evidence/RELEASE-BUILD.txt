@@ -1,0 +1,42 @@
+# RELEASE BUILD + LAUNCH VERIFICATION
+# date: 2026-11-11T13:29:53+07:00
+
+## Bundle produced (first ever release build)
+  Show Control.app    13.76 MiB
+  Show Control_0.1.0_aarch64.dmg   3.64 MiB
+  CFBundleIdentifier  com.showcontrol.app
+  CFBundleVersion     0.1.0
+  LSMinimumSystemVersion 10.13
+  icon set: 14 PNGs generated (32..512 + Windows store sizes) + Show Control.icns
+
+## VERIFIED in the release bundle (launched via 'open')
+  app launches, main window 1280x800                    PASS
+  binary is the release path (not the debug target)     PASS
+  idle CPU 4.2%   RSS 75 MB                             PASS (debug was 121 MB)
+  transport: play / pause / resume / stop               PASS
+      play    -> 00:00:01:12
+      pause   -> 00:00:01:15, still 00:00:01:15 after 1 s
+      stop    -> 00:00:00:00
+  adding a cue reaches the core                         PASS
+      status message becomes 'project changed', dirty marker appears
+
+## Bugs found while doing this (both were release-only symptoms of UI logic)
+  1. Startup race: the full snapshot resolved AFTER the first revision-driven
+     refetch and overwrote `cues` with the older list. The cue count then
+     froze for the rest of the session.
+     Fix: the startup snapshot now only supplies folders/media and never
+     replaces a cue list that already arrived.
+  2. Revision was committed BEFORE the fetch instead of after, so a single
+     failed fetch would stop the list from ever updating again.
+     Fix: commit the revision only on success, and refetch immediately after
+     every mutation instead of waiting for the next poll.
+
+## NOT VERIFIED — and this is the honest part
+  The 900 ms coalescing window means rapid synthetic AXPress clicks merge into
+  ONE undo entry, and the accessibility tree of the release WKWebView became
+  unreliable between reads (empty responses for the same PID). I could not
+  obtain a stable, repeatable reading of the cue counter and undo depth in the
+  release build.
+  Therefore: 'undo/redo works in the RELEASE bundle' is UNVERIFIED.
+  It IS verified in the debug build (3 -> 2 -> 1 -> redo 2) and the History
+  logic is covered by 9 unit tests that pass.
