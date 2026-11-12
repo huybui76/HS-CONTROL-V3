@@ -283,3 +283,58 @@ mod tests {
         std::fs::remove_dir_all(&pkg).ok();
     }
 }
+
+/// Whether the media file for this reference can still be found.
+///
+/// A missing file must be *reported*, never silently dropped: the project keeps
+/// the library entry and every audio appearance that uses it, so the operator can
+/// point at a replacement.
+pub fn is_missing(package: &Path, media: &MediaRef) -> bool {
+    resolve(package, media).is_none()
+}
+
+#[cfg(test)]
+mod missing_tests {
+    use super::*;
+
+    fn pkg(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hs-missing-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("media")).unwrap();
+        d
+    }
+
+    fn reference(rel: &str) -> MediaRef {
+        MediaRef {
+            id: "m1".into(), name: "Em.mp3".into(), relative_path: rel.into(),
+            original_path: None, sha256: None, duration_secs: 180.0, sample_rate: 44100,
+        }
+    }
+
+    #[test]
+    fn a_present_file_is_not_missing() {
+        let d = pkg("present");
+        std::fs::write(d.join("media/em.mp3"), b"x").unwrap();
+        assert!(!is_missing(&d, &reference("media/em.mp3")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_absent_file_is_missing_even_though_the_reference_survives() {
+        let d = pkg("absent");
+        assert!(is_missing(&d, &reference("media/em.mp3")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_original_path_is_only_a_fallback() {
+        let d = pkg("fallback");
+        let elsewhere = d.join("elsewhere.mp3");
+        std::fs::write(&elsewhere, b"x").unwrap();
+        let mut m = reference("media/em.mp3");
+        m.original_path = Some(elsewhere.display().to_string());
+        assert!(!is_missing(&d, &m),
+                "an original path that still resolves counts as present");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

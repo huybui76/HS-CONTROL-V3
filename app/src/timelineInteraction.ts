@@ -64,8 +64,11 @@ export function hitCue(
   const lane = laneOf(y);
   for (const c of cues) {
     if (laneOfCue(c) !== lane) continue;
+    // The hit box is the rectangle that was DRAWN: the appearance spans its whole
+    // duration. A narrower hit box would make the visible bar unclickable past a
+    // few pixels, and a 3-second cue is hundreds of pixels wide when zoomed in.
     const cx = xOf(c.trigger_frame, v);
-    const w = Math.min(14, Math.max(3, c.duration_frames * 0.25 * v.pxPerFrame));
+    const w = Math.max(3, c.duration_frames * v.pxPerFrame);
     if (x >= cx && x <= cx + w) return c;
   }
   return null;

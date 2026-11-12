@@ -29,6 +29,8 @@ export interface AudioClipDto {
 
 export interface MediaItem {
   id: string; name: string; duration_secs: number; sample_rate: number;
+  /** True when the file behind this library entry cannot be found on disk. */
+  missing?: boolean;
 }
 
 export interface AudioDiag {
@@ -188,6 +190,8 @@ export const api = {
     call<void>('set_cue_field', { id, field, value }),
   library: () => call<MediaItem[]>('library'),
   importMedia: (path: string) => call<MediaItem>('import_media', { path }),
+  relinkMedia: (mediaId: string, path: string) =>
+    call<MediaItem>('relink_media', { mediaId, path }),
   waveform: (mediaId: string, px: number) =>
     call<[number, number][]>('waveform', { mediaId, px }),
   placeAudio: (mediaId: string, track: string, startFrame: number) =>

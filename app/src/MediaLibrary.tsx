@@ -16,6 +16,7 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
   const [items, setItems] = useState<MediaItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [relinking, setRelinking] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   // Sort is a *view* concern: it never reorders the stored library.
@@ -114,6 +115,31 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
     if (api.isTauri && previewPlaying) await api.previewSpeed(s);
   };
 
+  /**
+   * Point a broken reference at a replacement file.
+   *
+   * Only the file changes: the media id stays, so every audio appearance keeps
+   * its position, trim and lane. That is the whole point of relinking rather than
+   * deleting and re-importing.
+   */
+  const relink = async (m: MediaItem) => {
+    if (!api.isTauri) return;
+    setRelinking(m.id);
+    setMsg('');
+    try {
+      const mod = await import('@tauri-apps/plugin-dialog');
+      const sel = await (mod.open as (o: unknown) => Promise<string | null>)({
+        multiple: false,
+        filters: [{ name: 'Audio', extensions: ['wav', 'mp3', 'aiff', 'aif', 'flac', 'm4a', 'aac', 'ogg'] }],
+      });
+      if (!sel) { setMsg('đã huỷ'); return; }
+      await api.relinkMedia(m.id, String(sel));
+      setMsg(`đã nối lại "${m.name}" — vị trí và trim giữ nguyên`);
+      await refresh();
+    } catch (e) { setMsg(`nối lại thất bại: ${e}`); }
+    finally { setRelinking(null); }
+  };
+
   const fmt = (name: string) => (name.split('.').pop() || '').toUpperCase();
   const mmss = (secs: number) => {
     const s = Math.max(0, Math.floor(secs));
@@ -180,7 +206,9 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
 
       <ul className="lc-songs">
         {visible.map((m, i) => (
-          <li key={m.id} className={`lc-song ${previewId === m.id ? 'on' : ''}`} data-testid="media-item">
+          <li key={m.id}
+              className={`lc-song ${previewId === m.id ? 'on' : ''} ${m.missing ? 'missing' : ''}`}
+              data-testid="media-item">
             <span className="lc-idx">{i + 1}.</span>
             <div className="lc-sinfo">
               <div className="lc-sname" title={m.name}>{m.name}</div>
@@ -189,12 +217,27 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
                 <span className="lc-len">
                   {mmss(m.duration_secs)} · {(m.sample_rate / 1000).toFixed(1)} kHz
                 </span>
+                {m.missing && (
+                  <span className="lc-missing" data-testid={`missing-${m.name}`}
+                        title="Không tìm thấy file — vị trí và trim vẫn được giữ">
+                    thiếu file
+                  </span>
+                )}
               </div>
             </div>
-            <button className="lc-ico" title="nghe thử"
-                    data-testid={`preview-${m.name}`}
-                    disabled={showPlaying}
-                    onClick={() => void togglePreview(m)}>▶</button>
+            {m.missing ? (
+              <button className="lc-relink" data-testid={`relink-${m.name}`}
+                      disabled={relinking === m.id}
+                      title="chọn file thay thế; giữ nguyên vị trí và trim"
+                      onClick={() => void relink(m)}>
+                {relinking === m.id ? '…' : 'Nối lại'}
+              </button>
+            ) : (
+              <button className="lc-ico" title="nghe thử"
+                      data-testid={`preview-${m.name}`}
+                      disabled={showPlaying}
+                      onClick={() => void togglePreview(m)}>▶</button>
+            )}
             <button className="lc-place" title={`đặt tại frame ${frame}`}
                     data-testid={`place-${m.name}`}
                     onClick={() => onPlace(m.id, Math.round(m.duration_secs * fps))}>+A1</button>

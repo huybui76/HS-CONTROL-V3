@@ -104,3 +104,33 @@ test('trim edges track scrolling', () => {
   const l = onPointerDown(r.x0, audioY, [clip], [], v, false, laneOfCue);
   assert.deepEqual(l, { kind: 'trim', id: 'clip-a', edge: 'left', additive: false });
 });
+
+// The canvas draws a cue appearance across its whole duration, so the hit box
+// must match that rectangle. Capping it at a few pixels (as an earlier build did
+// for instant cues) makes a long bar impossible to click anywhere but its start.
+test('a cue appearance is clickable across its whole drawn width', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  // 3 seconds at 30fps = 90 frames = 360 px wide.
+  const cue = { id: 'i1', trigger_frame: 0, duration_frames: 90 };
+  const y = RULER_H + 12;                    // middle of lane 0 (the cue's lane)
+  const x0 = HEADER_W + 1;
+  const act = onPointerDown(x0 + 300, y, [], [cue], v, false, () => 0);
+  assert.deepEqual(act, { kind: 'select', id: 'i1', additive: false });
+});
+
+test('clicking just past the end of a cue appearance hits nothing', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const cue = { id: 'i1', trigger_frame: 0, duration_frames: 90 };
+  const y = RULER_H + 12;
+  const endX = HEADER_W + 90 * 4;
+  const act = onPointerDown(endX + 40, y, [], [cue], v, false, () => 0);
+  assert.deepEqual(act, { kind: 'clear' });
+});
+
+test('a cue on another lane is not hit', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const cue = { id: 'i1', trigger_frame: 0, duration_frames: 90 };
+  const otherLaneY = RULER_H + 3 * 25 + 12;   // lane 3, not lane 0
+  const act = onPointerDown(HEADER_W + 60, otherLaneY, [], [cue], v, false, () => 0);
+  assert.deepEqual(act, { kind: 'clear' });
+});

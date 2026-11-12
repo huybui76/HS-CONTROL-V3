@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, makeMock, type Cue, type CueInstance, type Snapshot } from './api';
 import { formatTimecode, applyNudge } from './timecode';
+import { viewedFrame } from './uiFormat';
 import Timeline from './Timeline';
 import MediaLibraryUnused from './MediaLibrary';
 import OscPanel from './OscPanel';
@@ -9,6 +10,7 @@ import LeftColumn, { type LeftView } from './LeftColumn';
 import ProjectBar from './ProjectBar';
 import Inspector from './Inspector';
 import CueListDrawer from './CueListDrawer';
+import { useSidebarWidths, SIDEBAR_DEFAULT } from './useSidebarWidths';
 
 // Fallback only: the authoritative rate comes from the core snapshot.
 const DEFAULT_FPS = 30;
@@ -26,6 +28,7 @@ export default function App() {
   const [clipboardCount, setClipboardCount] = useState(0);
   const [leftView, setLeftView] = useState<LeftView>('bai');
   const [cueListsOpen, setCueListsOpen] = useState(false);
+  const { widths: sidebar, beginResize, reset: resetSidebar } = useSidebarWidths();
   const [machine] = useState(() =>
     typeof navigator !== 'undefined' ? (navigator.platform || 'macOS') : 'macOS');
   const fps = useMemo(() => {
@@ -38,6 +41,16 @@ export default function App() {
   const [peaks, setPeaks] = useState<Record<string, [number, number][]>>({});
   const peakFetched = useRef<Set<string>>(new Set());
   snapRef.current = snap;
+
+  /**
+   * The frame the timeline and PLAYHEAD readout display.
+   *
+   * `snap.frame` is the show clock. When the operator views a song that is not
+   * playing, that clock belongs to the other song, so using it would make the
+   * viewed playhead drift while the show runs and make a seek look like it moved
+   * the show. The viewed song therefore shows its own remembered position.
+   */
+  const viewFrame = viewedFrame(snap.frame, snap.active_folder, snap.playing_song, snap.playhead);
 
   const instances = snap.instances ?? [];
   const clips = snap.clips ?? [];
@@ -386,17 +399,17 @@ export default function App() {
 
   const nextCue = useMemo(() => {
     const up = [...songInstances]
-      .filter((i) => i.enabled && i.start_frame >= snap.frame)
+      .filter((i) => i.enabled && i.start_frame >= viewFrame)
       .sort((a, b) => a.start_frame - b.start_frame)[0];
     if (!up) return null;
     return { instance: up, cue: snap.cues.find((c) => c.id === up.cue_id) ?? null };
-  }, [songInstances, snap.cues, snap.frame]);
+  }, [songInstances, snap.cues, viewFrame]);
 
   const remaining = useMemo(() => {
     const last = songInstances.filter((i) => i.enabled)
       .reduce((m, i) => Math.max(m, i.start_frame + i.duration_frames), 0);
-    return Math.max(0, last - snap.frame);
-  }, [songInstances, snap.frame]);
+    return Math.max(0, last - viewFrame);
+  }, [songInstances, viewFrame]);
 
   return (
     <div className="app">
@@ -422,7 +435,10 @@ export default function App() {
         </div>
       </div>
 
-      <div className="main">
+      <div className="main" style={{
+        '--side-l': `${sidebar.left}px`,
+        '--side-r': `${sidebar.right}px`,
+      } as React.CSSProperties}>
         <LeftColumn
           snap={snap} fps={fps} view={leftView} onView={setLeftView}
           selected={selected} onSelect={setSelected} onSeek={seek}
@@ -438,6 +454,11 @@ export default function App() {
           onOpenCueLists={() => setCueListsOpen((v) => !v)}
           cueListsOpen={cueListsOpen}
         />
+
+        <div className="side-divider" role="separator" aria-orientation="vertical"
+             aria-label="Đổi rộng sidebar trái"
+             onPointerDown={(e) => beginResize('left', e)}
+             onDoubleClick={() => resetSidebar('left')} />
 
         {cueListsOpen && (
           <CueListDrawer
@@ -458,7 +479,7 @@ export default function App() {
               <div className="lbl">PLAYHEAD · {activeSong === playingSong ? 'đang phát' : 'đang sửa'}</div>
               <div className="val" data-testid="playhead"
                    style={{ color: activeSong === playingSong ? undefined : '#8b949e' }}>
-                {formatTimecode(snap.frame, fps)}
+                {formatTimecode(viewFrame, fps)}
               </div>
             </div>
             <div className="readout">
@@ -508,7 +529,7 @@ export default function App() {
               instances={songInstances}
               clips={songClips}
               peaks={peaks}
-              frame={snap.frame}
+              frame={viewFrame}
               fps={fps}
               selected={selected}
               onSelect={setSelected}
@@ -543,6 +564,11 @@ export default function App() {
             onChanged={() => void refreshCues()}
           />
         </section>
+
+        <div className="side-divider" role="separator" aria-orientation="vertical"
+             aria-label="Đổi rộng sidebar phải"
+             onPointerDown={(e) => beginResize('right', e)}
+             onDoubleClick={() => resetSidebar('right')} />
 
         <aside className="side-r">
           <div className="pane"><OscPanel /></div>

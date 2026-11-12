@@ -176,6 +176,7 @@ mod tests {
         assert!(!i.is_emitting(&c));
         i.enabled = true;
         i.track = "a1".into();
+        assert!(!i.is_emitting(&c), "a cue on an audio lane cannot emit");
         i.track = "v1".into();
         c.osc_address.clear();
         assert!(!i.is_emitting(&c), "an empty address must never emit");

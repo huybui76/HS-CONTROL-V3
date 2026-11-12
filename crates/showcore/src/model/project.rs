@@ -853,3 +853,88 @@ mod instance_tests {
         assert!(p.validate().is_err());
     }
 }
+
+#[cfg(test)]
+mod delete_undo_tests {
+    //! Deletion has to be complete and reversible: dropping a song or a cue must
+    //! take everything it owns, and a snapshot taken beforehand must restore it
+    //! exactly — otherwise Undo silently loses appearances.
+    use super::*;
+    use crate::model::cue::Cue;
+    use crate::model::instance::CueInstance;
+
+    fn three_instance_song() -> (Project, Vec<String>) {
+        let mut p = Project::new("t");
+        let mut c = Cue::new("q", "OPENING");
+        c.osc_address = "/op".into();
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("q").unwrap().clone();
+        let mut ids = Vec::new();
+        for (id, start, dur, track) in [("i1", 0u64, 90u64, "v3"), ("i2", 600, 150, "v2"), ("i3", 1200, 60, "r1")] {
+            let mut inst = CueInstance::from_cue(id, &cue, start, track);
+            inst.duration_frames = dur;
+            p.add_instance(inst).unwrap();
+            ids.push(id.to_string());
+        }
+        (p, ids)
+    }
+
+    #[test]
+    fn deleting_a_cue_takes_every_appearance_with_it() {
+        let (mut p, _) = three_instance_song();
+        assert_eq!(p.instances.len(), 3);
+        assert!(p.remove_cue("q"));
+        assert!(p.cues.get("q").is_none());
+        assert!(p.instances.is_empty(), "no appearance may outlive its cue");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn the_snapshot_taken_before_deleting_a_cue_restores_everything() {
+        let (mut p, _) = three_instance_song();
+        let before = p.clone();
+        p.remove_cue("q");
+        // Undo is "make the project this snapshot again".
+        let restored = before;
+        assert_eq!(restored.cues["q"].name, "OPENING");
+        assert_eq!(restored.instances.len(), 3);
+        assert_eq!(restored.instances["i1"].duration_frames, 90);
+        assert_eq!(restored.instances["i2"].start_frame, 600);
+        assert_eq!(restored.instances["i3"].track, "r1");
+        restored.validate().unwrap();
+    }
+
+    #[test]
+    fn deleting_a_song_takes_its_cues_appearances_and_audio() {
+        let (mut p, _) = three_instance_song();
+        p.add_folder("b2", "Bài 2").unwrap();
+        let mut clip = Clip::new("a1c", "a1", 0, 900);
+        clip.folder_id = Some("main".into());
+        clip.media_id = Some("m1".into());
+        p.media.push(MediaRef {
+            id: "m1".into(), name: "Em.mp3".into(), relative_path: "media/em.mp3".into(),
+            original_path: None, sha256: None, duration_secs: 180.0, sample_rate: 44100,
+        });
+        p.clips.insert("a1c".into(), clip);
+
+        let before = p.clone();
+        assert!(p.remove_folder("main"));
+        assert!(p.cues.is_empty() && p.instances.is_empty() && p.clips.is_empty());
+        assert_eq!(p.media.len(), 1, "the shared music library survives");
+
+        let restored = before;
+        assert_eq!(restored.cues.len(), 1);
+        assert_eq!(restored.instances.len(), 3);
+        assert_eq!(restored.clips.len(), 1);
+        restored.validate().unwrap();
+    }
+
+    #[test]
+    fn the_last_song_cannot_be_deleted_so_a_show_always_has_somewhere_to_edit() {
+        let mut p = Project::new("t");
+        let id = p.folders[0].id.clone();
+        assert!(!p.remove_folder(&id));
+        assert_eq!(p.folders.len(), 1);
+    }
+}

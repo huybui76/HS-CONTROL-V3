@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 
 import {
   parseTimeText as parseTc, rulerLabel, laneIndexOf, TRACKS,
-  SONG_COLORS, frameLabel, secondsToFrames, isCueLane, rulerStepFrames,
+  SONG_COLORS, frameLabel, secondsToFrames, isCueLane, rulerStepFrames, viewedFrame,
 } from './uiFormat.ts';
 import type { Cue, CueInstance } from './api.ts';
 
@@ -149,4 +149,28 @@ test('search is case-insensitive and accent-tolerant enough for Vietnamese names
   assert.deepEqual(hit('ĐÈN'), ['Đèn sân khấu']);
   assert.deepEqual(hit(''), names);
   assert.deepEqual(hit('zzz'), []);
+});
+
+test('the viewed playhead follows the clock only for the song that is playing', () => {
+  // Playing song is the selected one: the readout must track the show.
+  assert.equal(viewedFrame(1234, 'a', 'a', 0), 1234);
+  // Nothing playing: the transport frame is the edited song's position.
+  assert.equal(viewedFrame(500, 'b', null, 0), 500);
+});
+
+test('viewing another song shows its own standing playhead, not the show clock', () => {
+  // Song a is playing at 1234 frames; the operator looks at b, whose editing
+  // position is 900. The readout must stay at 900 while the show runs on.
+  assert.equal(viewedFrame(1234, 'b', 'a', 900), 900);
+  assert.equal(viewedFrame(9999, 'b', 'a', 900), 900,
+               'the viewed playhead must not drift with the playing clock');
+});
+
+test('a song never opened shows frame zero rather than the other song position', () => {
+  assert.equal(viewedFrame(4321, 'c', 'a', undefined), 0);
+  assert.equal(viewedFrame(4321, 'c', 'a', 0), 0);
+});
+
+test('a negative remembered position is impossible to display', () => {
+  assert.equal(viewedFrame(10, 'b', 'a', -50), 0);
 });

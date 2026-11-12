@@ -37,9 +37,20 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
                   color:var(--fg);border-radius:4px;cursor:pointer;font-size:12px}
 .transport button:hover{border-color:var(--blue)}
 .hint{color:var(--dim);font-size:10px;margin-left:10px}
-.main{flex:1 1 0;display:grid;grid-template-columns:188px minmax(0,1fr) 208px;
+.main{flex:1 1 0;display:grid;grid-template-columns:var(--side-l,210px) 7px minmax(0,1fr) 7px var(--side-r,210px);
       grid-template-rows:minmax(0,1fr);min-height:0;overflow:hidden}
 .main > *{min-height:0;min-width:0}
+/* divider between sidebar and center: the horizontal resize handle */
+.side-divider{z-index:30;cursor:col-resize;position:relative;flex:none;
+              background:transparent;border:none;padding:0;touch-action:none;outline:none}
+.side-divider::after{content:"";position:absolute;top:0;bottom:0;left:50%;width:2px;
+                     transform:translateX(-50%);background:var(--line);
+                     transition:background .12s ease,box-shadow .12s ease}
+.side-divider:hover::after,.side-divider.dragging::after{background:var(--amber);
+                     box-shadow:0 0 8px rgba(243,146,29,.5)}
+.side-divider:hover::before,.side-divider.dragging::before{content:"⟷";position:absolute;top:96px;
+                     left:50%;transform:translateX(-50%);color:var(--amber);font-size:11px;
+                     background:var(--bg);padding:2px 1px;border-radius:3px;line-height:1}
 .side-l{border-right:1px solid var(--line);background:var(--bg);overflow:auto;padding:5px}
 .side-r{border-left:1px solid var(--line);background:var(--bg);overflow:auto;padding:5px}
 .center{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;overflow:hidden}

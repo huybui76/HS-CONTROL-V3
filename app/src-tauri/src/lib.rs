@@ -399,6 +399,10 @@ fn transport(st: State<AppState>) -> serde_json::Value {
         "transport_mode": match g.engine.mode() {
             OutputMode::Safe => "safe", OutputMode::Live => "live" },
         "playing_song": g.engine.playing_song().map(|s| s.to_string()),
+        // The editing playhead of the song being viewed. This rides on the fast
+        // poll because seeking the viewed song does not touch the document
+        // revision, and the timeline must follow a seek immediately.
+        "playhead": g.engine.playhead(&g.project.active_folder_id),
         "revision": g.revision,
     })
 }
@@ -1379,17 +1383,87 @@ struct MediaDto {
     name: String,
     duration_secs: f64,
     sample_rate: u32,
+    /// True when the referenced file cannot be found on disk.
+    #[serde(default)]
+    missing: bool,
 }
 
 #[tauri::command]
 fn library(st: State<AppState>) -> Vec<MediaDto> {
     let g = st.lock();
+    let pkg = g.package.clone();
     g.project.media.iter().map(|m| MediaDto {
         id: m.id.clone(),
         name: m.name.clone(),
         duration_secs: m.duration_secs,
         sample_rate: m.sample_rate,
+        // A reference whose file cannot be found is still listed. Dropping it
+        // would take the audio appearances with it and lose the trim.
+        missing: pkg.as_ref().map(|p| showcore::media::is_missing(p, m)).unwrap_or(true),
     }).collect()
+}
+
+/// Point an existing media reference at a replacement file.
+///
+/// The reference keeps its **id**, so every audio appearance keeps pointing at
+/// it: no instance is created, deleted, moved or retrimmed. Only the file the id
+/// resolves to changes, which is exactly what "relink" should mean.
+#[tauri::command]
+fn relink_media(st: State<AppState>, media_id: String, path: String) -> Result<MediaDto, String> {
+    let pkg = {
+        let g = st.lock();
+        g.package.clone().ok_or("no project package open")?
+    };
+    let src = std::path::PathBuf::from(&path);
+    if !src.exists() { return Err(format!("file not found: {path}")); }
+
+    let imported = showcore::media::import_file(&pkg, &src, |p| {
+        let mut fs = showcore::audio::decode::FileSource::open(p).map_err(|e| e.to_string())?;
+        let info = fs.info().clone();
+        let ch = info.channels.max(1) as usize;
+        let mut mono: Vec<f32> = Vec::with_capacity(info.total_frames as usize);
+        let mut buf = vec![0.0f32; 8192 * ch];
+        loop {
+            let n = fs.read(&mut buf, 8192);
+            if n == 0 { break; }
+            for i in 0..n {
+                let mut acc = 0.0f32;
+                for c in 0..ch { acc += buf[i * ch + c]; }
+                mono.push(acc / ch as f32);
+            }
+            if mono.len() > 60_000_000 { break; }
+        }
+        let pyramid = PeakPyramid::build(&mono, info.sample_rate, 8192);
+        Ok((pyramid, info.sample_rate, info.channels, info.duration_secs))
+    }).map_err(|e| e.to_string())?;
+
+    if let Some(p) = showcore::media::load_pyramid(&pkg, &imported.media.id) {
+        st.lock().pyramids.insert(imported.media.id.clone(), p);
+    }
+
+    let mut out = None;
+    {
+        let mut g = st.lock();
+        let new_dur = imported.media.duration_secs;
+        let new_rel = imported.media.relative_path.clone();
+        let new_sha = imported.media.sha256.clone();
+        let new_orig = imported.media.original_path.clone();
+        if let Some(m) = g.project.media.iter_mut().find(|m| m.id == media_id) {
+            // Keep id and display name: the operator relinked "Em.mp3", they did
+            // not rename it. Duration/sample rate follow the new file.
+            m.relative_path = new_rel;
+            m.sha256 = new_sha;
+            m.original_path = new_orig;
+            m.duration_secs = new_dur;
+            m.sample_rate = imported.media.sample_rate;
+            out = Some(MediaDto {
+                id: m.id.clone(), name: m.name.clone(),
+                duration_secs: m.duration_secs, sample_rate: m.sample_rate, missing: false,
+            });
+        }
+        if out.is_some() { touch(&mut g); }
+    }
+    out.ok_or_else(|| format!("no media {media_id}"))
 }
 
 /// Import audio into the current package. Returns the media entry.
@@ -1439,6 +1513,7 @@ fn import_media(st: State<AppState>, path: String) -> Result<MediaDto, String> {
     }
     Ok(MediaDto {
         id: m.id, name: m.name, duration_secs: m.duration_secs, sample_rate: m.sample_rate,
+        missing: false,
     })
 }
 
@@ -1806,7 +1881,7 @@ pub fn run() {
             add_cue, add_cue_at, add_instance, remove_instance, move_instance, set_instance_field,
             select_folder, remove_folder, set_folder_color, copy_cue_to_folder,
             remove_cue, set_cue_field,
-            cue_lists, save_cue_list, load_cue_list, delete_cue_list,
+            cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
             save_project, load_project, diagnostics,
             transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,

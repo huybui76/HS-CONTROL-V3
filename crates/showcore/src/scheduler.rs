@@ -514,3 +514,151 @@ mod probe_tests {
         assert_eq!(acts.len(), 1, "a cue at frame 0 must fire on the first pass");
     }
 }
+
+#[cfg(test)]
+mod acceptance_scheduler_tests {
+    //! Phase 13 acceptance matrix, S01–S06.
+    use super::*;
+    use crate::model::cue::{Cue, CueMode, OscArg};
+    use crate::model::instance::CueInstance;
+    use crate::model::project::Project;
+
+    fn cue_in(p: &mut Project, folder: &str, id: &str, addr: &str) {
+        let mut c = Cue::new(id, id);
+        c.osc_address = addr.into();
+        c.folder_id = Some(folder.into());
+        p.add_cue_to_folder(c, folder).unwrap();
+    }
+
+    fn place(p: &mut Project, inst_id: &str, cue_id: &str, start: u64, track: &str, dur: u64) {
+        let cue = p.cues.get(cue_id).unwrap().clone();
+        let mut i = CueInstance::from_cue(inst_id, &cue, start, track);
+        i.duration_frames = dur;
+        p.add_instance(i).unwrap();
+    }
+
+    #[test]
+    fn s01_only_the_playing_song_fires_and_selection_does_not_change_that() {
+        let mut p = Project::new("t");
+        p.add_folder("b2", "Bài 2").unwrap();
+        cue_in(&mut p, "main", "a1", "/a1");
+        cue_in(&mut p, "main", "a2", "/a2");
+        cue_in(&mut p, "main", "a3", "/a3");
+        cue_in(&mut p, "b2", "b1", "/b1");
+        cue_in(&mut p, "b2", "b2", "/b2");
+        for (id, cue, at) in [("i1", "a1", 150u64), ("i2", "a2", 300), ("i3", "a3", 450)] {
+            place(&mut p, id, cue, at, "v1", 45);
+        }
+        for (id, cue, at) in [("j1", "b1", 150u64), ("j2", "b2", 300)] {
+            place(&mut p, id, cue, at, "v1", 45);
+        }
+
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+        let mut fired: Vec<String> = Vec::new();
+        for f in 0..500u64 {
+            for a in s.advance(&p, f) { fired.push(a.cue_id().to_string()); }
+        }
+        fired.sort();
+        assert_eq!(fired, vec!["a1", "a2", "a3"],
+                   "only the playing song's cues may fire, regardless of what the operator views");
+    }
+
+    #[test]
+    fn s02_one_cue_placed_three_times_fires_three_times() {
+        let mut p = Project::new("t");
+        cue_in(&mut p, "main", "OPENING", "/open");
+        for (id, at) in [("i1", 150u64), ("i2", 600), ("i3", 1200)] {
+            place(&mut p, id, "OPENING", at, "v1", 45);
+        }
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+        let mut count = 0;
+        for f in 0..1300u64 { count += s.advance(&p, f).len(); }
+        assert!(count >= 3, "all three appearances must fire, got {count}");
+    }
+
+    #[test]
+    fn s03_each_appearance_holds_for_its_own_length() {
+        let mut p = Project::new("t");
+        cue_in(&mut p, "main", "H", "/h");
+        p.cues.get_mut("H").unwrap().default_mode = CueMode::Hold;
+        for (id, at, dur) in [("i1", 0u64, 90u64), ("i2", 150, 150), ("i3", 400, 60)] {
+            let cue = p.cues.get("H").unwrap().clone();
+            let mut i = CueInstance::from_cue(id, &cue, at, "v1");
+            i.mode = CueMode::Hold;
+            i.duration_frames = dur;
+            p.add_instance(i).unwrap();
+        }
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+
+        // Step to just after i1's end but before i2 starts: exactly one release.
+        let mut ends = Vec::new();
+        for f in 0..100u64 { ends.extend(s.advance(&p, f).into_iter().filter(|a| matches!(a, SchedAction::HoldEnd { .. }))); }
+        assert_eq!(ends.len(), 1, "the 3-second appearance must be the one to end");
+        assert!(matches!(&ends[0], SchedAction::HoldEnd { instance_id, .. } if instance_id == "i1"));
+    }
+
+    #[test]
+    fn s04_a_disabled_appearance_is_skipped_but_its_siblings_fire() {
+        let mut p = Project::new("t");
+        cue_in(&mut p, "main", "Q", "/q");
+        place(&mut p, "i1", "Q", 0, "v1", 45);
+        place(&mut p, "i2", "Q", 100, "v1", 45);
+        place(&mut p, "i3", "Q", 200, "v1", 45);
+        p.instances.get_mut("i2").unwrap().enabled = false;
+
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+        let mut fired = Vec::new();
+        for f in 0..300u64 {
+            for a in s.advance(&p, f) { fired.push(a.instance_id().to_string()); }
+        }
+        fired.sort();
+        assert!(fired.contains(&"i1".to_string()));
+        assert!(fired.contains(&"i3".to_string()));
+        assert!(!fired.contains(&"i2".to_string()), "the disabled appearance must stay silent");
+    }
+
+    #[test]
+    fn s05_appearances_carry_distinct_arguments() {
+        let mut p = Project::new("t");
+        cue_in(&mut p, "main", "Q", "/q");
+        for (id, at, arg) in [("i1", 0u64, 1i32), ("i2", 100, 2)] {
+            let cue = p.cues.get("Q").unwrap().clone();
+            let mut i = CueInstance::from_cue(id, &cue, at, "v1");
+            i.args = vec![OscArg::Int(arg)];
+            p.add_instance(i).unwrap();
+        }
+        // The scheduler only names the instance; the payload is proven in engine tests.
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+        let a = s.advance(&p, 0);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].instance_id(), "i1");
+        let b = { let mut s2 = CueScheduler::new(0); s2.set_song(Some("main".into()));
+                  s2.advance(&p, 100) };
+        assert_eq!(b[0].instance_id(), "i2");
+        assert_ne!(p.instances["i1"].args, p.instances["i2"].args);
+    }
+
+    #[test]
+    fn s06_each_appearance_keeps_its_own_lane() {
+        let mut p = Project::new("t");
+        cue_in(&mut p, "main", "Q", "/q");
+        for (id, at, track) in [("i1", 0u64, "v3"), ("i2", 100, "v2"), ("i3", 200, "v1"), ("i4", 300, "r1")] {
+            place(&mut p, id, "Q", at, track, 45);
+        }
+        let tracks: Vec<&str> = ["i1", "i2", "i3", "i4"].iter()
+            .map(|id| p.instances[*id].track.as_str()).collect();
+        assert_eq!(tracks, vec!["v3", "v2", "v1", "r1"]);
+
+        // And all four still fire, because the lane is presentation, not a gate.
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+        let mut fired = 0;
+        for f in 0..400u64 { fired += s.advance(&p, f).len(); }
+        assert_eq!(fired, 4);
+    }
+}

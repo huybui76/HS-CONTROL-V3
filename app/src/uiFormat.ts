@@ -93,3 +93,21 @@ export const SONG_COLORS = [
   '#3fbf6a', '#46d9c6', '#57b8e8', '#4a7bf0',
   '#8f6fe0', '#c86fe0', '#e85b9a', '#f24d45',
 ];
+
+/**
+ * Which frame the timeline and the PLAYHEAD readout should show.
+ *
+ * The operator may be looking at a song that is not the one playing. In that case
+ * the show clock belongs to the *other* song: borrowing it would make the viewed
+ * playhead drift as the show runs, and a seek would appear to jump the show. So
+ * the viewed song shows its own remembered position, which stands still.
+ */
+export function viewedFrame(
+  clockFrame: number,
+  selectedSong: string,
+  playingSong: string | null | undefined,
+  selectedPlayhead: number | undefined,
+): number {
+  if (playingSong && playingSong !== selectedSong) return Math.max(0, selectedPlayhead ?? 0);
+  return Math.max(0, clockFrame);
+}

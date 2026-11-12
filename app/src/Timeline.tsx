@@ -5,7 +5,7 @@
 // song, so the playhead is drawn red only when the two coincide.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Cue, CueInstance, AudioClipDto } from './api';
-import { TRACKS, laneIndexOf, rulerLabel, rulerStepFrames } from './uiFormat';
+import { TRACKS, isCueLane, laneIndexOf, rulerLabel, rulerStepFrames } from './uiFormat';
 export { TRACKS, laneIndexOf, rulerLabel };
 import {
   HEADER_W as TW_HEADER_W, RULER_H as TW_RULER_H, ROW_H as TW_ROW_H,
@@ -352,7 +352,7 @@ export default function Timeline({
              onMouseLeave={() => setMenu(null)}>
           {/* Add Cue is offered on cue lanes only. A1 is audio and R1 accepts cues
               as well, so both are tested rather than assumed. */}
-          {menu.lane >= 0 && TRACKS[menu.lane].kind !== 'audio' && (
+          {menu.lane >= 0 && isCueLane(TRACKS[menu.lane].id) && (
             <button data-testid="menu-add-cue"
                     onClick={() => { onAddCueAt?.(menu.frame, TRACKS[menu.lane].id); setMenu(null); }}>
               Add Cue

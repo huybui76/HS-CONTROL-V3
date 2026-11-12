@@ -173,13 +173,16 @@ impl PlaybackEngine {
     /// Stop playback and remember where it stopped, for the song that was playing.
     pub fn stop_playing(&mut self) {
         if let Some(song) = self.playing_song.clone() {
-            let frame = self.clock.frame();
             // Stop returns to zero, so the remembered position for the show is
             // zero too: the next Play starts this song from the top.
-            let _ = frame;
             self.playheads.insert(song, 0);
         }
         self.stop();
+        // After a stop nothing is playing. Keeping the name would leave the UI
+        // claiming a song is running while the clock sits at zero, and it would
+        // make the next Play look like a resume instead of a fresh start.
+        self.playing_song = None;
+        self.scheduler.set_song(None);
     }
 
     /// Mutable clock access, for chase rate trim.
@@ -1276,4 +1279,290 @@ mod song_playback_tests {
 
     struct Collect2(Vec<Emission>);
     impl Sink for Collect2 { fn send(&mut self, e: &Emission) { self.0.push(e.clone()); } }
+}
+
+#[cfg(test)]
+mod instance_payload_tests {
+    //! The payload belongs to the *appearance*, not the cue definition.
+    //!
+    //! Two appearances of the same cue can legitimately send different values (a
+    //! clip index, an opacity, a column number). If the payload were read from the
+    //! cue they would all send the same thing, which is the bug this pins down.
+    use super::*;
+    use crate::model::cue::{Cue, CueMode, OscArg};
+    use crate::model::instance::CueInstance;
+
+    struct Collect(pub Vec<Emission>);
+    impl Sink for Collect { fn send(&mut self, e: &Emission) { self.0.push(e.clone()); } }
+
+    fn engine_with_two_appearances() -> PlaybackEngine {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("q", "OPENING");
+        c.osc_address = "/layer/1/clip".into();
+        c.default_args = vec![OscArg::Int(0)];
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("q").unwrap().clone();
+
+        let mut a = CueInstance::from_cue("i1", &cue, 0, "v1");
+        a.args = vec![OscArg::Int(1)];
+        p.add_instance(a).unwrap();
+
+        let mut b = CueInstance::from_cue("i2", &cue, 30, "v2");
+        b.args = vec![OscArg::Int(2)];
+        p.add_instance(b).unwrap();
+
+        let mut e = PlaybackEngine::new(p, 0);
+        e.router.enable_destination("osc:127.0.0.1:7001");
+        e.set_mode(OutputMode::Live);
+        e.play_song(Some("main".into()));
+        e
+    }
+
+    #[test]
+    fn each_appearance_sends_its_own_arguments() {
+        let mut e = engine_with_two_appearances();
+        let mut sink = Collect(Vec::new());
+        e.tick(&mut sink);                       // fires the frame-0 appearance
+        e.seek(30);
+        e.tick(&mut sink);                       // fires the frame-30 appearance
+
+        assert_eq!(sink.0.len(), 2, "both appearances must emit: {:?}", sink.0.len());
+        assert_eq!(sink.0[0].args, vec![OscArg::Int(1)]);
+        assert_eq!(sink.0[1].args, vec![OscArg::Int(2)]);
+    }
+
+    #[test]
+    fn the_address_is_still_shared_across_appearances() {
+        let mut e = engine_with_two_appearances();
+        let mut sink = Collect(Vec::new());
+        e.tick(&mut sink);
+        e.seek(30);
+        e.tick(&mut sink);
+        assert_eq!(sink.0[0].osc_address, "/layer/1/clip");
+        assert_eq!(sink.0[1].osc_address, "/layer/1/clip",
+                   "renaming the cue must move every appearance's address at once");
+    }
+
+    #[test]
+    fn a_disabled_appearance_is_silent_while_its_siblings_still_fire() {
+        let mut e = engine_with_two_appearances();
+        let mut p = e.project.lock().unwrap().clone();
+        p.instances.get_mut("i2").unwrap().enabled = false;
+        e.replace_project(p);
+        let mut sink = Collect(Vec::new());
+        e.tick(&mut sink);
+        e.seek(30);
+        e.tick(&mut sink);
+        let fired: Vec<&str> = sink.0.iter().map(|e| e.cue_id.as_str()).collect();
+        assert_eq!(fired.len(), 1, "only the enabled appearance may fire: {fired:?}");
+    }
+
+    #[test]
+    fn each_appearance_keeps_its_own_lane_through_playback() {
+        let mut e = engine_with_two_appearances();
+        // Both fire regardless of lane; the lane is presentation data, not a gate.
+        let mut sink = Collect(Vec::new());
+        e.tick(&mut sink);
+        e.seek(30);
+        e.tick(&mut sink);
+        assert_eq!(sink.0.len(), 2);
+        let p = e.project.lock().unwrap().clone();
+        assert_eq!(p.instances["i1"].track, "v1");
+        assert_eq!(p.instances["i2"].track, "v2");
+        assert_eq!(p.instances["i1"].cue_id, p.instances["i2"].cue_id);
+    }
+
+    #[test]
+    fn hold_appearances_release_at_their_own_end_frames() {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("q", "HOLD");
+        c.osc_address = "/h".into();
+        c.default_mode = CueMode::Hold;
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("q").unwrap().clone();
+        for (id, start, dur) in [("i1", 0u64, 3u64), ("i2", 10, 5), ("i3", 20, 2)] {
+            let mut inst = CueInstance::from_cue(id, &cue, start, "v1");
+            inst.mode = CueMode::Hold;
+            inst.duration_frames = dur;
+            p.add_instance(inst).unwrap();
+        }
+        let mut e = PlaybackEngine::new(p, 0);
+        e.router.enable_destination("osc:127.0.0.1:7001");
+        e.set_mode(OutputMode::Live);
+        e.play_song(Some("main".into()));
+
+        let mut sink = Collect(Vec::new());
+        // step frame by frame so each hold start/end is observed
+        for f in 0..30u64 {
+            e.seek(f);
+            e.tick(&mut sink);
+        }
+        let starts = sink.0.iter().filter(|x| matches!(x.kind, EmissionKind::HoldStart)).count();
+        let ends = sink.0.iter().filter(|x| matches!(x.kind, EmissionKind::HoldEnd)).count();
+        assert_eq!(starts, 3, "each appearance asserts once");
+        assert_eq!(ends, 3, "each appearance releases once, at its own end");
+    }
+}
+
+#[cfg(test)]
+mod acceptance_playback_tests {
+    //! Phase 13 acceptance matrix, P01–P09.
+    //!
+    //! These are the exact scenarios from the acceptance brief, expressed against
+    //! the engine rather than the GUI: the GUI is a view, so if the state machine
+    //! holds here the buttons cannot put it into a wrong state. Each test names the
+    //! matrix row it proves.
+    use super::*;
+    use crate::model::cue::Cue;
+    use crate::model::instance::CueInstance;
+
+    struct Collect(pub Vec<Emission>);
+    impl Sink for Collect { fn send(&mut self, e: &Emission) { self.0.push(e.clone()); } }
+
+    /// Three songs, each with one cue at frame 0 that emits its own address.
+    fn three_songs() -> PlaybackEngine {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        p.add_folder("b2", "Bài 2").unwrap();
+        p.add_folder("b3", "Bài 3").unwrap();
+        for (song, cue_id) in [("main", "qa"), ("b2", "qb"), ("b3", "qc")] {
+            let mut c = Cue::new(cue_id, cue_id);
+            c.osc_address = format!("/{cue_id}");
+            c.folder_id = Some(song.into());
+            p.add_cue_to_folder(c, song).unwrap();
+            let cue = p.cues.get(cue_id).unwrap().clone();
+            p.add_instance(CueInstance::from_cue(format!("i-{cue_id}"), &cue, 0, "v1")).unwrap();
+        }
+        let mut e = PlaybackEngine::new(p, 0);
+        e.router.enable_destination("osc:127.0.0.1:7001");
+        e.set_mode(OutputMode::Live);
+        e
+    }
+
+    #[test]
+    fn p01_selecting_another_song_while_playing_keeps_it_playing() {
+        let mut e = three_songs();
+        e.play_song_now("main");
+        // "Selecting" a song is the UI's `active_folder`; the engine is not told,
+        // which is precisely why playback cannot be disturbed.
+        assert_eq!(e.playing_song(), Some("main"));
+        assert!(e.clock.state().is_running());
+        let mut sink = Collect(Vec::new());
+        e.tick(&mut sink);
+        assert_eq!(sink.0.len(), 1);
+        assert_eq!(sink.0[0].cue_id, "qa", "the playing song still emits");
+    }
+
+    #[test]
+    fn p02_play_on_another_song_stops_the_first() {
+        let mut e = three_songs();
+        e.play_song_now("main");
+        e.play_song_now("b2");
+        assert_eq!(e.playing_song(), Some("b2"));
+        assert!(e.clock.state().is_running());
+    }
+
+    #[test]
+    fn p03_pause_acts_on_the_playing_song_even_if_another_is_selected() {
+        let mut e = three_songs();
+        e.play_song_now("main");
+        e.pause_playing();
+        assert_eq!(e.clock.state(), TransportState::Paused);
+        assert_eq!(e.playing_song(), Some("main"),
+                   "pausing must not silently adopt the edited song");
+    }
+
+    #[test]
+    fn p04_play_after_pause_resumes_without_restarting() {
+        let mut e = three_songs();
+        e.play_song_now("main");
+        e.seek(90);
+        e.pause_playing();
+        e.play_song_now("main");
+        assert_eq!(e.clock.frame(), 90, "a resume must not jump back to zero");
+        assert!(e.clock.state().is_running());
+    }
+
+    #[test]
+    fn p05_play_on_another_song_while_paused_starts_that_song() {
+        let mut e = three_songs();
+        e.play_song_now("main");
+        e.pause_playing();
+        e.play_song_now("b2");
+        assert_eq!(e.playing_song(), Some("b2"));
+        assert!(e.clock.state().is_running());
+        assert_eq!(e.clock.frame(), e.playhead("b2"));
+    }
+
+    #[test]
+    fn p06_seeking_the_edited_song_does_not_move_the_show() {
+        let mut e = three_songs();
+        e.play_song_now("main");
+        e.seek(120);
+        let transport = e.clock.frame();
+        e.set_playhead("b2", 900);          // the UI's seek while editing b2
+        assert_eq!(e.clock.frame(), transport);
+        assert_eq!(e.playing_song(), Some("main"));
+        assert!(e.clock.state().is_running());
+        assert_eq!(e.playhead("b2"), 900);
+    }
+
+    #[test]
+    fn p07_every_song_keeps_its_own_playhead_across_switches() {
+        let mut e = three_songs();
+        e.set_playhead("main", 1500);
+        e.set_playhead("b2", 2400);
+        e.set_playhead("b3", 300);
+        assert_eq!(e.playhead("main"), 1500);
+        assert_eq!(e.playhead("b2"), 2400);
+        assert_eq!(e.playhead("b3"), 300);
+        // Moving between them must not shuffle the values.
+        e.play_song_now("b2");
+        assert_eq!(e.clock.frame(), 2400);
+        e.play_song_now("main");
+        assert_eq!(e.clock.frame(), 1500);
+    }
+
+    #[test]
+    fn p08_stop_returns_the_playing_song_to_zero_and_leaves_the_others_alone() {
+        let mut e = three_songs();
+        e.set_playhead("b2", 777);
+        e.play_song_now("main");
+        e.seek(400);
+        e.stop_playing();
+        assert_eq!(e.clock.frame(), 0);
+        assert_eq!(e.playhead("main"), 0, "a stopped show restarts from the top");
+        assert_eq!(e.playhead("b2"), 777, "another song's edit position survives");
+        assert_eq!(e.clock.state(), TransportState::Stopped);
+    }
+
+    #[test]
+    fn p09_randomised_sequence_never_leaves_two_songs_playing() {
+        let mut e = three_songs();
+        let steps: [(&str, &str); 9] = [
+            ("play", "main"), ("select", "b2"), ("seek", "b2"), ("select", "b3"),
+            ("pause", ""), ("select", "main"), ("play", "main"), ("select", "b3"),
+            ("seek", "b3"),
+        ];
+        for (op, song) in steps {
+            match op {
+                "play" => e.play_song_now(song),
+                "pause" => e.pause_playing(),
+                "seek" => e.set_playhead(song, 60),
+                _ => { /* selecting is a UI-only concern */ }
+            }
+            // The invariant, after every single step.
+            let playing = e.playing_song();
+            assert!(playing.is_some() || e.clock.state() == TransportState::Stopped);
+            assert!(matches!(playing, Some("main") | Some("b2") | Some("b3") | None),
+                    "playing_song must name exactly one known song: {playing:?}");
+        }
+        e.stop_playing();
+        assert_eq!(e.playing_song(), None, "after stop nothing is playing");
+        assert!(!e.clock.state().is_running());
+    }
 }

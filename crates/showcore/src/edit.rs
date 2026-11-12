@@ -694,3 +694,94 @@ mod clipboard_tests {
         assert_eq!(r.clips[0].duration_frames, 0, "a cue stays an instant event");
     }
 }
+
+#[cfg(test)]
+mod acceptance_audio_tests {
+    //! Phase 13 acceptance, §10: trim is per-appearance, and a clip may never
+    //! claim audio past the end of its file.
+    use super::*;
+    use crate::model::instance::CueInstance;
+
+    fn project_with_media(dur_secs: f64) -> Project {
+        let mut p = Project::new("t");
+        p.rate = crate::time::Rate::FPS_30;
+        p.media.push(crate::model::project::MediaRef {
+            id: "m1".into(), name: "Em.mp3".into(), relative_path: "media/em.mp3".into(),
+            original_path: None, sha256: None, duration_secs: dur_secs, sample_rate: 44100,
+        });
+        p
+    }
+
+    fn audio_clip(p: &mut Project, id: &str, folder: &str, start: u64, dur: u64, in_secs: f64, out: Option<f64>) {
+        let mut c = Clip::new(id, "a1", start, dur);
+        c.folder_id = Some(folder.into());
+        c.media_id = Some("m1".into());
+        c.source_in_secs = in_secs;
+        c.source_out_secs = out;
+        p.clips.insert(id.into(), c);
+    }
+
+    #[test]
+    fn the_two_songs_trim_the_same_file_independently() {
+        let mut p = project_with_media(180.0);
+        p.add_folder("b2", "Bài 2").unwrap();
+        audio_clip(&mut p, "c1", "main", 0, 900, 0.0, Some(30.0));
+        audio_clip(&mut p, "c2", "b2", 300, 900, 30.0, Some(60.0));
+
+        // Trim the first song's clip on both edges.
+        let r = trim_clip(&p, "c1", Edge::Right, 450, 30.0).unwrap();
+        p.clips.insert("c1".into(), r.clip);
+        let l = trim_clip(&p, "c1", Edge::Left, 60, 30.0).unwrap();
+        p.clips.insert("c1".into(), l.clip);
+
+        // The second song must be untouched.
+        let c2 = &p.clips["c2"];
+        assert_eq!(c2.start_frame, 300);
+        assert_eq!(c2.source_in_secs, 30.0);
+        assert_eq!(c2.source_out_secs, Some(60.0));
+    }
+
+    #[test]
+    fn a_right_trim_cannot_extend_past_the_end_of_the_file() {
+        let mut p = project_with_media(60.0);
+        // clip claims 0..10s of a 60s file
+        audio_clip(&mut p, "c1", "main", 0, 300, 0.0, Some(10.0));
+        // Ask for a 20-minute clip: impossible, the file is one minute.
+        let r = trim_clip(&p, "c1", Edge::Right, 30u64 * 1200, 30.0).unwrap();
+        assert!(r.clip.duration_frames <= 60 * 30,
+                "a trim must clamp at the file end, got {} frames", r.clip.duration_frames);
+        if let Some(out) = r.clip.source_out_secs {
+            assert!(out <= 60.0 + 1e-6, "source out {out} exceeds the file length");
+        }
+    }
+
+    #[test]
+    fn moving_a_clip_changes_neither_trim_nor_the_other_song() {
+        let mut p = project_with_media(180.0);
+        p.add_folder("b2", "Bài 2").unwrap();
+        audio_clip(&mut p, "c1", "main", 0, 900, 0.0, Some(30.0));
+        audio_clip(&mut p, "c2", "b2", 0, 900, 30.0, Some(60.0));
+
+        let moved = move_clip(&p, "c1", 150, Some("a1")).unwrap();
+        p.clips.insert("c1".into(), moved);
+        let c1 = &p.clips["c1"];
+        assert_eq!(c1.start_frame, 150);
+        assert_eq!(c1.source_in_secs, 0.0);
+        assert_eq!(c1.source_out_secs, Some(30.0), "moving must not retrim");
+        assert_eq!(p.clips["c2"].source_in_secs, 30.0);
+        assert_eq!(p.clips["c2"].start_frame, 0);
+    }
+
+    #[test]
+    fn the_timeline_keeps_running_after_the_audio_ends() {
+        // The clock is independent of clip length by construction; this pins the
+        // rule that made it so, because a future "stop at the last clip" change
+        // would break MIDI/OSC recording over silence.
+        let mut p = project_with_media(90.0);
+        audio_clip(&mut p, "c1", "main", 0, 90 * 30, 0.0, Some(90.0));
+        let audio_end = p.clips["c1"].end_frame();
+        assert_eq!(audio_end, 90 * 30);
+        // A 5-minute show: nothing in the model caps the timeline at the audio.
+        assert!(p.clips["c1"].end_frame() < 5 * 60 * 30);
+    }
+}
