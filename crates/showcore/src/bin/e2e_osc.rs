@@ -79,24 +79,26 @@ fn main() {
     // Build a small show: 3 cues, one of them a hold.
     let mut p = Project::new("E2E");
     let mut c1 = Cue::new("c1", "Clip 1");
-    c1.trigger_frame = 0;
     c1.osc_address = "/composition/layers/1/clips/1/connect".into();
-    c1.args = vec![OscArg::Int(1)];
+    c1.default_args = vec![OscArg::Int(1)];
     let mut c2 = Cue::new("c2", "Opacity");
-    c2.trigger_frame = 6;
-    c2.mode = CueMode::Hold;
-    c2.duration_frames = 8;
+    c2.default_mode = CueMode::Hold;
+    c2.default_duration_frames = 8;
     c2.osc_address = "/composition/layers/1/video/opacity".into();
-    c2.args = vec![OscArg::Float(0.5)];
+    c2.default_args = vec![OscArg::Float(0.5)];
     let mut c3 = Cue::new("c3", "Column");
-    c3.trigger_frame = 12;
     c3.osc_address = "/composition/columns/2/connect".into();
-    c3.args = vec![OscArg::Int(1)];
-    p.add_cue(c1).unwrap();
-    p.add_cue(c2).unwrap();
-    p.add_cue(c3).unwrap();
+    c3.default_args = vec![OscArg::Int(1)];
+    for (mut c, at) in [(c1, 0u64), (c2, 6), (c3, 12)] {
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.values().last().unwrap().clone();
+        p.add_instance(showcore::model::instance::CueInstance::from_cue(
+            format!("i-{at}"), &cue, at, "v1")).unwrap();
+    }
 
     let mut eng = PlaybackEngine::new(p, 0);
+    eng.play_song(Some("main".into()));
 
     // --- SAFE mode must emit nothing
     {
@@ -123,8 +125,16 @@ fn main() {
         port: addr.port(),
         enabled: true,
     }];
-    for cue in eng_project_cues() { p2.add_cue(cue).unwrap(); }
+    for (cue, at) in eng_project_cues() {
+        let mut cue = cue;
+        cue.folder_id = Some("main".into());
+        p2.add_cue_to_folder(cue, "main").unwrap();
+        let c = p2.cues.values().last().unwrap().clone();
+        p2.add_instance(showcore::model::instance::CueInstance::from_cue(
+            format!("i2-{at}"), &c, at, "v1")).unwrap();
+    }
     let mut eng = PlaybackEngine::new(p2, 0);
+    eng.play_song(Some("main".into()));
     eng.enable_osc_destination(&addr.ip().to_string(), addr.port());
     eng.set_mode(OutputMode::Live);
     eng.play();
@@ -164,20 +174,17 @@ fn main() {
     println!("\nRESULT: SAFE silent, LIVE delivers real OSC datagrams. PASS");
 }
 
-fn eng_project_cues() -> Vec<Cue> {
+fn eng_project_cues() -> Vec<(Cue, u64)> {
     let mut c1 = Cue::new("c1", "Clip 1");
-    c1.trigger_frame = 0;
     c1.osc_address = "/composition/layers/1/clips/1/connect".into();
-    c1.args = vec![OscArg::Int(1)];
+    c1.default_args = vec![OscArg::Int(1)];
     let mut c2 = Cue::new("c2", "Opacity");
-    c2.trigger_frame = 6;
-    c2.mode = CueMode::Hold;
-    c2.duration_frames = 8;
+    c2.default_mode = CueMode::Hold;
+    c2.default_duration_frames = 8;
     c2.osc_address = "/composition/layers/1/video/opacity".into();
-    c2.args = vec![OscArg::Float(0.5)];
+    c2.default_args = vec![OscArg::Float(0.5)];
     let mut c3 = Cue::new("c3", "Column");
-    c3.trigger_frame = 12;
     c3.osc_address = "/composition/columns/2/connect".into();
-    c3.args = vec![OscArg::Int(1)];
-    vec![c1, c2, c3]
+    c3.default_args = vec![OscArg::Int(1)];
+    vec![(c1, 0), (c2, 6), (c3, 12)]
 }

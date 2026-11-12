@@ -1,16 +1,28 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api, type MediaItem } from './api';
 
 interface Props {
   onPlace: (mediaId: string, durationFrames: number) => void;
   frame: number;
   fps: number;
+  /** True while the show is actually playing: preview is forbidden then. */
+  showPlaying?: boolean;
 }
 
-export default function MediaLibrary({ onPlace, frame, fps }: Props) {
+type SortDir = 'az' | 'za';
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false }: Props) {
   const [items, setItems] = useState<MediaItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [filter, setFilter] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  // Sort is a *view* concern: it never reorders the stored library.
+  const [sortDir, setSortDir] = useState<SortDir>('az');
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [speed, setSpeed] = useState(1);
 
   const refresh = async () => {
     if (!api.isTauri) { setItems(DEMO); return; }
@@ -19,29 +31,87 @@ export default function MediaLibrary({ onPlace, frame, fps }: Props) {
 
   useEffect(() => { refresh(); }, []);
 
+  // The show taking over playback must silence any audition, otherwise two
+  // unrelated streams would play at once.
+  useEffect(() => {
+    if (showPlaying && previewPlaying) {
+      void api.previewStop().catch(() => {});
+      setPreviewPlaying(false);
+      setPreviewId(null);
+    }
+  }, [showPlaying, previewPlaying]);
+
+  const importPaths = async (paths: string[]) => {
+    let ok = 0;
+    for (const p of paths) {
+      try { await api.importMedia(p); ok += 1; }
+      catch (e) { setMsg(`bỏ qua ${p}: ${e}`); }
+    }
+    setMsg(`đã nhập ${ok}/${paths.length} file`);
+    await refresh();
+  };
+
   const pick = async () => {
     setBusy(true);
     setMsg('');
     try {
       if (!api.isTauri) {
-        // browser demo: synthesise one entry so the UI is testable
         setItems((it) => [...it, { id: `demo${it.length}`, name: `demo-${it.length + 1}.wav`, duration_secs: 30, sample_rate: 48000 }]);
         return;
       }
       const mod = await import('@tauri-apps/plugin-dialog');
+      // Multiple selection in one gesture; the old build imported only the first.
       const sel = await (mod.open as (o: unknown) => Promise<string | string[] | null>)({
-        multiple: false,
+        multiple: true,
         filters: [{ name: 'Audio', extensions: ['wav', 'mp3', 'aiff', 'aif', 'flac', 'm4a', 'aac', 'ogg'] }],
       });
       if (!sel) { setMsg('cancelled'); return; }
-      const m = await api.importMedia(String(sel));
-      setMsg(`imported ${m.name} (${m.duration_secs.toFixed(1)}s)`);
-      await refresh();
+      await importPaths(Array.isArray(sel) ? sel : [sel]);
     } catch (e) {
       setMsg(`import failed: ${e}`);
     } finally {
       setBusy(false);
     }
+  };
+
+  /** Drop from Finder: import every audio file that was dragged in. */
+  const onDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    const files = Array.from(e.dataTransfer.files ?? []);
+    const paths = files.map((f) => (f as File & { path?: string }).path ?? '').filter(Boolean);
+    if (paths.length === 0) { setMsg('không đọc được đường dẫn file'); return; }
+    setBusy(true);
+    try { await importPaths(paths); } finally { setBusy(false); }
+  };
+
+  const visible = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    const list = q ? items.filter((m) => m.name.toLowerCase().includes(q)) : items;
+    return [...list].sort((a, b) => sortDir === 'az'
+      ? a.name.localeCompare(b.name)
+      : b.name.localeCompare(a.name));
+  }, [items, filter, sortDir]);
+
+  const togglePreview = async (m: MediaItem) => {
+    if (!api.isTauri) { setPreviewId(m.id); setPreviewPlaying(true); return; }
+    if (previewPlaying && previewId === m.id) { await api.previewStop(); setPreviewPlaying(false); return; }
+    try {
+      await api.previewPlay(m.id, speed);
+      setPreviewId(m.id);
+      setPreviewPlaying(true);
+    } catch (e) { setMsg(`preview: ${e}`); }
+  };
+
+  const resetPreview = async () => {
+    if (!api.isTauri) { setPreviewPlaying(false); setPreviewId(null); return; }
+    await api.previewStop();
+    setPreviewPlaying(false);
+    setPreviewId(null);
+  };
+
+  const changeSpeed = async (s: number) => {
+    setSpeed(s);
+    if (api.isTauri && previewPlaying) await api.previewSpeed(s);
   };
 
   const fmt = (name: string) => (name.split('.').pop() || '').toUpperCase();
@@ -52,21 +122,65 @@ export default function MediaLibrary({ onPlace, frame, fps }: Props) {
 
   return (
     <section className="library lc-lib" data-testid="media-library">
+      <div className="lc-mhead">
+        <span className="lc-mtitle">BÀI HÁT</span>
+        <span className="spacer" />
+        <button onClick={() => setSearchOpen((v) => !v)} data-testid="media-search-toggle"
+                title="tìm nhạc">🔍</button>
+        <button onClick={() => setSortDir((d) => (d === 'az' ? 'za' : 'az'))}
+                data-testid="media-sort"
+                title="đảo chiều sắp xếp">{sortDir === 'az' ? 'A→Z' : 'Z→A'}</button>
+      </div>
+
+      {searchOpen && (
+        <div className="lc-search">
+          <span>🔍</span>
+          <input autoFocus data-testid="media-search"
+                 placeholder="Tìm nhạc — tên file…"
+                 value={filter}
+                 onChange={(e) => setFilter(e.target.value)}
+                 onKeyDown={(e) => { if (e.key === 'Escape') { setFilter(''); setSearchOpen(false); } }} />
+          {filter && <button onClick={() => setFilter('')}>×</button>}
+        </div>
+      )}
+
+      {/* One player for the whole library: only one file can be auditioned. */}
+      <div className="lc-preview" data-testid="media-preview">
+        <button data-testid="preview-play" disabled={showPlaying || !previewId}
+                title={showPlaying ? 'không nghe thử khi show đang PLAY' : 'phát thử'}
+                onClick={() => { const m = items.find((x) => x.id === previewId); if (m) void togglePreview(m); }}>
+          {previewPlaying ? '❚❚' : '▶'}
+        </button>
+        <button data-testid="preview-reset" disabled={showPlaying || !previewId}
+                onClick={() => void resetPreview()}>↻</button>
+        <select data-testid="preview-speed" value={speed}
+                onChange={(e) => void changeSpeed(Number(e.target.value))}>
+          {SPEEDS.map((s) => <option key={s} value={s}>{s}×</option>)}
+        </select>
+        <span className="lc-hint">
+          {showPlaying ? 'Đang chạy show — không nghe thử'
+            : previewId ? `đang nghe: ${items.find((x) => x.id === previewId)?.name ?? ''}`
+            : 'chọn một file để nghe thử'}
+        </span>
+      </div>
+
       <div className="lc-drop" onClick={pick} data-testid="import-media"
            role="button" tabIndex={0}
+           onDragOver={(e) => { e.preventDefault(); }}
+           onDrop={onDrop}
            onKeyDown={(e) => { if (e.key === 'Enter') void pick(); }}>
         <div className="lc-plus">+</div>
         <div>
           <b>{busy ? 'đang nhập…' : 'Thêm nhạc hoặc kéo vào'}</b>
-          <small>MP3 · WAV · FLAC · M4A · AIFF</small>
+          <small>MP3 · WAV · FLAC · M4A · AIFF — chọn nhiều file cùng lúc</small>
         </div>
       </div>
 
       {msg && <div className="msg" data-testid="media-msg">{msg}</div>}
 
       <ul className="lc-songs">
-        {items.map((m, i) => (
-          <li key={m.id} className="lc-song" data-testid="media-item">
+        {visible.map((m, i) => (
+          <li key={m.id} className={`lc-song ${previewId === m.id ? 'on' : ''}`} data-testid="media-item">
             <span className="lc-idx">{i + 1}.</span>
             <div className="lc-sinfo">
               <div className="lc-sname" title={m.name}>{m.name}</div>
@@ -77,12 +191,18 @@ export default function MediaLibrary({ onPlace, frame, fps }: Props) {
                 </span>
               </div>
             </div>
+            <button className="lc-ico" title="nghe thử"
+                    data-testid={`preview-${m.name}`}
+                    disabled={showPlaying}
+                    onClick={() => void togglePreview(m)}>▶</button>
             <button className="lc-place" title={`đặt tại frame ${frame}`}
                     data-testid={`place-${m.name}`}
                     onClick={() => onPlace(m.id, Math.round(m.duration_secs * fps))}>+A1</button>
           </li>
         ))}
-        {items.length === 0 && <li className="lc-none">chưa có nhạc — thêm một file</li>}
+        {visible.length === 0 && (
+          <li className="lc-none">{items.length === 0 ? 'chưa có nhạc — thêm một file' : 'không tìm thấy nhạc'}</li>
+        )}
       </ul>
     </section>
   );

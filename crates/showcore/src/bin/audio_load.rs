@@ -46,11 +46,10 @@ fn main() {
     let mut project = Project::new("load");
     for i in 0..cues {
         let mut c = Cue::new(format!("c{i}"), format!("cue {i}"));
-        c.mode = CueMode::Trigger;
+        c.default_mode = CueMode::Trigger;
         c.osc_address = "/x".into();
-        c.args = vec![OscArg::Int(1)];
-        c.trigger_frame = i as u64 * 6;
-        project.add_cue(c).ok();
+        c.default_args = vec![OscArg::Int(1)];
+        project.add_placed_cue(c, i as u64 * 6, "v1").ok();
     }
     let mut engine = PlaybackEngine::new(project, 0);
     engine.set_mode(OutputMode::Live);

@@ -28,15 +28,23 @@ export default function Mini() {
     catch (e) { setErr(String(e)); }
   };
 
+  // The mini window shows the song that is actually playing, which is not
+  // necessarily the song the main window has selected.
   const cues = snap?.cues ?? [];
   const frame = snap?.frame ?? 0;
   const playing = snap?.state === 'playing';
-  const next = cues.filter((c) => c.enabled && c.trigger_frame >= frame)
-                   .sort((a, b) => a.trigger_frame - b.trigger_frame)[0];
-  const previous = cues.filter((c) => c.enabled && c.trigger_frame < frame)
-                       .sort((a, b) => b.trigger_frame - a.trigger_frame)[0];
-  const last = cues.length ? cues[cues.length - 1] : null;
-  const remaining = last ? Math.max(0, last.trigger_frame - frame) : 0;
+  const song = snap?.playing_song ?? snap?.active_folder ?? null;
+  const nameOf = (cueId: string) => cues.find((c) => c.id === cueId)?.name ?? '—';
+  const mine = (snap?.instances ?? []).filter((i) => !song || i.folder_id === song);
+  const upcoming = mine.filter((i) => i.enabled && i.start_frame >= frame)
+                       .sort((a, b) => a.start_frame - b.start_frame);
+  const past = mine.filter((i) => i.enabled && i.start_frame < frame)
+                   .sort((a, b) => b.start_frame - a.start_frame);
+  const next = upcoming[0];
+  const previous = past[0];
+  const last = mine.reduce((m, i) => Math.max(m, i.start_frame), 0);
+  const remaining = last ? Math.max(0, last - frame) : 0;
+  const cueCount = mine.length;
 
   const goto = (f: number) => act(() => api.seek(Math.max(0, f)));
 
@@ -44,7 +52,7 @@ export default function Mini() {
     <div className="mini" data-testid="mini-root">
       <div className="mini-head">
         <span className="mini-title" data-testid="mini-title">
-          {snap ? `${cues.length} cue${cues.length === 1 ? '' : 's'}` : '…'}
+          {snap ? `${cueCount} lần · ${song ?? '—'}` : '…'}
         </span>
         <span className="spacer" />
         <button data-testid="mini-pin" className={pinned ? 'on' : ''}
@@ -64,14 +72,14 @@ export default function Mini() {
 
       <div className="mini-cues">
         <div className="mini-cue prev" data-testid="mini-prev-cue"
-             onClick={() => previous && goto(previous.trigger_frame)}>
+             onClick={() => previous && goto(previous.start_frame)}>
           <span className="lbl">PREV</span>
-          <span className="val">{previous ? previous.name : '—'}</span>
+          <span className="val">{previous ? nameOf(previous.cue_id) : '—'}</span>
         </div>
         <div className="mini-cue next" data-testid="mini-next-cue"
-             onClick={() => next && goto(next.trigger_frame)}>
+             onClick={() => next && goto(next.start_frame)}>
           <span className="lbl">NEXT</span>
-          <span className="val">{next ? next.name : '—'}</span>
+          <span className="val">{next ? nameOf(next.cue_id) : '—'}</span>
         </div>
         <div className="mini-cue rem">
           <span className="lbl">REMAIN</span>
@@ -81,7 +89,7 @@ export default function Mini() {
 
       <div className="mini-transport">
         <button data-testid="mini-prev" title="previous cue"
-                onClick={() => previous && goto(previous.trigger_frame)}>⏮</button>
+                onClick={() => previous && goto(previous.start_frame)}>⏮</button>
         <button data-testid="mini-play" title="play" className={playing ? 'active' : ''}
                 onClick={() => act(() => api.play())}>▶</button>
         <button data-testid="mini-pause" title="pause"
@@ -89,7 +97,7 @@ export default function Mini() {
         <button data-testid="mini-stop" title="stop"
                 onClick={() => act(() => api.stop())}>■</button>
         <button data-testid="mini-next" title="next cue"
-                onClick={() => next && goto(next.trigger_frame)}>⏭</button>
+                onClick={() => next && goto(next.start_frame)}>⏭</button>
       </div>
 
       {err && <div className="mini-err" data-testid="mini-err">{err}</div>}

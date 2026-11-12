@@ -11,6 +11,22 @@ use super::AudioSink;
 use crate::time::Rate;
 
 /// One playing clip.
+/// How a voice obtains its playback position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VoiceMode {
+    /// An audio appearance on a song's timeline: position follows the show clock,
+    /// and the voice is only audible inside its own `[start, start+duration)`.
+    Timeline,
+    /// A Music-library preview: the show clock does not drive it, so it keeps
+    /// playing while the transport is stopped or paused. `speed` scales how much
+    /// source is consumed per rendered frame and must never touch the mix rate.
+    Preview { speed: f32 },
+}
+
+impl Default for VoiceMode {
+    fn default() -> Self { VoiceMode::Timeline }
+}
+
 pub struct Voice {
     pub id: String,
     pub source: Box<dyn AudioSource>,
@@ -30,6 +46,12 @@ pub struct Voice {
     pub src_cursor: f64,
     /// Fractional part of the source read position, carried between blocks.
     pub resampler_phase: f64,
+    /// Clock-driven or free-running (see `VoiceMode`).
+    pub mode: VoiceMode,
+}
+
+fn preview_speed(m: &VoiceMode) -> f32 {
+    match m { VoiceMode::Preview { speed } => *speed, VoiceMode::Timeline => 1.0 }
 }
 
 impl Voice {
@@ -45,6 +67,7 @@ impl Voice {
             resampler: None,
             src_cursor: f64::NAN,
             resampler_phase: 0.0,
+            mode: VoiceMode::Timeline,
         }
     }
 
@@ -52,7 +75,14 @@ impl Voice {
     /// decide whether a re-seek is needed.
     fn source_position_guess(&self) -> f64 { self.src_cursor }
 
+    pub fn is_preview(&self) -> bool { matches!(self.mode, VoiceMode::Preview { .. }) }
+
+    /// The preview id is fixed so "one preview at a time" is enforced by identity
+    /// rather than by counting.
+    pub const PREVIEW_ID: &'static str = "__preview__";
+
     pub fn is_active_at(&self, frame: f64) -> bool {
+        if self.is_preview() { return !self.source.finished(); }
         if frame + 1e-9 < self.start_frame as f64 { return false; }
         if self.duration_frames > 0 {
             frame < (self.start_frame + self.duration_frames) as f64
@@ -163,6 +193,35 @@ impl Mixer {
         self.resample_quality = quality;
         self.prepare_resamplers();
     }
+    /// Start (or replace) the single Music-library preview.
+    ///
+    /// Any existing preview is dropped first, so two files can never play at once.
+    /// The preview never enters the timeline: it carries no clip, no cue and no
+    /// document state.
+    pub fn set_preview(&mut self, source: Box<dyn AudioSource>, speed: f32) -> Result<(), String> {
+        let speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+        self.voices.retain(|v| !v.is_preview());
+        let mut v = Voice::new(Voice::PREVIEW_ID, source, 0);
+        v.mode = VoiceMode::Preview { speed };
+        self.add_voice(v);
+        Ok(())
+    }
+
+    pub fn clear_preview(&mut self) { self.voices.retain(|v| !v.is_preview()); }
+
+    pub fn preview_count(&self) -> usize { self.voices.iter().filter(|v| v.is_preview()).count() }
+
+    /// Show audio only: preview is not part of the timeline's voice count.
+    pub fn timeline_voice_count(&self) -> usize { self.voices.iter().filter(|v| !v.is_preview()).count() }
+
+    pub fn set_preview_speed(&mut self, speed: f32) -> bool {
+        let s = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+        if let Some(v) = self.voices.iter_mut().find(|v| v.is_preview()) {
+            v.mode = VoiceMode::Preview { speed: s };
+            true
+        } else { false }
+    }
+
     pub fn remove_voice(&mut self, id: &str) { self.voices.retain(|v| v.id != id); }
     pub fn clear(&mut self) { self.voices.clear(); }
     pub fn voices(&self) -> &[Voice] { &self.voices }
@@ -192,6 +251,9 @@ impl Mixer {
         self.cuts.push(show_frame);
         self.cuts.push(show_frame + span_show);
         for v in self.voices.iter() {
+            // A preview has no timeline window, so it must never create a split
+            // point: doing so would zero the buffer at arbitrary places.
+            if v.is_preview() { continue; }
             let start = v.start_frame as f64;
             let end = if v.duration_frames > 0 {
                 start + v.duration_frames as f64
@@ -267,9 +329,17 @@ impl Mixer {
         let mut mixed = 0u32;
 
         for v in self.voices.iter_mut() {
-            if !v.is_active_at(show_frame) { continue; }
+            let preview = matches!(v.mode, VoiceMode::Preview { .. });
+            if preview {
+                if v.source.finished() { continue; }
+            } else if !v.is_active_at(show_frame) {
+                continue;
+            }
             // Where inside this clip does the buffer start, in show frames?
-            let clip_pos = show_frame - v.start_frame as f64;
+            //
+            // For a preview that is its own rendered position, because the show
+            // clock is standing still while the operator listens.
+            let clip_pos = if preview { v.rendered_frames } else { show_frame - v.start_frame as f64 };
             let drift = clip_pos - v.rendered_frames;
             if drift.abs() > self.resync_threshold_frames {
                 // A seek or a large stall: re-anchor rather than smear audio.
@@ -301,6 +371,11 @@ impl Mixer {
             // produced a measured +0.34% pitch error.)
             let src_ch = v.source.format().channels as usize;
             let src_rate = v.source.format().sample_rate;
+
+            if preview {
+                // Free-running: consume its own position, scaled by preview speed.
+                v.rendered_frames += show_frames_in_buffer * preview_speed(&v.mode) as f64;
+            }
 
             if src_rate == device_sr {
                 let need = frames * src_ch;
@@ -394,6 +469,9 @@ impl Mixer {
 
         self.stats.frames_rendered += frames as u64;
         self.stats.voices_mixed_max = self.stats.voices_mixed_max.max(mixed);
+        // Release a preview that has run out, so a finished file cannot linger as a
+        // silent voice and keep inflating the diagnostics count.
+        self.voices.retain(|v| !(v.is_preview() && v.source.finished()));
         let _ = show_frame + show_frames_in_buffer;
     }
 }
@@ -673,5 +751,164 @@ mod src_debug {
         let consumed = m.voices()[0].src_cursor;
         assert!((consumed - 44_100.0).abs() < 300.0,
                 "1 s of device audio must consume ~44100 source frames, got {consumed}");
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    //! The Music-library preview voice.
+    //!
+    //! It shares the mixer (one output path, one device) but must not be driven by
+    //! the show clock: the operator listens to a file while the show is stopped or
+    //! paused, so `show_frame` never advances. That is the whole reason the voice
+    //! carries its own rendered position.
+    use super::*;
+    use crate::audio::source::{SourceFormat, ToneSource};
+
+    fn fmt(sr: u32) -> SourceFormat { SourceFormat { sample_rate: sr, channels: 2 } }
+
+    fn preview_voice(id: &str) -> Voice {
+        let mut v = Voice::new(id, Box::new(ToneSource::new(fmt(48_000), 480_000, 440.0)), 0);
+        v.mode = VoiceMode::Preview { speed: 1.0 };
+        v
+    }
+
+    #[test]
+    fn a_preview_voice_renders_while_the_show_clock_is_stopped() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        m.add_voice(preview_voice("p"));
+        let mut buf = vec![0.0f32; 480];
+        // The show position never moves; without free-running this would be silent.
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        assert!(buf.iter().any(|&x| x.abs() > 0.0),
+                "preview must be audible while the transport is stopped");
+    }
+
+    #[test]
+    fn preview_keeps_playing_across_repeated_stopped_buffers() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        m.add_voice(preview_voice("p"));
+        let mut buf = vec![0.0f32; 480];
+        let mut loud_blocks = 0;
+        for _ in 0..10 {
+            m.render_at(0.0, &mut buf, 2, 48_000);
+            if buf.iter().any(|&x| x.abs() > 0.0) { loud_blocks += 1; }
+        }
+        assert_eq!(loud_blocks, 10, "every block must still produce audio");
+        assert!(m.voices()[0].rendered_frames > 0.0, "preview must advance on its own");
+    }
+
+    #[test]
+    fn changing_the_preview_stops_the_previous_file() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        m.set_preview(Box::new(ToneSource::new(fmt(48_000), 480_000, 440.0)), 1.0)
+            .expect("first preview");
+        m.set_preview(Box::new(ToneSource::new(fmt(48_000), 480_000, 880.0)), 1.0)
+            .expect("second preview");
+        assert_eq!(m.preview_count(), 1, "only one preview may ever exist");
+        assert_eq!(m.voices().iter().filter(|v| matches!(v.mode, VoiceMode::Preview { .. })).count(), 1);
+    }
+
+    #[test]
+    fn preview_does_not_touch_timeline_voices() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        let mut tv = Voice::new("t", Box::new(ToneSource::new(fmt(48_000), 480_000, 220.0)), 0);
+        tv.duration_frames = 1000;
+        m.add_voice(tv);
+        m.set_preview(Box::new(ToneSource::new(fmt(48_000), 480_000, 880.0)), 1.0).unwrap();
+
+        let mut buf = vec![0.0f32; 480];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        assert_eq!(m.preview_count(), 1);
+        assert_eq!(m.voice_count(), 2);
+        assert_eq!(m.timeline_voice_count(), 1, "diagnostics must not count preview as show audio");
+        // A timeline voice mirrors the show clock, so rendering twice at the same
+        // position must leave it exactly where it was. The preview, by contrast,
+        // keeps moving on its own.
+        let tv_first = m.voices().iter().find(|v| v.id == "t").unwrap().rendered_frames;
+        let pv_first = m.voices().iter().find(|v| v.is_preview()).unwrap().rendered_frames;
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        let tv_second = m.voices().iter().find(|v| v.id == "t").unwrap().rendered_frames;
+        let pv_second = m.voices().iter().find(|v| v.is_preview()).unwrap().rendered_frames;
+        assert_eq!(tv_first, tv_second,
+                   "a stopped show must not advance its timeline voice");
+        assert!(pv_second > pv_first, "the preview must advance independently");
+    }
+
+    #[test]
+    fn preview_speed_changes_consumption_not_the_mixer_rate() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        let rate_before = m.rate;
+        m.set_preview(Box::new(ToneSource::new(fmt(48_000), 4_800_000, 440.0)), 2.0).unwrap();
+        let mut buf = vec![0.0f32; 480];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        let v = m.voices().iter().find(|v| matches!(v.mode, VoiceMode::Preview { .. })).unwrap();
+        // 2x speed consumes twice the show time per rendered block.
+        assert!((v.rendered_frames - 2.0 * (240.0 / 48_000.0) * 30.0).abs() < 0.2,
+                "expected ~2x consumption, got {}", v.rendered_frames);
+        assert_eq!(m.rate, rate_before, "preview speed must never change the show rate");
+    }
+
+    #[test]
+    fn a_preview_is_not_a_cut_boundary() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        m.set_preview(Box::new(ToneSource::new(fmt(48_000), 480_000, 440.0)), 1.0).unwrap();
+        let mut buf = vec![0.0f32; 480];
+        // Would panic or mis-split if the preview's (absent) end were treated as one.
+        let end = m.render_at(0.0, &mut buf, 2, 48_000);
+        assert!((end - 240.0 / 48_000.0 * 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clearing_the_preview_leaves_timeline_voices_alone() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        let mut tv = Voice::new("t", Box::new(ToneSource::new(fmt(48_000), 480_000, 220.0)), 0);
+        tv.duration_frames = 1000;
+        m.add_voice(tv);
+        m.set_preview(Box::new(ToneSource::new(fmt(48_000), 480_000, 880.0)), 1.0).unwrap();
+        m.clear_preview();
+        assert_eq!(m.preview_count(), 0);
+        assert_eq!(m.timeline_voice_count(), 1);
+    }
+
+    #[test]
+    fn a_voice_defaults_to_timeline_mode() {
+        let v = Voice::new("x", Box::new(ToneSource::new(fmt(48_000), 4800, 440.0)), 0);
+        assert_eq!(v.mode, VoiceMode::Timeline,
+                   "existing voices must keep clock-driven behaviour by default");
+    }
+
+    #[test]
+    fn a_finished_preview_stops_being_rendered() {
+        let mut m = Mixer::new(Rate::FPS_30);
+        // 100 source frames: exhausted almost immediately
+        m.set_preview(Box::new(ToneSource::new(fmt(48_000), 100, 440.0)), 1.0).unwrap();
+        let mut buf = vec![0.0f32; 480];
+        for _ in 0..5 { m.render_at(0.0, &mut buf, 2, 48_000); }
+        assert_eq!(m.preview_count(), 0, "an exhausted preview must release its voice");
+    }
+}
+
+/// Whether a Music-library audition is allowed in this transport state.
+///
+/// The rule is a policy decision, not a UI detail: several callers must obey it
+/// (the library panel, keyboard shortcuts, remote actions), so it lives here and
+/// is tested once.
+pub fn preview_allowed(state: crate::TransportState) -> bool {
+    !matches!(state, crate::TransportState::Playing)
+}
+
+#[cfg(test)]
+mod preview_policy_tests {
+    use super::*;
+    use crate::TransportState;
+
+    #[test]
+    fn auditioning_is_blocked_only_while_the_show_plays() {
+        assert!(!preview_allowed(TransportState::Playing),
+                "listening to the library during a live show could mask a cue");
+        assert!(preview_allowed(TransportState::Stopped));
+        assert!(preview_allowed(TransportState::Paused));
     }
 }

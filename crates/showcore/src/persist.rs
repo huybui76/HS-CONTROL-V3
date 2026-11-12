@@ -103,10 +103,185 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
         value["schema_version"] = serde_json::json!(2);
     }
 
+    // v2 -> v3: cue instances became a first-class table. A v2 document put every
+    // cue straight on the timeline (`placed` + `trigger_frame`), with `Clip` rows
+    // as a second, parallel way to do the same for cues and the only way to do it
+    // for audio. v3 keeps one table per concern: `instances` for cue appearances,
+    // `clips` for audio only.
+    if found < 3 {
+        migrate_v2_to_v3(&mut value);
+        value["schema_version"] = serde_json::json!(3);
+    }
+
+    // Every step above is additive, but the document must still claim the version
+    // this binary writes. Stamping it here keeps `migrated_from` honest and makes
+    // a second pass a no-op.
+    value["schema_version"] = serde_json::json!(SCHEMA_VERSION);
+
     let project: Project = serde_json::from_value(value)
         .map_err(|e| ProjectError::Malformed(e.to_string()))?;
     project.validate()?;
     Ok(Loaded { project, migrated_from })
+}
+
+/// Turn a v2 document's cue-on-timeline representation into `instances`.
+///
+/// Rules, in order of authority:
+///  * `placed == true` means the cue is visible on the timeline at
+///    `trigger_frame`; that becomes one instance on V1 with the cue's duration.
+///  * A `Clip` that points at a cue is the same statement made twice. If it
+///    duplicates an instance we already minted at the same start, it is merged,
+///    not added — otherwise every migrated document would double up.
+///  * A `Clip` with media is audio: it stays in `clips`, gains the folder it
+///    belongs to, and keeps its trim as `source_in_secs`/`source_out_secs`.
+///  * A cue with no folder adopts the active folder, so it is never orphaned.
+fn migrate_v2_to_v3(value: &mut serde_json::Value) {
+    use serde_json::{json, Map, Value};
+
+    let folder_id = value.get("active_folder_id").and_then(|v| v.as_str())
+        .unwrap_or("main").to_string();
+    let fps = value.get("rate")
+        .and_then(|r| {
+            let num = r.get("num").and_then(|v| v.as_f64())?;
+            let den = r.get("den").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            if den > 0.0 { Some(num / den) } else { None }
+        })
+        .filter(|f| *f > 0.0)
+        .unwrap_or(30.0);
+
+    // --- 1. adopt orphan cues so nothing disappears -----------------------
+    let folder_ids: Vec<String> = value.get("folders").and_then(|f| f.as_array())
+        .map(|a| a.iter().filter_map(|f| f.get("id").and_then(|v| v.as_str()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    if let Some(cues) = value.get_mut("cues").and_then(|c| c.as_object_mut()) {
+        for cue in cues.values_mut() {
+            let Some(o) = cue.as_object_mut() else { continue };
+            let owner = o.get("folder_id").and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && folder_ids.iter().any(|f| f == s))
+                .map(str::to_string);
+            let owner = match owner {
+                Some(f) => f,
+                None => { o.insert("folder_id".into(), json!(folder_id)); folder_id.clone() }
+            };
+            let _ = owner;
+        }
+    }
+    // Ensure every cue appears in its folder's ordered child list exactly once,
+    // otherwise the sidebar would not show it.
+    let cue_owner: Vec<(String, String)> = value.get("cues").and_then(|c| c.as_object())
+        .map(|m| m.iter().filter_map(|(id, c)| {
+            c.get("folder_id").and_then(|v| v.as_str()).map(|f| (id.clone(), f.to_string()))
+        }).collect())
+        .unwrap_or_default();
+    if let Some(folders) = value.get_mut("folders").and_then(|f| f.as_array_mut()) {
+        for folder in folders.iter_mut() {
+            let Some(o) = folder.as_object_mut() else { continue };
+            let fid = o.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut children: Vec<String> = o.get("children").and_then(|c| c.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            for (cue_id, owner) in &cue_owner {
+                if owner == &fid && !children.contains(cue_id) {
+                    children.push(cue_id.clone());
+                }
+            }
+            o.insert("children".into(), json!(children));
+        }
+    }
+
+    // --- 2. seed instances from cues that were on the timeline ------------
+    let mut instances: Map<String, Value> = Map::new();
+    let mut minted: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
+    let cue_snapshot: Vec<(String, Value)> = value.get("cues").and_then(|c| c.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let mut n = 0u64;
+    for (cue_id, cue) in &cue_snapshot {
+        let placed = cue.get("placed").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !placed { continue; }
+        let start = cue.get("trigger_frame").and_then(|v| v.as_u64()).unwrap_or(0);
+        let dur = cue.get("duration_frames").and_then(|v| v.as_u64()).unwrap_or(90).max(1);
+        let owner = cue.get("folder_id").and_then(|v| v.as_str()).unwrap_or(&folder_id).to_string();
+        n += 1;
+        let id = format!("inst-{n}");
+        instances.insert(id.clone(), json!({
+            "id": id,
+            "folder_id": owner,
+            "cue_id": cue_id,
+            "start_frame": start,
+            "duration_frames": dur,
+            "track": "v1",
+            "args": cue.get("args").cloned().unwrap_or_else(|| json!([])),
+            "mode": cue.get("mode").cloned().unwrap_or_else(|| json!("trigger")),
+            "enabled": cue.get("enabled").cloned().unwrap_or_else(|| json!(true)),
+            "protocol": cue.get("protocol").cloned().unwrap_or_else(|| json!("osc")),
+        }));
+        minted.insert((cue_id.clone(), start));
+    }
+
+    // --- 3. fold cue clips in, and keep audio clips -----------------------
+    let clips_snapshot: Vec<(String, Value)> = value.get("clips").and_then(|c| c.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let mut audio: Map<String, Value> = Map::new();
+    for (clip_id, clip) in &clips_snapshot {
+        let cue_ref = clip.get("cue_id").and_then(|v| v.as_str()).map(str::to_string);
+        let media_ref = clip.get("media_id").and_then(|v| v.as_str()).map(str::to_string);
+        if let Some(cue_id) = cue_ref {
+            let start = clip.get("start_frame").and_then(|v| v.as_u64()).unwrap_or(0);
+            if minted.contains(&(cue_id.clone(), start)) { continue; }
+            let owner = clip.get("folder_id").and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| value.get("cues").and_then(|c| c.get(&cue_id))
+                    .and_then(|c| c.get("folder_id")).and_then(|v| v.as_str()).map(str::to_string))
+                .unwrap_or_else(|| folder_id.clone());
+            n += 1;
+            let id = format!("inst-{n}");
+            instances.insert(id.clone(), json!({
+                "id": id,
+                "folder_id": owner,
+                "cue_id": cue_id,
+                "start_frame": start,
+                "duration_frames": clip.get("duration_frames").and_then(|v| v.as_u64()).unwrap_or(0).max(1),
+                "track": clip.get("track").and_then(|v| v.as_str()).unwrap_or("v1"),
+                "args": [],
+                "mode": "trigger",
+                "enabled": true,
+                "protocol": "osc",
+            }));
+            minted.insert((cue_id, start));
+            continue;
+        }
+        if media_ref.is_some() {
+            let mut c = clip.as_object().cloned().unwrap_or_default();
+            c.remove("cue_id");
+            if c.get("folder_id").and_then(|v| v.as_str()).is_none() {
+                c.insert("folder_id".into(), json!(folder_id));
+            }
+            if c.get("source_in_secs").is_none() {
+                let legacy = c.get("audio_offset_secs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                c.insert("source_in_secs".into(), json!(legacy));
+            }
+            c.remove("audio_offset_secs");
+            if c.get("source_out_secs").is_none() {
+                let in_secs = c.get("source_in_secs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let dur = c.get("duration_frames").and_then(|v| v.as_u64()).unwrap_or(0);
+                if dur > 0 {
+                    let out = in_secs + dur as f64 / fps;
+                    c.insert("source_out_secs".into(), json!(out));
+                }
+            }
+            if c.get("track").and_then(|v| v.as_str()).is_none() {
+                c.insert("track".into(), json!("a1"));
+            }
+            audio.insert(clip_id.clone(), Value::Object(c));
+        }
+    }
+
+    if let Some(o) = value.as_object_mut() {
+        o.insert("instances".into(), Value::Object(instances));
+        o.insert("clips".into(), Value::Object(audio));
+    }
 }
 
 /// Serialize with the schema version stamped and keys in a stable order.
@@ -376,18 +551,21 @@ mod migration_tests {
 
     #[test]
     fn migration_keeps_existing_cues_visible_on_the_timeline() {
-        // THE BUG THIS FIXES: `placed` defaults to false, so without the migration
-        // every cue from a v1 file disappears from the timeline.
+        // THE BUG THIS FIXES: a v1 file has no instances, so without migration
+        // every cue would vanish from the timeline even though it was placed.
         let loaded = migrate(v1_doc(true)).unwrap();
-        let cue = &loaded.project.cues["cue-1"];
-        assert!(cue.placed, "a v1 cue must not silently leave the timeline");
+        let inst = loaded.project.instances.values()
+            .find(|i| i.cue_id == "cue-1").expect("a placed v1 cue must gain an appearance");
+        assert_eq!(inst.start_frame, 0);
+        assert_eq!(inst.track, "v1");
     }
 
     #[test]
     fn a_v1_cue_with_a_nonzero_trigger_is_placed() {
         let loaded = migrate(v1_doc(false)).unwrap();
-        assert!(loaded.project.cues["cue-1"].placed,
-                "a cue at frame 300 was placed by definition");
+        let inst = loaded.project.instances.values()
+            .find(|i| i.cue_id == "cue-1").expect("a cue at frame 300 was placed by definition");
+        assert_eq!(inst.start_frame, 300);
     }
 
     #[test]
@@ -421,5 +599,186 @@ mod migration_tests {
         assert_eq!(loaded.project.folders[0].tracks.len(), 1,
                    "top-level tracks must move into the folder, not be lost");
         assert_eq!(loaded.migrated_from, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod instance_persistence_tests {
+    //! Round-trip of the v3 document, and the two isolation rules that the whole
+    //! redesign exists for: a cue's appearances share only name/address/colour,
+    //! and appearances never leak between songs.
+    use super::*;
+    use crate::model::cue::{Cue, CueMode, OscArg};
+    use crate::model::instance::CueInstance;
+
+    fn project() -> Project {
+        let mut p = Project::new("Round trip");
+        let mut c = Cue::new("q1", "OPENING");
+        c.osc_address = "/composition/layers/1/clips/1/connect".into();
+        c.color = "#4aa3e0".into();
+        c.default_args = vec![OscArg::Int(7)];
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+
+        let cue = p.cues.get("q1").unwrap().clone();
+        // three appearances, deliberately with different starts, lengths and lanes
+        for (id, start, dur, track) in [("i1", 0u64, 90u64, "v3"), ("i2", 600, 150, "v2"), ("i3", 1200, 60, "r1")] {
+            let mut inst = CueInstance::from_cue(id, &cue, start, track);
+            inst.duration_frames = dur;
+            p.add_instance(inst).unwrap();
+        }
+        // a second song with its own copy of the cue
+        p.add_folder("b2", "Bài 2").unwrap();
+        let copy = p.copy_cue_to_folder("q1", "b2", "q1-copy").unwrap();
+        let c2 = p.cues.get(&copy).unwrap().clone();
+        p.add_instance(CueInstance::from_cue("j1", &c2, 300, "v1")).unwrap();
+        p
+    }
+
+    #[test]
+    fn instances_survive_a_save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("hs-inst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = project();
+        save_package(&dir, &src).unwrap();
+        let back = load_package(&dir).unwrap().project;
+        assert_eq!(back.instances.len(), src.instances.len());
+        for (id, want) in &src.instances {
+            let got = back.instances.get(id).expect("instance must survive");
+            assert_eq!(got.start_frame, want.start_frame, "start of {id}");
+            assert_eq!(got.duration_frames, want.duration_frames, "length of {id}");
+            assert_eq!(got.track, want.track, "lane of {id}");
+            assert_eq!(got.cue_id, want.cue_id);
+            assert_eq!(got.folder_id, want.folder_id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_lengths_survive_the_round_trip() {
+        let dir = std::env::temp_dir().join(format!("hs-len-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save_package(&dir, &project()).unwrap();
+        let back = load_package(&dir).unwrap().project;
+        assert_eq!(back.instances["i1"].duration_frames, 90);
+        assert_eq!(back.instances["i2"].duration_frames, 150);
+        assert_eq!(back.instances["i3"].duration_frames, 60);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appearances_stay_inside_their_song_after_reload() {
+        let dir = std::env::temp_dir().join(format!("hs-songs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save_package(&dir, &project()).unwrap();
+        let back = load_package(&dir).unwrap().project;
+        assert_eq!(back.instances_of_folder("main").len(), 3);
+        assert_eq!(back.instances_of_folder("b2").len(), 1);
+        // and the two cue definitions are separate objects
+        assert_ne!(back.cues["q1"].id, back.cues["q1-copy"].id);
+        assert_eq!(back.cues["q1-copy"].folder_id.as_deref(), Some("b2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editing_a_copy_after_reload_leaves_the_original_alone() {
+        let dir = std::env::temp_dir().join(format!("hs-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save_package(&dir, &project()).unwrap();
+        let mut back = load_package(&dir).unwrap().project;
+        back.cues.get_mut("q1-copy").unwrap().name = "RENAMED".into();
+        assert_eq!(back.cues["q1"].name, "OPENING");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_song_colour_round_trips_and_does_not_touch_cues() {
+        let dir = std::env::temp_dir().join(format!("hs-col-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut src = project();
+        src.set_folder_color("b2", "#f24d45").unwrap();
+        save_package(&dir, &src).unwrap();
+        let back = load_package(&dir).unwrap().project;
+        let b2 = back.folders.iter().find(|f| f.id == "b2").unwrap();
+        assert_eq!(b2.color, "#f24d45");
+        assert_eq!(back.cues["q1"].color, "#4aa3e0", "a song colour must not repaint cues");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_default_duration_is_the_cue_default_not_a_shared_length() {
+        let p = project();
+        assert_eq!(p.cues["q1"].default_duration_frames, 90);
+        // each appearance kept what it was born with
+        assert_eq!(p.instances["i2"].duration_frames, 150);
+    }
+
+    #[test]
+    fn a_saved_document_never_writes_legacy_timeline_fields_on_a_cue() {
+        let dir = std::env::temp_dir().join(format!("hs-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save_package(&dir, &project()).unwrap();
+        let raw = std::fs::read_to_string(dir.join("project.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let cue = v["cues"].get("q1").unwrap();
+        for gone in ["trigger_frame", "placed"] {
+            assert!(cue.get(gone).is_none(),
+                    "a cue must not carry the legacy {gone:?} field any more");
+        }
+        assert!(v["instances"].is_object(), "instances are their own table");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_document_claims_schema_v3() {
+        let dir = std::env::temp_dir().join(format!("hs-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save_package(&dir, &project()).unwrap();
+        let raw = std::fs::read_to_string(dir.join("project.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["schema_version"], 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_v2_document_gains_instances_without_losing_its_cues() {
+        // The exact shape v2 wrote: a placed cue on the timeline, plus an audio clip.
+        let v2 = serde_json::json!({
+            "schema_version": 2,
+            "name": "old",
+            "active_folder_id": "main",
+            "rate": { "num": 30, "den": 1 },
+            "folders": [{ "id": "main", "name": "Chính", "color": "", "offset_frames": 0,
+                          "children": ["c1"],
+                          "tracks": [
+                            {"id":"v3","name":"V3","kind":"video"},
+                            {"id":"v2","name":"V2","kind":"video"},
+                            {"id":"v1","name":"V1","kind":"video"},
+                            {"id":"a1","name":"A1","kind":"audio"}
+                          ]}],
+            "cues": {
+                "c1": { "id":"c1","name":"Old","protocol":"osc","mode":"hold",
+                        "osc_address":"/old","args":[{"type":"int","value":1}],
+                        "enabled":true,"duration_frames":45,"trigger_frame":300,
+                        "color":"","placed":true,"folder_id":"main" }
+            },
+            "clips": {
+                "a1": { "id":"a1","track":"a1","start_frame":0,"duration_frames":900,
+                        "media_id":"m1","audio_offset_secs":12.0 }
+            },
+            "media": [{ "id":"m1","name":"x.wav","relative_path":"media/x.wav",
+                        "duration_secs":60.0,"sample_rate":44100 }]
+        });
+        let loaded = migrate(v2).unwrap();
+        let p = loaded.project;
+        assert_eq!(loaded.migrated_from, Some(2));
+        let inst = p.instances.values().find(|i| i.cue_id == "c1").expect("placed cue kept");
+        assert_eq!(inst.start_frame, 300, "the trigger frame becomes the appearance start");
+        assert_eq!(inst.duration_frames, 45);
+        assert_eq!(inst.mode, CueMode::Hold, "the instance keeps the cue's old mode");
+        let clip = p.clips.get("a1").expect("audio clip kept");
+        assert_eq!(clip.source_in_secs, 12.0);
+        assert_eq!(clip.folder_id.as_deref(), Some("main"));
+        assert!(clip.source_out_secs.is_some());
     }
 }

@@ -1,31 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, makeMock, type Cue, type Snapshot } from './api';
-import { formatTimecode, applyNudge, nextCue as pickNextCue } from './timecode';
-import Timeline, { type AudioClip } from './Timeline';
-import MediaLibrary from './MediaLibrary';
+import { api, makeMock, type Cue, type CueInstance, type Snapshot } from './api';
+import { formatTimecode, applyNudge } from './timecode';
+import Timeline from './Timeline';
+import MediaLibraryUnused from './MediaLibrary';
 import OscPanel from './OscPanel';
 import LtcPanel from './LtcPanel';
 import LeftColumn, { type LeftView } from './LeftColumn';
 import ProjectBar from './ProjectBar';
 import Inspector from './Inspector';
+import CueListDrawer from './CueListDrawer';
 
 // Fallback only: the authoritative rate comes from the core snapshot.
 const DEFAULT_FPS = 30;
 
+void MediaLibraryUnused;
+
 export default function App() {
   const [snap, setSnap] = useState<Snapshot>(() => makeMock());
+  /** Selected cue *definitions* and instances share one set: an id is unique. */
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [status, setStatus] = useState<string>(api.isTauri ? 'core connected' : 'browser mock (no core)');
-  const [nextCue, setNextCue] = useState<Cue | null>(null);
-  const [audioClips, setAudioClips] = useState<AudioClip[]>([]);
   const [level, setLevel] = useState(0);
-  const [audioDiag, setAudioDiag] = useState<{ peak: number; blocks: number; voices: number; device: string } | null>(null);
-  const [rates, setRates] = useState<import('./api').RateOption[]>([]);
+  const [audioDiag, setAudioDiag] = useState<{ peak: number; blocks: number; voices: number; preview_voices?: number; device: string } | null>(null);
   const [diag, setDiag] = useState<{ sent: number; held: number; epoch: number; uptime_s: number } | null>(null);
   const [clipboardCount, setClipboardCount] = useState(0);
-  // left panel: cue search, mirroring the reference's "Tìm cue" box
-  const [cueFilter, setCueFilter] = useState('');
   const [leftView, setLeftView] = useState<LeftView>('bai');
+  const [cueListsOpen, setCueListsOpen] = useState(false);
   const [machine] = useState(() =>
     typeof navigator !== 'undefined' ? (navigator.platform || 'macOS') : 'macOS');
   const fps = useMemo(() => {
@@ -33,16 +33,22 @@ export default function App() {
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
   }, [snap.rate]);
   const snapRef = useRef(snap);
-  const peakFetchCount = useRef(0);
   const cueRev = useRef(-1);
+  /** media id -> reduced peaks, fetched once per file and never re-decoded. */
+  const [peaks, setPeaks] = useState<Record<string, [number, number][]>>({});
+  const peakFetched = useRef<Set<string>>(new Set());
   snapRef.current = snap;
+
+  const instances = snap.instances ?? [];
+  const clips = snap.clips ?? [];
+  const playingSong = snap.playing_song ?? null;
+  const activeSong = snap.active_folder;
 
   // Poll the core. Deliberately NOT the clock: the core owns time, this only reads it.
   useEffect(() => {
     let alive = true;
     const pull = async () => {
       if (!api.isTauri) {
-        // advance the mock so the UI is exercised in a browser too
         setSnap((s) => s.state === 'playing'
           ? { ...s, frame: s.frame + 1, timecode: formatTimecode(s.frame + 1, fps) }
           : s);
@@ -52,31 +58,32 @@ export default function App() {
         const t = await api.transport();
         if (!alive) return;
         setSnap((prev) => ({ ...prev, ...t }));
-        // The cue list is refetched only when the document revision changed.
         if (t.revision !== cueRev.current) {
           const c = await api.cues();
           if (!alive) return;
-          // commit the revision only after a successful fetch, otherwise a single
-          // failure would permanently stop the cue list from updating
           cueRev.current = c.revision;
-          setSnap((prev) => ({ ...prev, cues: c.cues }));
+          setSnap((prev) => ({
+            ...prev, cues: c.cues, instances: c.instances, clips: c.clips,
+            folders: c.folders ?? prev.folders,
+            active_folder: c.active_folder ?? prev.active_folder,
+            playing_song: c.playing_song ?? prev.playing_song,
+            playhead: c.playhead ?? prev.playhead,
+          }));
         }
       } catch (e) { if (alive) setStatus(String(e)); }
     };
-    // one full snapshot at startup for folders/media; then transport-only polls
     if (api.isTauri) {
       api.snapshot().then((s) => {
         if (!alive) return;
         setSnap((prev) => ({
           ...prev,
-          // folders/media come from the full snapshot; the cue list is owned by
-          // the revision-driven refetch and must not be clobbered by a late
-          // startup response (that race froze the cue count in the release build)
           active_folder: s.active_folder,
           folders: s.folders,
+          instances: s.instances,
+          clips: s.clips,
+          playing_song: s.playing_song,
           cues: prev.cues.length ? prev.cues : s.cues,
         }));
-        if (cueRev.current < 0) cueRev.current = -1;
       }).catch((e) => setStatus(`startup snapshot failed: ${e}`));
     }
     const id = setInterval(pull, 33);
@@ -84,23 +91,17 @@ export default function App() {
     return () => { alive = false; clearInterval(id); };
   }, []);
 
-  // next cue from the current frame
-  useEffect(() => {
-    const upcoming = snap.cues
-      .filter((c) => c.enabled && c.trigger_frame >= snap.frame)
-      .sort((a, b) => a.trigger_frame - b.trigger_frame);
-    setNextCue(upcoming[0] ?? null);
-  }, [snap.frame, snap.cues]);
-
   const refreshCues = useCallback(async () => {
     if (!api.isTauri) return;
     try {
       const c = await api.cues();
       cueRev.current = c.revision;
       setSnap((prev) => ({
-        ...prev, cues: c.cues,
+        ...prev, cues: c.cues, instances: c.instances, clips: c.clips,
         folders: c.folders ?? prev.folders,
         active_folder: c.active_folder ?? prev.active_folder,
+        playing_song: c.playing_song ?? prev.playing_song,
+        playhead: c.playhead ?? prev.playhead,
       }));
     } catch { /* transport poll will retry */ }
   }, []);
@@ -110,10 +111,21 @@ export default function App() {
     catch (e) { setStatus(`${label} failed: ${e}`); }
   }, [refreshCues]);
 
+  // The timeline only ever shows the song being edited, never the one playing.
+  const songInstances = useMemo(
+    () => instances.filter((i) => i.folder_id === activeSong),
+    [instances, activeSong]);
+  const songClips = useMemo(
+    () => clips.filter((c) => (c.folder_id ?? activeSong) === activeSong),
+    [clips, activeSong]);
+  const songCues = useMemo(() => {
+    const f = snap.folders.find((x) => x.id === activeSong);
+    const ids = new Set(f?.children ?? []);
+    return snap.cues.filter((c) => ids.has(c.id) || c.folder_id === activeSong);
+  }, [snap.cues, snap.folders, activeSong]);
+
   const play = () => act(async () => {
     if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'playing' })); return; }
-    // The device must be attached before the clock advances, otherwise the first
-    // cue/clip is silently missed. Idempotent on the Rust side.
     try { await api.audioStart(); } catch (e) { setStatus(`audio unavailable: ${e}`); }
     await api.play();
   }, 'play');
@@ -147,43 +159,33 @@ export default function App() {
     await api.setMode(next);
   }, `mode ${snap.transport_mode === 'safe' ? 'live' : 'safe'}`);
 
-  // import/place: fetch the reduced waveform once and keep it in state
+  /** Place an audio file on the timeline of the song being edited. */
   const placeAudio = useCallback(async (mediaId: string, durationFrames: number) => {
     try {
-      if (!api.isTauri) {
-        const peaks: [number, number][] = Array.from({ length: 2048 }, (_, i) => {
-          const env = Math.sin((i / 2048) * Math.PI);
-          return [-env * 0.6, env * 0.6] as [number, number];
-        });
-        setAudioClips((c) => [...c, {
-          id: `a${c.length}`, mediaId, name: `audio-${c.length + 1}`,
-          startFrame: snapRef.current.frame, durationFrames, peaks,
-        }]);
-        setStatus('placed audio (mock)');
-        return;
-      }
+      if (!api.isTauri) { setStatus('placed audio (mock)'); return; }
       const clipId = await api.placeAudio(mediaId, 'a1', snapRef.current.frame);
-      // If the show is already running the device is live; register the clip so
-      // it becomes audible without restarting the stream.
       try { await api.audioAddClip(clipId); } catch { /* audio not started yet */ }
-      peakFetchCount.current += 1;
-      const peaks = await api.waveform(mediaId, 4096);
-      setAudioClips((c) => [...c, {
-        id: clipId, mediaId, name: clipId, startFrame: snapRef.current.frame,
-        durationFrames, peaks: peaks as [number, number][],
-      }]);
-      setStatus(`placed ${clipId} (${peaks.length} peak bins)`);
+      setStatus(`placed ${clipId}`);
+      // The clip list now comes from the document, so no local copy is needed.
+      await refreshCues();
     } catch (e) { setStatus(`place failed: ${e}`); }
-  }, []);
+    void durationFrames;
+  }, [refreshCues]);
 
+  // Waveforms are decoded once per media file and cached; zooming and scrolling
+  // must never trigger another decode.
   useEffect(() => {
     if (!api.isTauri) return;
-    api.availableRates().then(setRates).catch(() => {});
-  }, []);
+    for (const c of songClips) {
+      const mid = c.media_id;
+      if (!mid || peakFetched.current.has(mid)) continue;
+      peakFetched.current.add(mid);
+      api.waveform(mid, 4096)
+        .then((p) => { if (p && p.length) setPeaks((m) => ({ ...m, [mid]: p })); })
+        .catch(() => { peakFetched.current.delete(mid); });
+    }
+  }, [songClips]);
 
-  // Operational diagnostics: how many messages have actually gone out and how long
-  // the core has been up. This is the "did it really send?" readout an operator
-  // needs mid-show.
   useEffect(() => {
     if (!api.isTauri) return;
     const id = setInterval(() => {
@@ -192,7 +194,6 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
-  // audio level meter
   useEffect(() => {
     const id = setInterval(async () => {
       if (!api.isTauri) { setLevel((l) => Math.max(0, l * 0.8)); return; }
@@ -205,8 +206,7 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
-  // --- editing operations. Each one writes to the model through a command and
-  // then refetches, so the UI never holds its own idea of the document.
+  // --- editing operations ---------------------------------------------------
   const doCopy = async () => {
     if (!api.isTauri || selected.size === 0) return;
     const n = await api.clipsCopy([...selected]);
@@ -249,32 +249,84 @@ export default function App() {
     } catch (e) { setStatus(`delete failed: ${e}`); }
   };
 
+  /**
+   * Delete whatever is selected.
+   *
+   * An appearance is removed on its own; a cue definition takes every appearance
+   * with it. The two are different operations and must not be conflated, which is
+   * why the ids are resolved first instead of assuming everything is a clip.
+   */
+  const deleteSelection = async () => {
+    if (!api.isTauri || selected.size === 0) return;
+    const ids = [...selected];
+    const isInst = new Set(instances.map((i) => i.id));
+    const isCue = new Set(snap.cues.map((c) => c.id));
+    try {
+      for (const id of ids) {
+        if (isInst.has(id)) await api.removeInstance(id);
+        else if (isCue.has(id)) await api.removeCue(id);
+      }
+      setStatus(`đã xoá ${ids.length}`);
+      setSelected(new Set());
+      await refreshCues();
+    } catch (e) { setStatus(`xoá thất bại: ${e}`); }
+  };
+
+  /** "+ Cue": definition only. It never lands on a timeline by itself. */
   const addCue = (folderId?: string) => act(async () => {
-    if (!api.isTauri) {
-      setSnap((s) => {
-        const id = `m${s.cues.length}`;
-        return { ...s, cues: [...s.cues, { id, name: `Cue ${s.cues.length + 1}`, mode: 'trigger',
-          osc_address: '/composition/layers/1/clips/1/connect', args: [{ type: 'int', value: 1 }],
-          enabled: true, duration_frames: 90, trigger_frame: s.frame, color: '#46f0b0' }] };
-      });
-      return;
-    }
-    // folder-scoped cue: lives in the bài, not on the timeline
-    await api.addCue(folderId ? 0 : snapRef.current.frame, folderId);
-    await refreshCues();
+    if (!api.isTauri) return;
+    const id = await api.addCue(folderId ?? activeSong);
+    setSelected(new Set([id]));
   }, 'add cue');
 
   const addFolder = () => act(async () => {
     if (!api.isTauri) return;
     await api.addFolder();
-    await refreshCues();
   }, 'add bài');
+
+  const selectSong = (id: string) => act(async () => {
+    if (!api.isTauri) { setSnap((s) => ({ ...s, active_folder: id })); return; }
+    await api.selectFolder(id);
+  }, 'chọn bài');
+
+  const setSongColor = (id: string, color: string) => act(async () => {
+    if (!api.isTauri) {
+      setSnap((s) => ({ ...s, folders: s.folders.map((f) => (f.id === id ? { ...f, color } : f)) }));
+      return;
+    }
+    await api.setFolderColor(id, color);
+  }, 'màu bài');
+
+  const deleteSong = (id: string) => act(async () => {
+    if (!api.isTauri) return;
+    if (snapRef.current.folders.length <= 1) { setStatus('phải giữ ít nhất một bài'); return; }
+    await api.removeFolder(id);
+  }, 'xoá bài');
+
+  const copyCueToSong = (cueId: string, target: string) => act(async () => {
+    if (!api.isTauri) return;
+    await api.copyCueToFolder(cueId, target);
+  }, 'copy cue sang bài');
+
+  /** Place a cue definition on the timeline of the song being edited. */
+  const placeCue = (cueId: string, frame: number) => act(async () => {
+    if (!api.isTauri) return;
+    const instId = await api.addInstance(cueId, frame, 'v1');
+    setSelected(new Set([instId]));
+  }, 'đặt cue vào timeline');
+
+  /** Right-click on a cue lane: create a cue *and* its first appearance. */
+  const addCueAt = (frame: number, track: string) => act(async () => {
+    if (!api.isTauri) return;
+    const r = await api.addCueAt(frame, track);
+    setSelected(new Set([r.instance_id]));
+  }, 'add cue tại vị trí');
 
   // keyboard: mirrors the reference's verified shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
       if (e.code === 'Space') { e.preventDefault(); snapRef.current.state === 'playing' ? pause() : play(); }
       else if (e.key === 'Home') { e.preventDefault(); seek(0); }
       else if (e.key === 'ArrowRight') { e.preventDefault(); nudge(e.shiftKey ? 5 : 1); }
@@ -301,42 +353,53 @@ export default function App() {
       }
       else if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
-        selected.forEach((id) => { if (api.isTauri) api.removeCue(id); });
-        setSnap((s) => ({ ...s, cues: s.cues.filter((c) => !selected.has(c.id)) }));
-        setSelected(new Set());
+        void deleteSelection();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const inspectedCue = useMemo(() => {
-    const sel = [...selected][0];
-    if (sel) return snap.cues.find((c) => c.id === sel) ?? null;
-    return nextCue;
-  }, [selected, snap.cues, nextCue]);
+  // ---- what the inspector is looking at ------------------------------------
+  //
+  // Three cases, all resolved here so the component stays dumb:
+  //  * an instance id  -> INSTANCE mode for that appearance;
+  //  * a cue id        -> CUE mode, whose editability depends on how many times
+  //                       the cue appears (0 or 1 = full, 2+ = colour only);
+  //  * nothing         -> empty state.
+  const inspected = useMemo(() => {
+    const id = [...selected][0];
+    if (!id) return { kind: 'none' as const };
+    const inst = instances.find((i) => i.id === id);
+    if (inst) {
+      const cue = snap.cues.find((c) => c.id === inst.cue_id);
+      return cue ? { kind: 'instance' as const, cue, instance: inst } : { kind: 'none' as const };
+    }
+    const cue = snap.cues.find((c) => c.id === id);
+    if (cue) {
+      const count = instances.filter((i) => i.cue_id === cue.id).length;
+      const only = instances.find((i) => i.cue_id === cue.id);
+      return { kind: 'cue' as const, cue, count, instance: only };
+    }
+    return { kind: 'none' as const };
+  }, [selected, snap.cues, instances]);
 
-  // Remaining time = distance to the last enabled cue, like the reference's CÒN LẠI.
+  const nextCue = useMemo(() => {
+    const up = [...songInstances]
+      .filter((i) => i.enabled && i.start_frame >= snap.frame)
+      .sort((a, b) => a.start_frame - b.start_frame)[0];
+    if (!up) return null;
+    return { instance: up, cue: snap.cues.find((c) => c.id === up.cue_id) ?? null };
+  }, [songInstances, snap.cues, snap.frame]);
+
   const remaining = useMemo(() => {
-    const last = snap.cues.filter((c) => c.enabled)
-      .reduce((m, c) => Math.max(m, c.trigger_frame), 0);
+    const last = songInstances.filter((i) => i.enabled)
+      .reduce((m, i) => Math.max(m, i.start_frame + i.duration_frames), 0);
     return Math.max(0, last - snap.frame);
-  }, [snap.cues, snap.frame]);
-
-  const shownCues = useMemo(() => {
-    const q = cueFilter.trim().toLowerCase();
-    const list = q ? snap.cues.filter((c) => c.name.toLowerCase().includes(q)) : snap.cues;
-    return [...list].sort((a, b) => a.trigger_frame - b.trigger_frame);
-  }, [snap.cues, cueFilter]);
-
-  const upcoming = useMemo(
-    () => snap.cues.filter((c) => c.enabled && c.trigger_frame > snap.frame)
-      .sort((a, b) => a.trigger_frame - b.trigger_frame).slice(0, 5),
-    [snap.cues, snap.frame]);
+  }, [songInstances, snap.frame]);
 
   return (
     <div className="app">
-      {/* menu bar: the reference puts the document actions here, not in the toolbar */}
       <div className="menubar">
         <button onClick={() => addCue()}>Cue</button>
         <button onClick={() => void doCopy()}>Copy</button>
@@ -360,21 +423,43 @@ export default function App() {
       </div>
 
       <div className="main">
-        {/* ---------- LEFT: folders, cue list, media ---------- */}
         <LeftColumn
           snap={snap} fps={fps} view={leftView} onView={setLeftView}
           selected={selected} onSelect={setSelected} onSeek={seek}
-          onAddCue={(fid) => addCue(fid)} onAddFolder={addFolder} onCopy={() => void doCopy()} onCut={() => void doCut()}
+          onAddCue={(fid) => addCue(fid)} onAddFolder={addFolder}
+          onCopy={() => void doCopy()} onCut={() => void doCut()}
           onPaste={() => void doPaste()} onDelete={() => void doDelete()}
           onPlaceAudio={placeAudio}
+          onSelectSong={selectSong}
+          onSetSongColor={setSongColor}
+          onDeleteSong={deleteSong}
+          onCopyCueToSong={copyCueToSong}
+          onPlaceCue={placeCue}
+          onOpenCueLists={() => setCueListsOpen((v) => !v)}
+          cueListsOpen={cueListsOpen}
         />
 
-        {/* ---------- CENTER: readouts, transport, timeline ---------- */}
+        {cueListsOpen && (
+          <CueListDrawer
+            folderId={activeSong}
+            folderName={snap.folders.find((f) => f.id === activeSong)?.name ?? 'Bài'}
+            onLoaded={() => void refreshCues()}
+            onClose={() => setCueListsOpen(false)}
+          />
+        )}
+
         <section className="center">
           <div className="readouts">
             <div className="readout">
-              <div className="lbl">HIỆN TẠI</div>
+              <div className="lbl">HIỆN TẠI {playingSong && playingSong !== activeSong ? '· bài đang phát' : ''}</div>
               <div className="val" data-testid="tc-big">{snap.timecode}</div>
+            </div>
+            <div className="readout">
+              <div className="lbl">PLAYHEAD · {activeSong === playingSong ? 'đang phát' : 'đang sửa'}</div>
+              <div className="val" data-testid="playhead"
+                   style={{ color: activeSong === playingSong ? undefined : '#8b949e' }}>
+                {formatTimecode(snap.frame, fps)}
+              </div>
             </div>
             <div className="readout">
               <div className="lbl">CÒN LẠI</div>
@@ -383,42 +468,51 @@ export default function App() {
             <div className="readout">
               <div className="lbl">CUE TIẾP THEO</div>
               <div className="val small" data-testid="next-cue">
-                {nextCue ? nextCue.name : '—'}
+                {nextCue?.cue?.name ?? '—'}
               </div>
-              <div className="sub">{nextCue ? `${nextCue.trigger_frame}f` : 'không có cue nào'}</div>
+              <div className="sub">{nextCue ? formatTimecode(nextCue.instance.start_frame, fps) : 'không có cue nào'}</div>
             </div>
           </div>
 
           <nav className="transport">
             <button onClick={() => nudge(-5)} title="-5 s">«</button>
             <button onClick={() => nudge(-1)} title="-1 s">‹</button>
-            <button onClick={play} data-testid="play" title="Play (Space)">▶</button>
-            <button onClick={pause} data-testid="pause" title="Pause (Space)">❚❚</button>
+            <button onClick={play} data-testid="play" title="Play bài đang chọn (Space)">▶</button>
+            <button onClick={pause} data-testid="pause" title="Pause bài đang phát">❚❚</button>
             <button onClick={stop} data-testid="stop" title="Stop">■</button>
             <button onClick={() => nudge(1)} title="+1 s">›</button>
             <button onClick={() => nudge(5)} title="+5 s">»</button>
-            <button onClick={() => addCue()} title="Add cue at playhead">+ Cue</button>
-            <span className="hint">space · home · ←/→ (±1 s) · shift ±5 s</span>
+            <span className="who" data-testid="who">
+              Xem: <b>{snap.folders.find((f) => f.id === activeSong)?.name ?? activeSong}</b>
+              {playingSong && playingSong !== activeSong && (
+                <> · Đang phát: <b>{snap.folders.find((f) => f.id === playingSong)?.name ?? playingSong}</b></>
+              )}
+            </span>
             <span className="spacer" />
             <span className="hint" data-testid="status">{status}</span>
           </nav>
 
           <div className="tltools">
-            <button onClick={() => setStatus('+ V')}>+ V</button>
-            <button onClick={() => setStatus('+ A')}>+ A</button>
-            <button onClick={() => setSelected(new Set(shownCues.map((c) => c.id)))}>1 đá chọn</button>
+            <button onClick={() => setSelected(new Set(songInstances.map((i) => i.id)))}>Chọn tất cả</button>
             <button onClick={() => void doCopy()}>Sao chép</button>
             <button onClick={() => void doCut()}>Cắt</button>
             <button onClick={() => void doPaste()}>Dán</button>
             <button onClick={() => void doDelete()}>Xoá</button>
             <span className="spacer" />
-            <span className="hint">{snap.cues.length} cue · {audioClips.length} clip · {fps} fps</span>
+            <span className="hint">{songCues.length} cue · {songInstances.length} lần · {songClips.length} clip · {fps} fps</span>
           </div>
 
           <div className="tlwrap">
             <Timeline
-              cues={snap.cues} audio={audioClips} frame={snap.frame} fps={fps}
-              selected={selected} onSelect={setSelected} onSeek={seek}
+              cues={songCues}
+              instances={songInstances}
+              clips={songClips}
+              peaks={peaks}
+              frame={snap.frame}
+              fps={fps}
+              selected={selected}
+              onSelect={setSelected}
+              onSeek={seek}
               clipboardCount={clipboardCount}
               onTrim={async (id, edge, frame) => {
                 if (!api.isTauri) return;
@@ -430,17 +524,27 @@ export default function App() {
                 else if (a === 'paste') void doPaste();
                 else if (a === 'cut') void doCut();
                 else if (a === 'duplicate') void doDuplicate();
-                else if (a === 'delete') void doDelete();
-                else if (a === 'addCue') void addCue();
+                else if (a === 'delete') void deleteSelection();
               }}
-              onMoveCue={(id, f) => { if (api.isTauri) api.moveCueToFrame(id, f); }}
+              onAddCueAt={(frame, track) => void addCueAt(frame, track)}
+              onMoveInstance={(id, f, track) => {
+                if (!api.isTauri) return;
+                void api.moveInstance(id, f, track).then(refreshCues);
+              }}
             />
           </div>
+
+          {/* Inspector lives under the timeline, per the specification. */}
+          <Inspector
+            cue={inspected.kind === 'none' ? null : inspected.cue ?? null}
+            instance={inspected.kind === 'instance' ? inspected.instance : null}
+            mode={inspected.kind}
+            count={inspected.kind === 'cue' ? inspected.count : 0}
+            onChanged={() => void refreshCues()}
+          />
         </section>
 
-        {/* ---------- RIGHT: cue inspector, OSC, LTC, system ---------- */}
         <aside className="side-r">
-          <div className="pane"><Inspector cue={inspectedCue} onChanged={() => setStatus('cue edited')} /></div>
           <div className="pane"><OscPanel /></div>
           <div className="pane"><LtcPanel /></div>
           <div className="pane">
@@ -450,7 +554,7 @@ export default function App() {
             </div>
             <div className="k" data-testid="audio-diag">
               {audioDiag
-                ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · voices ${audioDiag.voices}`
+                ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · timeline ${audioDiag.voices} · preview ${audioDiag.preview_voices ?? 0}`
                 : 'audio not started'}
             </div>
             <div className="btnrow">
@@ -482,6 +586,4 @@ export default function App() {
       </div>
     </div>
   );
-
 }
-

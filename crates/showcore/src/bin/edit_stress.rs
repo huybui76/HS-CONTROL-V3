@@ -27,9 +27,9 @@ fn build(n_clips: usize, n_cues: usize) -> Project {
     for i in 0..n_cues {
         let id = format!("cue-{i}");
         let mut c = Cue::new(&id, format!("Cue {i}"));
-        c.trigger_frame = (i as u64) * 37;
+        let start = (i as u64) * 37;
         c.osc_address = "/x".into();
-        p.add_cue(c).ok();
+        p.add_placed_cue(c, start, "v1").ok();
         let clip_id = format!("clipc-{i}");
         let mut cl = Clip::new(&clip_id, "v1", (i as u64) * 37, 0);
         cl.cue_id = Some(id);
@@ -66,8 +66,8 @@ fn main() {
           applied.start_frame == 60 && applied.duration_frames == 240,
           format!("start {} dur {}", applied.start_frame, applied.duration_frames));
     check("trim advanced source-in on clip-0",
-          (applied.audio_offset_secs - 2.0).abs() < 1e-9,
-          format!("{:.4}", applied.audio_offset_secs));
+          (applied.source_in_secs - 2.0).abs() < 1e-9,
+          format!("{:.4}", applied.source_in_secs));
     let mid = p.clips.get("clip-250").unwrap();
     check("trim applied to clip-250",
           mid.start_frame == 250 * 400 + 60, format!("start {}", mid.start_frame));

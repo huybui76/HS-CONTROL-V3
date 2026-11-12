@@ -22,11 +22,10 @@ fn build(n: usize) -> Project {
     for i in 0..n {
         let id = format!("cue-{i}");
         let mut c = Cue::new(&id, format!("Cue {i}"));
-        c.mode = if i % 17 == 0 { CueMode::Hold } else { CueMode::Trigger };
+        c.default_mode = if i % 17 == 0 { CueMode::Hold } else { CueMode::Trigger };
         c.osc_address = "/composition/layers/1/clips/1/connect".into();
-        c.args = vec![OscArg::Int(1)];
-        c.trigger_frame = (i as u64) * 13;
-        c.placed = true;
+        c.default_args = vec![OscArg::Int(1)];
+        let at = (i as u64) * 13;
         p.cues.insert(id.clone(), c);
         p.folders[0].children.push(id.clone());
         let mut cl = Clip::new(&format!("clip-{i}"), "v1", (i as u64) * 13, 0);

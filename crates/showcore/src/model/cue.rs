@@ -44,6 +44,12 @@ pub enum Protocol {
     Midi,
 }
 
+impl Protocol {
+    pub fn as_str(&self) -> &'static str {
+        match self { Protocol::Osc => "osc", Protocol::Midi => "midi" }
+    }
+}
+
 /// One OSC argument. The reference supports exactly these four types.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "lowercase")]
@@ -81,29 +87,30 @@ pub struct CueArgs {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cue {
     pub id: CueId,
-    /// Folder this cue belongs to, when it was created into one.
+    /// The song that owns this cue. A cue cannot be shared across songs; moving
+    /// one across is a copy (`Project::copy_cue_to_folder`). `None` only occurs on
+    /// a cue that has not been inserted into a project yet.
     #[serde(default)]
     pub folder_id: Option<String>,
-    /// True once the cue is placed on the timeline. A cue created inside a "Bài"
-    /// starts false and stays off the canvas until it is placed.
-    #[serde(default)]
-    pub placed: bool,
     pub name: String,
+    /// Defaults handed to every *new* instance. Editing these changes only
+    /// appearances created afterwards; existing ones keep what they were born
+    /// with. (Name, address and colour are different: they are shared and are
+    /// read from this record by every appearance.)
     #[serde(default)]
-    pub protocol: Protocol,
+    pub default_protocol: Protocol,
     #[serde(default)]
-    pub mode: CueMode,
+    pub default_mode: CueMode,
+    #[serde(default)]
+    pub default_args: Vec<OscArg>,
+    #[serde(default = "default_true")]
+    pub default_enabled: bool,
+    /// Default length of a new appearance, in frames. Three seconds of real
+    /// time by default; set from the project rate when the cue is created.
+    #[serde(default = "default_duration")]
+    pub default_duration_frames: u64,
     #[serde(default)]
     pub osc_address: String,
-    #[serde(default)]
-    pub args: Vec<OscArg>,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// How long a hold/float cue keeps its value asserted.
-    #[serde(default = "default_duration")]
-    pub duration_frames: u64,
-    #[serde(default)]
-    pub trigger_frame: u64,
     #[serde(default)]
     pub color: String,
 }
@@ -116,30 +123,21 @@ impl Cue {
         Cue {
             id: id.into(),
             folder_id: None,
-            placed: false,
             name: name.into(),
-            protocol: Protocol::Osc,
-            mode: CueMode::Trigger,
+            default_protocol: Protocol::Osc,
+            default_mode: CueMode::Trigger,
             osc_address: String::new(),
-            args: vec![OscArg::Int(1)],
-            enabled: true,
-            duration_frames: default_duration(),
-            trigger_frame: 0,
+            default_args: vec![OscArg::Int(1)],
+            default_enabled: true,
+            default_duration_frames: default_duration(),
             color: "#46f0b0".into(),
         }
     }
 
-    pub fn end_frame(&self) -> u64 {
-        self.trigger_frame.saturating_add(self.duration_frames)
-    }
-
-    /// A cue produces external output only when enabled and it actually targets something.
-    pub fn is_emitting(&self) -> bool {
-        self.enabled
-            && match self.protocol {
-                Protocol::Osc => !self.osc_address.trim().is_empty(),
-                Protocol::Midi => !self.osc_address.trim().is_empty(),
-            }
+    /// A cue produces output only when it actually targets something. Whether a
+    /// particular *appearance* emits is decided by its own `enabled` flag.
+    pub fn targets_something(&self) -> bool {
+        !self.osc_address.trim().is_empty()
     }
 }
 
@@ -150,12 +148,13 @@ mod tests {
     #[test]
     fn defaults_match_reference() {
         let c = Cue::new("c1", "Cue");
-        assert_eq!(c.protocol, Protocol::Osc);
-        assert_eq!(c.mode, CueMode::Trigger);
-        assert_eq!(c.duration_frames, 90);
-        assert!(c.enabled);
-        assert_eq!(c.args, vec![OscArg::Int(1)]);
+        assert_eq!(c.default_protocol, Protocol::Osc);
+        assert_eq!(c.default_mode, CueMode::Trigger);
+        assert_eq!(c.default_duration_frames, 90);
+        assert!(c.default_enabled);
+        assert_eq!(c.default_args, vec![OscArg::Int(1)]);
         assert_eq!(c.color, "#46f0b0");
+        assert!(c.osc_address.is_empty(), "a new cue never invents an address");
     }
 
     #[test]
@@ -173,13 +172,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_address_does_not_emit() {
+    fn an_empty_address_targets_nothing() {
         let mut c = Cue::new("c", "n");
-        assert!(!c.is_emitting());
+        assert!(!c.targets_something());
         c.osc_address = "/a".into();
-        assert!(c.is_emitting());
-        c.enabled = false;
-        assert!(!c.is_emitting());
+        assert!(c.targets_something());
     }
 
     #[test]
@@ -191,11 +188,13 @@ mod tests {
     }
 
     #[test]
-    fn cue_end_frame() {
-        let mut c = Cue::new("c", "n");
-        c.trigger_frame = 100;
-        c.duration_frames = 90;
-        assert_eq!(c.end_frame(), 190);
+    fn a_cue_has_no_timeline_position_of_its_own() {
+        // Position lives on the instance; a cue that still carried one would be a
+        // second source of truth and the "edit one, all move" bug.
+        let v = serde_json::to_value(Cue::new("c", "n")).unwrap();
+        assert!(v.get("trigger_frame").is_none());
+        assert!(v.get("placed").is_none());
+        assert!(v.get("duration_frames").is_none());
     }
 }
 
@@ -251,12 +250,10 @@ mod validation_tests {
     }
 
     #[test]
-    fn duration_never_zero() {
-        // the Tauri layer clamps with .max(1); the invariant is asserted here too
+    fn default_duration_is_never_zero() {
         let mut c = Cue::new("c", "n");
-        c.duration_frames = 1;
-        assert!(c.duration_frames >= 1);
-        assert_eq!(c.end_frame(), c.trigger_frame + 1);
+        c.default_duration_frames = 1;
+        assert!(c.default_duration_frames >= 1);
     }
 }
 
@@ -270,11 +267,11 @@ mod field_validation_rules {
     pub fn apply(c: &mut Cue, field: &str, v: &serde_json::Value) -> Result<(), String> {
         match field {
             "name" => c.name = v.as_str().unwrap_or_default().to_string(),
-            "enabled" => c.enabled = v.as_bool().unwrap_or(true),
-            "trigger_frame" => c.trigger_frame = v.as_u64().unwrap_or(0),
-            "duration_frames" => c.duration_frames = v.as_u64().unwrap_or(1).max(1),
-            "mode" => {
-                c.mode = match v.as_str().unwrap_or("trigger") {
+            "default_enabled" | "enabled" => c.default_enabled = v.as_bool().unwrap_or(true),
+            "default_duration_frames" | "duration_frames" =>
+                c.default_duration_frames = v.as_u64().unwrap_or(1).max(1),
+            "default_mode" | "mode" => {
+                c.default_mode = match v.as_str().unwrap_or("trigger") {
                     "hold" => CueMode::Hold,
                     "float" => CueMode::Float,
                     _ => CueMode::Trigger,
@@ -296,7 +293,8 @@ mod field_validation_rules {
                     return Err(format!("invalid colour {col:?}"));
                 }
             }
-            "args" => c.args = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
+            "default_args" | "args" =>
+                c.default_args = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
             other => return Err(format!("unknown cue field {other}")),
         }
         Ok(())
@@ -331,24 +329,24 @@ mod field_validation_rules {
     }
 
     #[test]
-    fn duration_is_clamped_to_at_least_one_frame() {
+    fn default_duration_is_clamped_to_at_least_one_frame() {
         let mut c = Cue::new("c", "n");
-        apply(&mut c, "duration_frames", &serde_json::json!(0)).unwrap();
-        assert_eq!(c.duration_frames, 1);
-        apply(&mut c, "duration_frames", &serde_json::json!(25)).unwrap();
-        assert_eq!(c.duration_frames, 25);
+        apply(&mut c, "default_duration_frames", &serde_json::json!(0)).unwrap();
+        assert_eq!(c.default_duration_frames, 1);
+        apply(&mut c, "default_duration_frames", &serde_json::json!(25)).unwrap();
+        assert_eq!(c.default_duration_frames, 25);
     }
 
     #[test]
     fn mode_maps_ui_labels_to_data_values() {
         let mut c = Cue::new("c", "n");
-        apply(&mut c, "mode", &serde_json::json!("hold")).unwrap();
-        assert_eq!(c.mode, CueMode::Hold);
-        assert_eq!(c.mode.label(), "Piano");
-        apply(&mut c, "mode", &serde_json::json!("float")).unwrap();
-        assert_eq!(c.mode, CueMode::Float);
-        apply(&mut c, "mode", &serde_json::json!("trigger")).unwrap();
-        assert_eq!(c.mode, CueMode::Trigger);
+        apply(&mut c, "default_mode", &serde_json::json!("hold")).unwrap();
+        assert_eq!(c.default_mode, CueMode::Hold);
+        assert_eq!(c.default_mode.label(), "Piano");
+        apply(&mut c, "default_mode", &serde_json::json!("float")).unwrap();
+        assert_eq!(c.default_mode, CueMode::Float);
+        apply(&mut c, "default_mode", &serde_json::json!("trigger")).unwrap();
+        assert_eq!(c.default_mode, CueMode::Trigger);
     }
 
     #[test]
@@ -358,9 +356,9 @@ mod field_validation_rules {
             {"type":"int","value":1},{"type":"float","value":0.5},
             {"type":"string","value":"x"},{"type":"bool","value":true}
         ]);
-        apply(&mut c, "args", &ok).unwrap();
-        assert_eq!(c.args.len(), 4);
-        assert!(apply(&mut c, "args", &serde_json::json!([{"type":"bogus"}])).is_err());
+        apply(&mut c, "default_args", &ok).unwrap();
+        assert_eq!(c.default_args.len(), 4);
+        assert!(apply(&mut c, "default_args", &serde_json::json!([{"type":"bogus"}])).is_err());
     }
 
     #[test]

@@ -24,10 +24,9 @@ fn main() {
     let mut p = Project::new("ids");
     p.rate = Rate::FPS_30;
     let mut c = Cue::new("cue-1", "Cue 1");
-    c.mode = CueMode::Trigger;
+    c.default_mode = CueMode::Trigger;
     c.osc_address = "/x".into();
-    c.args = vec![OscArg::Int(1)];
-    c.trigger_frame = 0;
+    c.default_args = vec![OscArg::Int(1)];
     p.add_cue(c).unwrap();
 
     check("add_cue creates a cue", p.cues.contains_key("cue-1"), String::new());
@@ -64,9 +63,8 @@ fn main() {
     let mut p2 = Project::new("mixed");
     p2.rate = Rate::FPS_30;
     let mut m = Cue::new("cue-a", "Cue A");
-    m.trigger_frame = 100;
     m.osc_address = "/a".into();
-    p2.add_cue(m).unwrap();
+    p2.add_placed_cue(m, 100, "v1").unwrap();
     let mut cl = Clip::new("clip-a", "a1", 500, 120);
     cl.media_id = Some("m1".into());
     p2.clips.insert("clip-a".into(), cl);
@@ -89,9 +87,8 @@ fn main() {
     for i in 0..50 {
         let id = format!("cue-{i}");
         let mut c = Cue::new(&id, format!("Cue {i}"));
-        c.trigger_frame = i * 30;
         c.osc_address = "/x".into();
-        p3.add_cue(c).unwrap();
+        p3.add_placed_cue(c, i * 30, "v1").unwrap();
     }
     let all: Vec<String> = p3.cues.keys().cloned().collect();
     let allcap = Clipboard::capture(&p3, &all);
@@ -104,16 +101,14 @@ fn main() {
     let mut p4 = Project::new("persist");
     p4.rate = Rate::FPS_30;
     let mut c4 = Cue::new("cue-1", "Cue 1");
-    c4.trigger_frame = 0;
     c4.osc_address = "/x".into();
-    p4.add_cue(c4).unwrap();
+    p4.add_placed_cue(c4, 0, "v1").unwrap();
     let cb4 = Clipboard::capture(&p4, &["cue-1".to_string()]).unwrap();
     let r4 = edit::paste_clips(&p4, &cb4, 300).unwrap();
     // mirror what the command layer does: recreate the cue behind the object
     let mut nc = p4.cues["cue-1"].clone();
     nc.id = format!("{}-cue", r4.ids[0]);
-    nc.trigger_frame = r4.clips[0].start_frame;
-    p4.add_cue(nc).unwrap();
+    p4.add_placed_cue(nc, r4.clips[0].start_frame, "v1").unwrap();
     let mut cc = r4.clips[0].clone();
     cc.cue_id = Some(format!("{}-cue", r4.ids[0]));
     p4.clips.insert(cc.id.clone(), cc);

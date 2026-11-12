@@ -6,7 +6,7 @@ fn main(){
     let l = showcore::load_package(std::path::Path::new("/tmp/perf/big.showproj")).unwrap();
     let p: Project = l.project;
     println!("cues={} first triggers: {:?}", p.cues.len(),
-        p.cues.values().take(3).map(|c|c.trigger_frame).collect::<Vec<_>>());
+        p.instances.values().take(3).map(|i| i.start_frame).collect::<Vec<_>>());
     let mut e = PlaybackEngine::new(p, 0);
     e.set_mode(OutputMode::Live);
     e.enable_osc_destination("127.0.0.1", 7601);

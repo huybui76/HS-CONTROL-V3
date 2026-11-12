@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager};
 use showcore::engine::{Emission, EmissionKind, PlaybackEngine, Sink};
-use showcore::model::cue::{Cue, CueMode, OscArg};
+use showcore::model::cue::{Cue, CueMode, OscArg, Protocol};
 use showcore::audio::bridge::{AudioBridge, MixerHandle as _};
 use showcore::audio::peak::PeakPyramid;
 use showcore::audio::source::AudioSource as _;
@@ -205,20 +205,7 @@ fn snapshot_dto(g: &Inner) -> SnapshotDto {
     let tc = frames_to_timecode(snap.frame + g.project.offset_frames, g.project.rate, g.project.drop_frame)
         .map(|t| t.to_string())
         .unwrap_or_else(|_| "00:00:00:00".into());
-    let mut cues: Vec<CueDto> = g.project.cues.values().map(|c| CueDto {
-        id: c.id.clone(),
-        name: c.name.clone(),
-        mode: c.mode.as_str(),
-        osc_address: c.osc_address.clone(),
-        args: serde_json::to_value(&c.args).unwrap_or(serde_json::Value::Null),
-        enabled: c.enabled,
-        duration_frames: c.duration_frames,
-        trigger_frame: c.trigger_frame,
-        color: c.color.clone(),
-        placed: c.placed,
-        folder_id: c.folder_id.clone(),
-    }).collect();
-    cues.sort_by(|a, b| a.trigger_frame.cmp(&b.trigger_frame).then(a.id.cmp(&b.id)));
+    let cues = cue_dtos(g);
     SnapshotDto {
         frame: snap.frame,
         state: match snap.state {
@@ -234,14 +221,77 @@ fn snapshot_dto(g: &Inner) -> SnapshotDto {
         held: g.engine.active_holds(),
         transport_mode: match g.engine.mode() { OutputMode::Safe => "safe", OutputMode::Live => "live" },
         cues,
+        instances: instance_dtos(g),
+        clips: clip_dtos(g),
         active_folder: g.project.active_folder_id.clone(),
-        folders: g.project.folders.iter().map(|f| FolderDto {
-            color: f.color.clone(),
-            offset_frames: f.offset_frames,
-            children: f.children.clone(),
-            id: f.id.clone(), name: f.name.clone(), cue_count: f.children.len(),
-        }).collect(),
+        playing_song: g.engine.playing_song().map(|s| s.to_string()),
+        playhead: g.engine.playhead(&g.project.active_folder_id),
+        folders: folder_dtos(g),
     }
+}
+
+/// Cue definitions, ordered by the owning song then by list position.
+fn cue_dtos(g: &Inner) -> Vec<CueDto> {
+    g.project.cues.values().map(|c| CueDto {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        mode: c.default_mode.as_str(),
+        osc_address: c.osc_address.clone(),
+        args: serde_json::to_value(&c.default_args).unwrap_or(serde_json::Value::Null),
+        enabled: c.default_enabled,
+        duration_frames: c.default_duration_frames,
+        color: c.color.clone(),
+        folder_id: c.folder_id.clone(),
+    }).collect()
+}
+
+/// Every cue appearance, flattened. The UI groups these by cue (to show ×N) and
+/// by song (to draw the right timeline).
+fn instance_dtos(g: &Inner) -> Vec<InstanceDto> {
+    let mut list: Vec<InstanceDto> = g.project.instances.values().map(|i| InstanceDto {
+        id: i.id.clone(),
+        folder_id: i.folder_id.clone(),
+        cue_id: i.cue_id.clone(),
+        start_frame: i.start_frame,
+        duration_frames: i.duration_frames,
+        track: i.track.clone(),
+        args: serde_json::to_value(&i.args).unwrap_or(serde_json::Value::Null),
+        mode: i.mode.as_str(),
+        enabled: i.enabled,
+        protocol: i.protocol.as_str(),
+    }).collect();
+    list.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
+    list
+}
+
+/// Audio appearances. The waveform is fetched separately by media id so this stays
+/// cheap to poll.
+fn clip_dtos(g: &Inner) -> Vec<ClipDto> {
+    let mut list: Vec<ClipDto> = g.project.clips.values().map(|c| ClipDto {
+        id: c.id.clone(),
+        folder_id: c.folder_id.clone(),
+        media_id: c.media_id.clone(),
+        track: c.track.clone(),
+        start_frame: c.start_frame,
+        duration_frames: c.duration_frames,
+        source_in_secs: c.source_in_secs,
+        source_out_secs: c.source_out_secs,
+        name: c.media_id.as_ref()
+            .and_then(|m| g.project.media.iter().find(|x| &x.id == m))
+            .map(|m| m.name.clone())
+            .unwrap_or_default(),
+    }).collect();
+    list.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
+    list
+}
+
+fn folder_dtos(g: &Inner) -> Vec<FolderDto> {
+    g.project.folders.iter().map(|f| FolderDto {
+        color: f.color.clone(),
+        offset_frames: f.offset_frames,
+        children: f.children.clone(),
+        id: f.id.clone(), name: f.name.clone(), cue_count: f.children.len(),
+    }).collect()
 }
 
 #[derive(serde::Serialize)]
@@ -256,8 +306,28 @@ struct SnapshotDto {
     held: usize,
     transport_mode: &'static str,
     cues: Vec<CueDto>,
+    instances: Vec<InstanceDto>,
+    clips: Vec<ClipDto>,
     active_folder: String,
+    /// The song whose cues are being fired, which may differ from `active_folder`.
+    playing_song: Option<String>,
+    /// Editing position of the active song.
+    playhead: u64,
     folders: Vec<FolderDto>,
+}
+
+#[derive(serde::Serialize)]
+struct InstanceDto {
+    id: String,
+    folder_id: String,
+    cue_id: String,
+    start_frame: u64,
+    duration_frames: u64,
+    track: String,
+    args: serde_json::Value,
+    mode: &'static str,
+    enabled: bool,
+    protocol: &'static str,
 }
 
 #[derive(serde::Serialize)]
@@ -269,12 +339,22 @@ struct CueDto {
     args: serde_json::Value,
     enabled: bool,
     duration_frames: u64,
-    trigger_frame: u64,
     color: String,
-    /// True once this cue is placed on the timeline.
-    placed: bool,
     /// Folder ("Bài") this cue belongs to.
     folder_id: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct ClipDto {
+    id: String,
+    folder_id: Option<String>,
+    media_id: Option<String>,
+    track: String,
+    start_frame: u64,
+    duration_frames: u64,
+    source_in_secs: f64,
+    source_out_secs: Option<f64>,
+    name: String,
 }
 
 #[derive(serde::Serialize)]
@@ -318,6 +398,7 @@ fn transport(st: State<AppState>) -> serde_json::Value {
         "held": g.engine.active_holds(),
         "transport_mode": match g.engine.mode() {
             OutputMode::Safe => "safe", OutputMode::Live => "live" },
+        "playing_song": g.engine.playing_song().map(|s| s.to_string()),
         "revision": g.revision,
     })
 }
@@ -326,30 +407,15 @@ fn transport(st: State<AppState>) -> serde_json::Value {
 #[tauri::command]
 fn cues(st: State<AppState>) -> serde_json::Value {
     let g = st.lock();
-    let mut list: Vec<CueDto> = g.project.cues.values().map(|c| CueDto {
-        id: c.id.clone(),
-        name: c.name.clone(),
-        mode: c.mode.as_str(),
-        osc_address: c.osc_address.clone(),
-        args: serde_json::to_value(&c.args).unwrap_or(serde_json::Value::Null),
-        enabled: c.enabled,
-        duration_frames: c.duration_frames,
-        trigger_frame: c.trigger_frame,
-        color: c.color.clone(),
-        placed: c.placed,
-        folder_id: c.folder_id.clone(),
-    }).collect();
-    list.sort_by(|a, b| a.trigger_frame.cmp(&b.trigger_frame).then(a.id.cmp(&b.id)));
-    let folders: Vec<FolderDto> = g.project.folders.iter().map(|f| FolderDto {
-        id: f.id.clone(), name: f.name.clone(),
-        color: f.color.clone(), offset_frames: f.offset_frames,
-        children: f.children.clone(), cue_count: f.children.len(),
-    }).collect();
     serde_json::json!({
         "revision": g.revision,
-        "cues": list,
-        "folders": folders,
+        "cues": cue_dtos(&g),
+        "instances": instance_dtos(&g),
+        "clips": clip_dtos(&g),
+        "folders": folder_dtos(&g),
         "active_folder": g.project.active_folder_id,
+        "playing_song": g.engine.playing_song().map(|s| s.to_string()),
+        "playhead": g.engine.playhead(&g.project.active_folder_id),
     })
 }
 
@@ -359,25 +425,65 @@ fn full_snapshot(st: State<AppState>) -> SnapshotDto {
     snapshot_dto(&g)
 }
 
+/// Play the song the operator is looking at.
+///
+/// If a different song is already playing it is stopped first, so two never run
+/// at once, and this song starts from its own remembered playhead.
 #[tauri::command]
-fn transport_play(st: State<AppState>) { st.lock().engine.play(); }
+fn transport_play(st: State<AppState>) {
+    let mut g = st.lock();
+    let song = g.project.active_folder_id.clone();
+    g.engine.play_song_now(&song);
+}
+
+/// Pause whatever is actually playing, even if another song is selected.
+#[tauri::command]
+fn transport_pause(st: State<AppState>) { st.lock().engine.pause_playing(); }
 
 #[tauri::command]
-fn transport_pause(st: State<AppState>) { st.lock().engine.pause(); }
+fn transport_stop(st: State<AppState>) { st.lock().engine.stop_playing(); }
 
+/// Seek within the song being *edited*.
+///
+/// While another song is playing this only moves the editing playhead; the
+/// running show must not jump. When nothing else is playing there is nothing to
+/// protect, so the transport itself moves.
 #[tauri::command]
-fn transport_stop(st: State<AppState>) { st.lock().engine.stop(); }
-
-#[tauri::command]
-fn transport_seek(st: State<AppState>, frame: u64) { st.lock().engine.seek(frame); }
+fn transport_seek(st: State<AppState>, frame: u64) {
+    let mut g = st.lock();
+    let selected = g.project.active_folder_id.clone();
+    match g.engine.playing_song().map(|s| s.to_string()) {
+        Some(playing) if playing != selected => {
+            g.engine.set_playhead(&selected, frame);
+        }
+        Some(_) => {
+            g.engine.set_playhead(&selected, frame);
+            g.engine.seek(frame);
+        }
+        None => {
+            g.engine.set_playhead(&selected, frame);
+            g.engine.seek(frame);
+        }
+    }
+}
 
 #[tauri::command]
 fn transport_nudge(st: State<AppState>, seconds: i64) {
     let mut g = st.lock();
-    let cur = g.engine.clock().frame() as i64;
     let fps = g.project.rate.as_f64();
-    let next = (cur + (seconds as f64 * fps).round() as i64).max(0) as u64;
-    g.engine.seek(next);
+    let selected = g.project.active_folder_id.clone();
+    // Nudge the song being edited, using whichever position is authoritative for
+    // it: the transport when it is the playing song, its editing playhead
+    // otherwise.
+    let base = match g.engine.playing_song() {
+        Some(p) if p == selected => g.engine.clock().frame(),
+        _ => g.engine.playhead(&selected),
+    } as i64;
+    let next = (base + (seconds as f64 * fps).round() as i64).max(0) as u64;
+    match g.engine.playing_song() {
+        Some(p) if p == selected => { g.engine.set_playhead(&selected, next); g.engine.seek(next); }
+        _ => g.engine.set_playhead(&selected, next),
+    }
 }
 
 #[tauri::command]
@@ -392,102 +498,349 @@ fn set_output_mode(st: State<AppState>, mode: String) {
     }
 }
 
+/// Create a cue in the current (or given) song.
+///
+/// The cue is only a definition: nothing is placed on any timeline. That is the
+/// behaviour of the "+ Cue" button; placing comes from dragging onto the timeline
+/// or from the timeline's own "Add Cue" context item.
+///
+/// A new cue starts with an **empty** OSC address and empty arguments: a cue that
+/// silently invented `/composition/layers/1/...` used to fire unrelated show
+/// actions the moment it was created.
 #[tauri::command]
-fn add_cue(st: State<AppState>, frame: u64, folder_id: Option<String>) -> Result<String, String> {
+fn add_cue(st: State<AppState>, folder_id: Option<String>) -> Result<String, String> {
     let mut g = st.lock();
     g.next_id += 1;
     let id = format!("cue-{}", g.next_id);
+    let default_dur = g.project.default_cue_duration_frames();
     let mut c = Cue::new(&id, format!("Cue {}", g.next_id));
-    // A cue created from a "Bài" card belongs to that bài. Its trigger frame stays 0
-    // (the bài's own OFFSET positions it); it is not placed on the timeline.
-    c.trigger_frame = frame;
-    c.osc_address = "/composition/layers/1/clips/1/connect".into();
-    c.args = vec![OscArg::Int(1)];
-    c.mode = CueMode::Trigger;
-    let from_folder = folder_id.is_some();
+    c.default_duration_frames = default_dur;
+    c.default_mode = CueMode::Trigger;
+    c.default_args = Vec::new();
+    c.osc_address = String::new();
     let target = folder_id.unwrap_or_else(|| g.project.active_folder_id.clone());
-    // A cue created inside a bài stays off the timeline until it is placed there.
-    c.placed = !from_folder;
     edit(&mut g, |p| p.add_cue_to_folder(c, &target).map_err(|e| e.to_string()))?;
     Ok(id)
 }
 
+/// Create a cue *and* place its first appearance at a timeline position and lane.
+///
+/// This is the timeline's right-click "Add Cue": one gesture, one undo step, and
+/// the result is visible immediately. A1 cannot take a cue, and the document layer
+/// rejects it as well.
+#[tauri::command]
+fn add_cue_at(st: State<AppState>, frame: u64, track: String) -> Result<serde_json::Value, String> {
+    let mut g = st.lock();
+    if !showcore::model::is_cue_lane(&track) {
+        return Err(format!("lane {track:?} cannot carry cues"));
+    }
+    g.next_id += 1;
+    let n = g.next_id;
+    let cue_id = format!("cue-{n}");
+    let inst_id = format!("inst-{n}");
+    let target = g.project.active_folder_id.clone();
+    let default_dur = g.project.default_cue_duration_frames();
+    let track_for_inst = track.clone();
+
+    let mut c = Cue::new(&cue_id, format!("Cue {n}"));
+    c.default_duration_frames = default_dur;
+    c.default_mode = CueMode::Trigger;
+    c.default_args = Vec::new();
+    c.osc_address = String::new();
+
+    edit(&mut g, |p| {
+        p.add_cue_to_folder(c, &target).map_err(|e| e.to_string())?;
+        let cue = p.cues.get(&cue_id).cloned().ok_or("cue vanished")?;
+        p.add_instance(showcore::model::CueInstance::from_cue(&inst_id, &cue, frame, &track_for_inst))
+            .map_err(|e| e.to_string())
+    })?;
+    Ok(serde_json::json!({ "cue_id": cue_id, "instance_id": inst_id }))
+}
+
+/// Place an existing cue on the timeline.
+#[tauri::command]
+fn add_instance(st: State<AppState>, cue_id: String, frame: u64, track: String) -> Result<String, String> {
+    let mut g = st.lock();
+    g.next_id += 1;
+    let id = format!("inst-{}", g.next_id);
+    let cue = g.project.cues.get(&cue_id).cloned().ok_or_else(|| format!("no cue {cue_id}"))?;
+    let inst = showcore::model::CueInstance::from_cue(&id, &cue, frame, &track);
+    edit(&mut g, |p| p.add_instance(inst).map_err(|e| e.to_string()))?;
+    Ok(id)
+}
+
+#[tauri::command]
+fn remove_instance(st: State<AppState>, id: String) {
+    let mut g = st.lock();
+    let _ = edit(&mut g, |p| { p.remove_instance(&id); Ok(()) });
+}
+
+/// Move one appearance. Its siblings and its cue are untouched.
+#[tauri::command]
+fn move_instance(st: State<AppState>, id: String, frame: u64, track: Option<String>) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| {
+        let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
+        inst.start_frame = frame;
+        if let Some(t) = track {
+            if !showcore::model::is_cue_lane(&t) {
+                return Err(format!("lane {t:?} cannot carry cues"));
+            }
+            inst.track = t;
+        }
+        Ok(())
+    })
+}
+
+/// Edit a field of one appearance.
+///
+/// `name`, `osc_address` and `color` are *shared*: they are written to the cue, so
+/// every appearance of it updates. Everything else belongs to this appearance only.
+#[tauri::command]
+fn set_instance_field(st: State<AppState>, id: String, field: String, value: serde_json::Value) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| {
+        let cue_id = p.instances.get(&id).map(|i| i.cue_id.clone())
+            .ok_or_else(|| format!("no instance {id}"))?;
+        match field.as_str() {
+            // shared, written through to the cue
+            "name" | "osc_address" | "color" => {
+                let c = p.cues.get_mut(&cue_id).ok_or_else(|| format!("no cue {cue_id}"))?;
+                apply_cue_field(c, &field, value)?;
+            }
+            // private to this appearance
+            "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "protocol" => {
+                let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
+                match field.as_str() {
+                    "start_frame" => inst.start_frame = value.as_u64().unwrap_or(0),
+                    "duration_frames" => inst.duration_frames = value.as_u64().unwrap_or(1).max(1),
+                    "track" => {
+                        let t = value.as_str().unwrap_or_default().to_string();
+                        if !showcore::model::is_cue_lane(&t) {
+                            return Err(format!("lane {t:?} cannot carry cues"));
+                        }
+                        inst.track = t;
+                    }
+                    "args" => inst.args = serde_json::from_value(value)
+                        .map_err(|e| format!("bad args: {e}"))?,
+                    "mode" => inst.mode = parse_mode(value.as_str().unwrap_or("trigger")),
+                    "enabled" => inst.enabled = value.as_bool().unwrap_or(true),
+                    "protocol" => inst.protocol = parse_protocol(value.as_str().unwrap_or("osc")),
+                    _ => unreachable!(),
+                }
+            }
+            other => return Err(format!("unknown instance field {other}")),
+        }
+        Ok(())
+    })
+}
+
+fn parse_mode(s: &str) -> CueMode {
+    match s {
+        "hold" => CueMode::Hold,
+        "float" => CueMode::Float,
+        _ => CueMode::Trigger,
+    }
+}
+
+fn parse_protocol(s: &str) -> Protocol {
+    match s {
+        "midi" => Protocol::Midi,
+        _ => Protocol::Osc,
+    }
+}
+
+/// Apply an edit to a cue definition. Shared by every path that edits shared data.
+fn apply_cue_field(c: &mut Cue, field: &str, value: serde_json::Value) -> Result<(), String> {
+    match field {
+        "name" => c.name = value.as_str().unwrap_or_default().to_string(),
+        "osc_address" => {
+            let a = value.as_str().unwrap_or_default().trim().to_string();
+            if !a.is_empty() && !a.starts_with('/') {
+                return Err(format!("OSC address must start with '/': {a:?}"));
+            }
+            c.osc_address = a;
+        }
+        "color" => {
+            let col = value.as_str().unwrap_or("");
+            let hex = col.trim_start_matches('#');
+            if (hex.len() == 3 || hex.len() == 6) && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                c.color = format!("#{hex}");
+            } else {
+                return Err(format!("invalid colour {col:?}"));
+            }
+        }
+        "default_enabled" | "enabled" => c.default_enabled = value.as_bool().unwrap_or(true),
+        "default_duration_frames" | "duration_frames" =>
+            c.default_duration_frames = value.as_u64().unwrap_or(1).max(1),
+        "default_mode" | "mode" => c.default_mode = parse_mode(value.as_str().unwrap_or("trigger")),
+        "default_protocol" | "protocol" =>
+            c.default_protocol = parse_protocol(value.as_str().unwrap_or("osc")),
+        "default_args" | "args" =>
+            c.default_args = serde_json::from_value(value).map_err(|e| format!("bad args: {e}"))?,
+        other => return Err(format!("unknown cue field {other}")),
+    }
+    Ok(())
+}
+
 /// Create a new empty "Bài" (folder) and make it active.
+///
+/// Creating a song is an ordinary undoable edit: the previous implementation
+/// cleared the whole history, so a mis-click could not be undone.
 #[tauri::command]
 fn add_folder(st: State<AppState>) -> Result<String, String> {
     let mut g = st.lock();
     let n = g.project.folders.len() + 1;
-    let id = format!("folder-{}", n);
-    g.project.add_folder(&id, &format!("Bài {n}")).map_err(|e| e.to_string())?;
-    g.history.clear();
-    g.dirty = true;
-    g.revision = g.revision.wrapping_add(1);
+    let id = format!("folder-{n}");
+    edit(&mut g, |p| p.add_folder(&id, &format!("Bài {n}")).map_err(|e| e.to_string()))?;
     Ok(id)
 }
 
+/// Select the song being edited. Never touches what is playing.
+#[tauri::command]
+fn select_folder(st: State<AppState>, id: String) {
+    let mut g = st.lock();
+    if g.project.folders.iter().any(|f| f.id == id) {
+        g.project.active_folder_id = id;
+        g.revision = g.revision.wrapping_add(1);
+    }
+}
+
+/// Delete a song with everything it owns. Shared media survives.
+#[tauri::command]
+fn remove_folder(st: State<AppState>, id: String) -> Result<(), String> {
+    let mut g = st.lock();
+    if g.project.folders.len() <= 1 {
+        return Err("a show must keep at least one Bài".into());
+    }
+    if g.engine.playing_song().map(|s| s == id).unwrap_or(false) {
+        g.engine.stop_playing();
+        g.engine.play_song(None);
+    }
+    let pos = g.project.folders.iter().position(|f| f.id == id)
+        .ok_or_else(|| format!("no folder {id}"))?;
+    // Choose the neighbour before the delete: right, else left.
+    let next = g.project.folders.get(pos + 1).map(|f| f.id.clone())
+        .or_else(|| if pos > 0 { g.project.folders.get(pos - 1).map(|f| f.id.clone()) } else { None });
+    edit(&mut g, |p| {
+        if p.remove_folder(&id) { Ok(()) } else { Err("cannot delete that Bài".into()) }
+    })?;
+    if let Some(n) = next {
+        if g.project.active_folder_id == id || !g.project.folders.iter().any(|f| f.id == g.project.active_folder_id) {
+            g.project.active_folder_id = n;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_folder_color(st: State<AppState>, id: String, color: String) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| p.set_folder_color(&id, &color).map_err(|e| e.to_string()))
+}
+
+/// Copy a cue into another song. Definition only; nothing lands on a timeline.
+#[tauri::command]
+fn copy_cue_to_folder(st: State<AppState>, cue_id: String, target: String) -> Result<String, String> {
+    let mut g = st.lock();
+    g.next_id += 1;
+    let new_id = format!("cue-{}", g.next_id);
+    let mut out = String::new();
+    edit(&mut g, |p| {
+        out = p.copy_cue_to_folder(&cue_id, &target, &new_id).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+// ---- reusable cue lists ---------------------------------------------------
+//
+// The library is shared across shows, so it lives in the app's data directory
+// rather than in any one project package.
+
+fn cue_list_root() -> std::path::PathBuf {
+    // `HOME` is always present on macOS/Linux and the app has no other place to
+    // put user-level data that outlives a project.
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    home.join("Library").join("Application Support").join("HuyShowControl")
+}
+
+#[tauri::command]
+fn cue_lists() -> Vec<serde_json::Value> {
+    showcore::cue_list::list_all(&cue_list_root()).into_iter().map(|l| serde_json::json!({
+        "name": l.name,
+        "count": l.cues.len(),
+        "created_at": l.created_at,
+    })).collect()
+}
+
+#[tauri::command]
+fn save_cue_list(st: State<AppState>, folder_id: String, name: String) -> Result<usize, String> {
+    let g = st.lock();
+    let created = chrono_like_now();
+    let list = showcore::cue_list::CueList::from_project(&g.project, &folder_id, &name, &created);
+    let n = list.cues.len();
+    showcore::cue_list::save(&cue_list_root(), &list)?;
+    Ok(n)
+}
+
+#[tauri::command]
+fn load_cue_list(st: State<AppState>, name: String, folder_id: Option<String>) -> Result<Vec<String>, String> {
+    let mut g = st.lock();
+    let list = showcore::cue_list::load(&cue_list_root(), &name)?;
+    let target = folder_id.unwrap_or_else(|| g.project.active_folder_id.clone());
+    let prefix = format!("cl{}", g.next_id + 1);
+    g.next_id += list.cues.len() as u64 + 1;
+    let mut out = Vec::new();
+    edit(&mut g, |p| {
+        out = list.load_into(p, &target, &prefix)?;
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+#[tauri::command]
+fn delete_cue_list(name: String) -> Result<(), String> {
+    showcore::cue_list::delete(&cue_list_root(), &name)
+}
+
+/// A compact UTC timestamp; the list only needs to say when it was captured.
+fn chrono_like_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    // Civil-from-days (Howard Hinnant's algorithm), so no chrono dependency.
+    let z = days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem / 60) % 60, rem % 60)
+}
+
+/// Delete a cue definition and every appearance of it.
 #[tauri::command]
 fn remove_cue(st: State<AppState>, id: String) {
     let mut g = st.lock();
     let _ = edit(&mut g, |p| { p.remove_cue(&id); Ok(()) });
 }
 
-#[tauri::command]
-fn move_cue_to_frame(st: State<AppState>, id: String, frame: u64) {
-    let mut g = st.lock();
-    let _ = edit(&mut g, |p| {
-        if let Some(c) = p.cues.get_mut(&id) { c.trigger_frame = frame; }
-        Ok(())
-    });
-}
-
+/// Edit a cue definition (shared fields, and the defaults for future appearances).
 #[tauri::command]
 fn set_cue_field(st: State<AppState>, id: String, field: String, value: serde_json::Value) -> Result<(), String> {
     let mut g = st.lock();
-    let before = g.project.clone();
-    g.history.begin_edit(&before);
-    {
-        let c = g.project.cues.get_mut(&id).ok_or_else(|| format!("no cue {id}"))?;
-        match field.as_str() {
-            "name" => c.name = value.as_str().unwrap_or_default().to_string(),
-            "enabled" => c.enabled = value.as_bool().unwrap_or(true),
-            "trigger_frame" => c.trigger_frame = value.as_u64().unwrap_or(0),
-            "duration_frames" => c.duration_frames = value.as_u64().unwrap_or(1).max(1),
-            "mode" => {
-                c.mode = match value.as_str().unwrap_or("trigger") {
-                    "hold" => CueMode::Hold,
-                    "float" => CueMode::Float,
-                    _ => CueMode::Trigger,
-                }
-            }
-            "color" => {
-                // accept #rgb / #rrggbb only; anything else keeps the old colour
-                let col = value.as_str().unwrap_or("");
-                let hex = col.trim_start_matches('#');
-                if (hex.len() == 3 || hex.len() == 6) && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
-                    c.color = format!("#{hex}");
-                } else {
-                    return Err(format!("invalid colour {col:?}"));
-                }
-            }
-            "osc_address" => {
-                let a = value.as_str().unwrap_or_default().trim().to_string();
-                eprintln!("[set_cue_field] osc_address = {a:?}");
-                if !a.is_empty() && !a.starts_with('/') {
-                    eprintln!("[set_cue_field] REJECTED");
-                    return Err(format!("OSC address must start with '/': {a:?}"));
-                }
-                c.osc_address = a;
-            }
-            "args" => {
-                c.args = serde_json::from_value(value).map_err(|e| format!("bad args: {e}"))?;
-            }
-            other => return Err(format!("unknown cue field {other}")),
-        }
-    }
-    let snapshot = g.project.clone();
-    g.engine.replace_project(snapshot);
-    touch(&mut g);
-    Ok(())
+    edit(&mut g, |p| {
+        let c = p.cues.get_mut(&id).ok_or_else(|| format!("no cue {id}"))?;
+        apply_cue_field(c, &field, value)
+    })
 }
 
 /// Open a project by absolute path without the native file panel.
@@ -681,7 +1034,6 @@ fn clips_paste(st: State<AppState>, frame: u64) -> Result<Vec<String>, String> {
                 let cid = format!("{}-cue", c.id);
                 let mut nc = src.clone();
                 nc.id = cid.clone();
-                nc.trigger_frame = c.start_frame;
                 new_cues.push(nc);
             }
         }
@@ -744,7 +1096,6 @@ fn clips_duplicate(st: State<AppState>, ids: Vec<String>) -> Result<Vec<String>,
             if let Some(src) = g.project.cues.get(src_cue_id).cloned() {
                 let mut nc = src;
                 nc.id = format!("{}-cue", c.id);
-                nc.trigger_frame = c.start_frame;
                 new_cues.push(nc);
             }
         }
@@ -1115,6 +1466,7 @@ fn place_audio(st: State<AppState>, media_id: String, track: String, start_frame
     let clip_id = format!("clip-{}", g.next_id);
     let fps = g.project.rate.as_f64();
     let dur = (media.duration_secs * fps).round() as u64;
+    let song = g.project.active_folder_id.clone();
     g.project.clips.insert(clip_id.clone(), showcore::model::timeline::Clip {
         id: clip_id.clone(),
         track,
@@ -1122,7 +1474,9 @@ fn place_audio(st: State<AppState>, media_id: String, track: String, start_frame
         duration_frames: dur,
         cue_id: None,
         media_id: Some(media_id.clone()),
-        audio_offset_secs: 0.0,
+        source_in_secs: 0.0,
+        source_out_secs: Some(media.duration_secs.max(0.0)),
+        folder_id: Some(song),
         note: String::new(),
         hidden: false,
     });
@@ -1157,7 +1511,7 @@ fn audio_start(st: State<AppState>) -> Result<bool, String> {
                     use showcore::audio::source::AudioSource as _;
                     src.format().sample_rate
                 };
-                let off = (clip.audio_offset_secs.max(0.0) * src_rate as f64).round() as u64;
+                let off = (clip.source_in_secs.max(0.0) * src_rate as f64).round() as u64;
                 sm.add_source_at(clip.id.clone(), Box::new(src), clip.start_frame,
                                  clip.duration_frames, off);
             }
@@ -1309,6 +1663,45 @@ fn remote_actions(st: State<AppState>) -> Vec<serde_json::Value> {
     }).collect()
 }
 
+/// Audition a Music-library file.
+///
+/// Rules enforced here rather than in the UI, so every caller obeys them:
+///  * refused while the show is playing;
+///  * starting a second file stops the first;
+///  * the device is started on demand and left running afterwards;
+///  * nothing in the document changes (no clip, no cue, no playhead).
+#[tauri::command]
+fn preview_play(st: State<AppState>, media_id: String, speed: Option<f32>) -> Result<(), String> {
+    let mut g = st.lock();
+    if !showcore::audio::mixer::preview_allowed(g.engine.clock().state()) {
+        return Err("không nghe thử khi show đang PLAY".into());
+    }
+    let media = g.project.media.iter().find(|m| m.id == media_id).cloned()
+        .ok_or_else(|| format!("no media {media_id}"))?;
+    let pkg = g.package.clone().ok_or("no package")?;
+    let real = showcore::media::resolve(&pkg, &media).ok_or("media file missing")?;
+    let src = showcore::audio::decode::FileSource::open(&real).map_err(|e| e.to_string())?;
+    let _ = &real;
+
+    if !g.engine.has_audio() {
+        drop(g);
+        audio_start(st.clone())?;
+        g = st.lock();
+    }
+    g.mixer_handle.inner_mut().set_preview(Box::new(src), speed.unwrap_or(1.0))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn preview_stop(st: State<AppState>) {
+    st.lock().mixer_handle.inner_mut().clear_preview();
+}
+
+#[tauri::command]
+fn preview_speed(st: State<AppState>, speed: f32) -> bool {
+    st.lock().mixer_handle.inner_mut().set_preview_speed(speed)
+}
+
 #[tauri::command]
 fn audio_stop(st: State<AppState>) {
     if let Some(b) = st.lock().audio_bridge.take() { b.set_running(false); }
@@ -1324,7 +1717,11 @@ fn audio_level(st: State<AppState>) -> serde_json::Value {
         "peak": peak,
         "blocks": blocks,
         "stale": stale,
-        "voices": g.mixer_handle.voice_count(),
+        // Show audio and preview are counted separately: a file being auditioned
+        // in the library is not part of the timeline, and mixing the two numbers
+        // made the voice count jump during a soundcheck.
+        "voices": g.mixer_handle.timeline_voice_count(),
+        "preview_voices": g.mixer_handle.preview_count(),
         "resyncs": g.mixer_handle.stats().resyncs,
         "device": g.engine.audio_backend_info().map(|i| i.name).unwrap_or_default(),
     })
@@ -1406,11 +1803,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             full_snapshot, transport_play, transport_pause, transport_stop,
             transport_seek, transport_nudge, set_output_mode,
-            add_cue, remove_cue, move_cue_to_frame, set_cue_field,
+            add_cue, add_cue_at, add_instance, remove_instance, move_instance, set_instance_field,
+            select_folder, remove_folder, set_folder_color, copy_cue_to_folder,
+            remove_cue, set_cue_field,
+            cue_lists, save_cue_list, load_cue_list, delete_cue_list,
             save_project, load_project, diagnostics,
             transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
+            preview_play, preview_stop, preview_speed,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
             debug_pointer_probe, debug_save_project, debug_open_project, add_folder, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size, debug_clipboard,

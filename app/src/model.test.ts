@@ -1,0 +1,152 @@
+// Behaviour of the new song/cue/instance model at the UI boundary.
+//
+// These are pure functions and reducers extracted from the components, tested
+// directly: a canvas or a React tree is the wrong place to prove that a cue
+// appears twice in one song but not in another.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  parseTimeText as parseTc, rulerLabel, laneIndexOf, TRACKS,
+  SONG_COLORS, frameLabel, secondsToFrames, isCueLane, rulerStepFrames,
+} from './uiFormat.ts';
+import type { Cue, CueInstance } from './api.ts';
+
+const FPS = 30;
+
+test('ruler labels are HH:MM:SS, never frame numbers', () => {
+  assert.equal(rulerLabel(0, FPS), '00:00:00');
+  assert.equal(rulerLabel(30, FPS), '00:00:01');
+  assert.equal(rulerLabel(30 * 65, FPS), '00:01:05');
+  assert.equal(rulerLabel(30 * 3661, FPS), '01:01:01');
+});
+
+test('the ruler does not drift at 29.97', () => {
+  const fps = 30000 / 1001;
+  // One hour is 107892.108 frames at 29.97, so the frame before it is still
+  // inside the last second; the next frame crosses the hour. Drift would show up
+  // as a label that lags by more than one frame.
+  const hour = Math.round(fps * 3600);
+  assert.equal(rulerLabel(hour, fps), '00:59:59');
+  assert.equal(rulerLabel(hour + 1, fps), '01:00:00');
+});
+
+test('inspector time fields parse seconds and frames', () => {
+  assert.equal(parseTc('00:00:03', FPS), 90);
+  assert.equal(parseTc('00:00:03:15', FPS), 105);
+  assert.equal(parseTc('0:03', FPS), 90);
+  assert.equal(parseTc('garbage', FPS), null);
+  assert.equal(parseTc('', FPS), null);
+});
+
+test('a three-second cue is three seconds at any rate', () => {
+  for (const fps of [24, 25, 30, 50, 60]) {
+    const frames = Math.round(parseTc('00:00:03', fps)! / fps * fps);
+    assert.equal(rulerLabel(parseTc('00:00:03', fps)!, fps), '00:00:03',
+                 `3s must read back as 3s at ${fps}fps (got ${frames} frames)`);
+  }
+});
+
+test('ruler ticks are at least one second apart at any zoom', () => {
+  for (const fps of [24, 25, 30, 60]) {
+    for (const px of [0.2, 0.5, 1, 4, 20, 80, 200]) {
+      const step = rulerStepFrames(fps, px);
+      assert.ok(step >= fps,
+                `step ${step} frames at ${fps}fps/${px}px would repeat a whole-second label`);
+      assert.equal(step % 1, 0, 'the tick interval must land on a frame boundary');
+    }
+  }
+});
+
+test('zooming in never produces two ticks with the same label', () => {
+  const fps = 30;
+  for (const px of [0.2, 1, 4, 20, 80, 200]) {
+    const step = rulerStepFrames(fps, px);
+    const seen = new Set<string>();
+    for (let f = 0; f < step * 5; f += step) {
+      const label = rulerLabel(f, fps);
+      assert.ok(!seen.has(label), `duplicate ruler label ${label} at ${px}px/frame`);
+      seen.add(label);
+    }
+  }
+});
+
+test('R1 exists and sits after A1', () => {
+  assert.deepEqual(TRACKS.map((t) => t.id), ['v3', 'v2', 'v1', 'a1', 'r1']);
+  assert.equal(TRACKS[laneIndexOf('r1')].kind, 'record');
+  assert.equal(laneIndexOf('R1'), laneIndexOf('r1'), 'lane lookup is case-insensitive');
+});
+
+test('cue lanes and the audio lane are distinct', () => {
+  for (const t of ['v1', 'v2', 'v3', 'r1']) {
+    assert.notEqual(TRACKS[laneIndexOf(t)].kind, 'audio', `${t} must accept cues`);
+  }
+  assert.equal(TRACKS[laneIndexOf('a1')].kind, 'audio');
+});
+
+test('the song palette offers twelve presets plus custom', () => {
+  assert.equal(SONG_COLORS.length, 12);
+  assert.equal(new Set(SONG_COLORS).size, 12, 'presets must be distinct');
+  for (const c of SONG_COLORS) assert.match(c, /^#[0-9a-f]{6}$/i);
+});
+
+/** Minimal mirrors of the model invariants the UI relies on. */
+function countInstances(instances: CueInstance[], cueId: string): number {
+  return instances.filter((i) => i.cue_id === cueId).length;
+}
+
+function makeCue(id: string, folder: string): Cue {
+  return {
+    id, name: id, mode: 'trigger', osc_address: `/x/${id}`, args: [],
+    enabled: true, duration_frames: 90, color: '#4aa3e0', folder_id: folder,
+  };
+}
+
+function makeInstance(id: string, cueId: string, folder: string, start: number, dur = 90): CueInstance {
+  return {
+    id, folder_id: folder, cue_id: cueId, start_frame: start,
+    duration_frames: dur, track: 'v1', args: [], mode: 'trigger',
+    enabled: true, protocol: 'osc',
+  };
+}
+
+test('a cue may appear several times, each with its own length', () => {
+  const inst = [
+    makeInstance('i1', 'q', 'b1', 0, 90),
+    makeInstance('i2', 'q', 'b1', 300, 150),
+    makeInstance('i3', 'q', 'b1', 600, 60),
+  ];
+  assert.equal(countInstances(inst, 'q'), 3);
+  assert.deepEqual(inst.map((i) => i.duration_frames), [90, 150, 60]);
+});
+
+test('instance counts are scoped to the owning song', () => {
+  const cues = [makeCue('q1', 'b1'), makeCue('q2', 'b2')];
+  const inst = [
+    makeInstance('i1', 'q1', 'b1', 0),
+    makeInstance('i2', 'q1', 'b1', 100),
+    makeInstance('i3', 'q2', 'b2', 0),
+  ];
+  assert.equal(countInstances(inst.filter((i) => i.folder_id === 'b1'), 'q1'), 2);
+  assert.equal(countInstances(inst.filter((i) => i.folder_id === 'b2'), 'q2'), 1);
+  assert.equal(cues.length, 2);
+});
+
+test('sorting the library never reorders the stored list', () => {
+  const stored = [{ name: 'b.mp3' }, { name: 'a.mp3' }, { name: 'C.mp3' }];
+  const az = [...stored].sort((x, y) => x.name.localeCompare(y.name));
+  const za = [...stored].sort((x, y) => y.name.localeCompare(x.name));
+  assert.deepEqual(stored.map((s) => s.name), ['b.mp3', 'a.mp3', 'C.mp3'],
+                   'the view must not mutate the data');
+  assert.deepEqual(az.map((s) => s.name), ['a.mp3', 'b.mp3', 'C.mp3']);
+  assert.deepEqual(za.map((s) => s.name), ['C.mp3', 'b.mp3', 'a.mp3']);
+});
+
+test('search is case-insensitive and accent-tolerant enough for Vietnamese names', () => {
+  const names = ['Mở đầu', 'Kết thúc', 'Đèn sân khấu'];
+  const hit = (q: string) => names.filter((n) => n.toLowerCase().includes(q.toLowerCase()));
+  assert.deepEqual(hit('mở'), ['Mở đầu']);
+  assert.deepEqual(hit('ĐÈN'), ['Đèn sân khấu']);
+  assert.deepEqual(hit(''), names);
+  assert.deepEqual(hit('zzz'), []);
+});

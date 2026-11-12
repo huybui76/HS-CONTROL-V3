@@ -15,19 +15,25 @@ fn main() {
 
     // a cue exercising every field and every arg type
     let mut c = Cue::new("c1", "Every field");
-    c.mode = CueMode::Hold;
+    c.default_mode = CueMode::Hold;
     c.osc_address = "/composition/layers/1/clips/1/connect".into();
-    c.args = vec![
+    c.default_args = vec![
         OscArg::Int(-42),
         OscArg::Float(0.125),
         OscArg::Str("unicode: 日本語 émoji 🎬".into()),
         OscArg::Bool(false),
     ];
-    c.enabled = false;
-    c.duration_frames = 777;
-    c.trigger_frame = 54321;
+    c.default_enabled = false;
+    c.default_duration_frames = 777;
     c.color = "#a1b2c3".into();
-    p.add_cue(c).unwrap();
+    c.folder_id = Some("main".into());
+    p.add_cue_to_folder(c, "main").unwrap();
+
+    // every field of an appearance too
+    let cue = p.cues.get("c1").unwrap().clone();
+    let mut inst = showcore::model::instance::CueInstance::from_cue("i1", &cue, 54321, "v2");
+    inst.duration_frames = 777;
+    p.add_instance(inst).unwrap();
 
     // a second cue with defaults, to catch default-vs-missing confusion
     p.add_cue(Cue::new("c2", "Defaults")).unwrap();
@@ -48,11 +54,14 @@ fn main() {
     println!("  drop_frame:         {} (must be true)", loaded.project.drop_frame);
     println!("  offset_frames:      {} (must be 1234)", loaded.project.offset_frames);
     let lc = &loaded.project.cues["c1"];
-    println!("  cue mode:           {:?} (must be Hold)", lc.mode);
-    println!("  cue args:           {:?}", lc.args);
-    println!("  cue enabled:        {} (must be false)", lc.enabled);
-    println!("  cue duration:       {} (must be 777)", lc.duration_frames);
-    println!("  cue trigger:        {} (must be 54321)", lc.trigger_frame);
+    let li = &loaded.project.instances["i1"];
+    println!("  cue mode:           {:?} (must be Hold)", lc.default_mode);
+    println!("  cue args:           {:?}", lc.default_args);
+    println!("  cue enabled:        {} (must be false)", lc.default_enabled);
+    println!("  cue duration:       {} (must be 777)", lc.default_duration_frames);
+    println!("  instance start:     {} (must be 54321)", li.start_frame);
+    println!("  instance duration:  {} (must be 777)", li.duration_frames);
+    println!("  instance track:     {} (must be v2)", li.track);
     println!("  cue colour:         {} (must be #a1b2c3)", lc.color);
 
     // a second save must be byte-identical (no nondeterministic key order)
@@ -64,8 +73,9 @@ fn main() {
     println!("  save is byte-stable: {}", b1 == b2);
 
     let ok = a == b && loaded.project.drop_frame && loaded.project.offset_frames == 1234
-        && lc.mode == CueMode::Hold && lc.args.len() == 4 && !lc.enabled
-        && lc.duration_frames == 777 && lc.trigger_frame == 54321
+        && lc.default_mode == CueMode::Hold && lc.default_args.len() == 4 && !lc.default_enabled
+        && lc.default_duration_frames == 777
+        && li.start_frame == 54321 && li.duration_frames == 777 && li.track == "v2"
         && lc.color == "#a1b2c3" && b1 == b2;
     println!("RESULT: {}", if ok { "PASS" } else { "FAIL" });
     assert!(ok);

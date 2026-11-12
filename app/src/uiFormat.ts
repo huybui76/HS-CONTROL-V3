@@ -1,0 +1,95 @@
+// Formatting and lane geometry shared by the UI and its tests.
+//
+// These live outside the components so they can be exercised without a DOM: the
+// time format and the lane layout are behaviour, not decoration.
+
+/** One timeline lane. Order is top-down and matches the reference. */
+export interface TrackInfo {
+  id: string;
+  label: string;
+  kind: 'video' | 'audio' | 'record';
+}
+
+/** Video lanes, the audio lane, then the reserved record lane. */
+export const TRACKS: TrackInfo[] = [
+  { id: 'v3', label: 'V3', kind: 'video' },
+  { id: 'v2', label: 'V2', kind: 'video' },
+  { id: 'v1', label: 'V1', kind: 'video' },
+  { id: 'a1', label: 'A1', kind: 'audio' },
+  { id: 'r1', label: 'R1', kind: 'record' },
+];
+
+/** Index of a lane id, case-insensitive. Unknown ids fall back to the top lane. */
+export function laneIndexOf(track: string | undefined): number {
+  const i = TRACKS.findIndex((t) => t.id === String(track ?? '').toLowerCase());
+  return i < 0 ? 0 : i;
+}
+
+/** True when a lane accepts cue appearances (everything except audio). */
+export function isCueLane(track: string | undefined): boolean {
+  const t = TRACKS.find((x) => x.id === String(track ?? '').toLowerCase());
+  return !!t && t.kind !== 'audio';
+}
+
+/** Ruler text: whole seconds, `HH:MM:SS`. The UI never shows frame numbers. */
+export function rulerLabel(frames: number, fps: number): string {
+  const n = Math.max(1, fps);
+  const s = Math.max(0, Math.floor(frames / n));
+  const p = (x: number) => String(x).padStart(2, '0');
+  return `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}`;
+}
+
+/** Inspector time text: `HH:MM:SS:FF`, so a cue can be placed on a frame. */
+export function frameLabel(frames: number, fps: number): string {
+  const n = Math.max(1, Math.round(fps));
+  const f = Math.max(0, Math.floor(frames));
+  const s = Math.floor(f / n);
+  const p = (x: number) => String(x).padStart(2, '0');
+  return `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}:${p(f % n)}`;
+}
+
+/**
+ * Inverse of `frameLabel`.
+ *
+ * Accepts `HH:MM:SS:FF`, `HH:MM:SS` and `MM:SS`, because an operator typing a
+ * length should not have to know the frame field exists.
+ */
+export function parseTimeText(text: string, fps: number): number | null {
+  const parts = text.trim().split(':').map((x) => x.trim());
+  if (parts.length < 2 || parts.length > 4) return null;
+  if (parts.some((p) => p === '' || Number.isNaN(Number(p)))) return null;
+  const n = Math.max(1, Math.round(fps));
+  let h = 0, m = 0, s = 0, f = 0;
+  if (parts.length === 4) { [h, m, s, f] = parts.map(Number); }
+  else if (parts.length === 3) { [h, m, s] = parts.map(Number); }
+  else { [m, s] = parts.map(Number); }
+  return Math.max(0, Math.round(((h * 60 + m) * 60 + s) * n + f));
+}
+
+/** Three seconds of real time, rounded to the nearest frame. */
+export function secondsToFrames(secs: number, fps: number): number {
+  return Math.max(1, Math.round(secs * Math.max(1, fps)));
+}
+
+/**
+ * Ruler tick spacing in frames.
+ *
+ * The labels are whole seconds, so the tick interval must itself be a whole
+ * number of seconds: a finer step would print the same label several times in a
+ * row, which is what the first build did when zoomed in.
+ */
+export function rulerStepFrames(fps: number, pxPerFrame: number): number {
+  const n = Math.max(1, fps);
+  // Aim for a label roughly every 90 px.
+  const wantedSeconds = 90 / Math.max(1e-9, pxPerFrame * n);
+  const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
+  for (const s of steps) if (s >= wantedSeconds) return Math.round(s * n);
+  return Math.round(3600 * n);
+}
+
+/** The twelve song-card presets. A custom colour is chosen from the OS picker. */
+export const SONG_COLORS = [
+  '#4aa3e0', '#ff963a', '#ffd23f', '#b6e35b',
+  '#3fbf6a', '#46d9c6', '#57b8e8', '#4a7bf0',
+  '#8f6fe0', '#c86fe0', '#e85b9a', '#f24d45',
+];

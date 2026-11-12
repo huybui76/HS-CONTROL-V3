@@ -30,7 +30,6 @@ fn main() {
     // the cue-clip references a cue, which must exist or save is rejected
     let mut cue = showcore::model::cue::Cue::new("c1", "Cue 1");
     cue.osc_address = "/test".into();
-    cue.trigger_frame = 450;
     p.add_cue(cue).unwrap();
     let mut e = Clip::new("clip-e", "v1", 450, 0);
     e.cue_id = Some("c1".into());
@@ -44,14 +43,14 @@ fn main() {
     check("trim left: position", r.clip.start_frame == 360, format!("{}", r.clip.start_frame));
     check("trim left: duration", r.clip.duration_frames == 90, format!("{}", r.clip.duration_frames));
     check("trim left: source-in +2.000 s",
-          (r.clip.audio_offset_secs - 2.0).abs() < 1e-9,
-          format!("{:.4}", r.clip.audio_offset_secs));
+          (r.clip.source_in_secs - 2.0).abs() < 1e-9,
+          format!("{:.4}", r.clip.source_in_secs));
 
     // --- 2. TRIM right on clip-b
     let r2 = edit::trim_clip(&p, "clip-b", Edge::Right, 660, 30.0).unwrap();
     p.clips.insert("clip-b".into(), r2.clip.clone());
     check("trim right: duration", r2.clip.duration_frames == 60, format!("{}", r2.clip.duration_frames));
-    check("trim right: source-in unchanged", r2.clip.audio_offset_secs == 0.0, String::new());
+    check("trim right: source-in unchanged", r2.clip.source_in_secs == 0.0, String::new());
 
     // --- 3. a cue clip must refuse trimming
     check("cue clip refuses trim",
@@ -72,8 +71,8 @@ fn main() {
     check("paste: media reference preserved",
           pasted.clips[0].media_id.as_deref() == Some("m1"), String::new());
     check("paste: source-in preserved",
-          (pasted.clips[0].audio_offset_secs - 2.0).abs() < 1e-9,
-          format!("{:.4}", pasted.clips[0].audio_offset_secs));
+          (pasted.clips[0].source_in_secs - 2.0).abs() < 1e-9,
+          format!("{:.4}", pasted.clips[0].source_in_secs));
 
     // --- 5. MOVE the pasted clip
     let moved = edit::move_clip(&p, &pasted.ids[0], 2400, None).unwrap();
@@ -104,7 +103,7 @@ fn main() {
           format!("{}", back.project.clips.len()));
     let ra = &back.project.clips["clip-a"];
     check("save/reload: source-in preserved",
-          (ra.audio_offset_secs - 2.0).abs() < 1e-9, format!("{:.4}", ra.audio_offset_secs));
+          (ra.source_in_secs - 2.0).abs() < 1e-9, format!("{:.4}", ra.source_in_secs));
     check("save/reload: media intact", back.project.media.len() == 1, String::new());
     check("save/reload: cue clip still an event",
           back.project.clips["clip-e"].duration_frames == 0, String::new());

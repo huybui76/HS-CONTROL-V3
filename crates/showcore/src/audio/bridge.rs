@@ -226,6 +226,10 @@ impl SharedMixer {
         self.inner.lock().unwrap().stats().clone()
     }
     pub fn voice_count(&self) -> usize { self.inner.lock().unwrap().voice_count() }
+    /// Show audio only.
+    pub fn timeline_voice_count(&self) -> usize { self.inner.lock().unwrap().timeline_voice_count() }
+    /// Library preview only.
+    pub fn preview_count(&self) -> usize { self.inner.lock().unwrap().preview_count() }
 }
 
 impl MixerHandle for SharedMixer {

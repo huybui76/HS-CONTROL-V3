@@ -37,11 +37,16 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
                   color:var(--fg);border-radius:4px;cursor:pointer;font-size:12px}
 .transport button:hover{border-color:var(--blue)}
 .hint{color:var(--dim);font-size:10px;margin-left:10px}
-.main{flex:1;display:grid;grid-template-columns:188px minmax(0,1fr) 208px;min-height:0}
+.main{flex:1 1 0;display:grid;grid-template-columns:188px minmax(0,1fr) 208px;
+      grid-template-rows:minmax(0,1fr);min-height:0;overflow:hidden}
+.main > *{min-height:0;min-width:0}
 .side-l{border-right:1px solid var(--line);background:var(--bg);overflow:auto;padding:5px}
 .side-r{border-left:1px solid var(--line);background:var(--bg);overflow:auto;padding:5px}
-.center{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%}
-.tlwrap{flex:1 1 auto;min-width:0;min-height:0;position:relative}
+.center{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;overflow:hidden}
+.center > .readouts,.center > .transport,.center > .tltools{flex:0 0 auto}
+.center > .tlwrap{flex:1 1 0;min-height:80px}
+.center > .inspband{flex:0 1 auto;max-height:55%;min-height:96px}
+.tlwrap{min-width:0;min-height:0;position:relative;overflow:hidden}
 .timeline{position:absolute;inset:0;display:flex;flex-direction:column}
 .tlhud{display:flex;gap:10px;align-items:center;padding:2px 8px;background:var(--bar2);
        border-bottom:1px solid var(--line);font-size:9px;color:var(--dim);
@@ -203,7 +208,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .pane h4 .spacer{flex:1}
 
 /* big transport readout, like the reference's HIỆN TẠI / CÒN LẠI / CUE TIẾP THEO */
-.readouts{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;padding:5px 7px;
+.readouts{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:5px 7px;
   background:var(--bg);border-bottom:1px solid var(--line);min-height:50px;flex:none}
 .readout{background:#11161d;border:1px solid var(--line);border-radius:5px;
   padding:6px 8px;text-align:center}
@@ -368,3 +373,126 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .lc-place{font-size:7px;border:1px solid #3a3942;background:#1b1a21;color:#c9d1d9;
   border-radius:3px;padding:2px 4px;cursor:pointer;flex:none}
 .lc-none{font-size:8px;color:#6c6b70;padding:6px 2px}
+
+/* ---------- inspector band (under the timeline) ---------- */
+/* The inspector is a horizontal band, not a sidebar column: the cue definition
+   and the selected appearance both need several fields side by side. */
+.inspband {
+  position: relative;
+  flex: none;
+  border-top: 2px solid #2f2e36;
+  background: #121116;
+  padding: 8px 10px 10px;
+  min-height: 96px;
+}
+.inspband .insp-head{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.inspband .insp-head h3{margin:0;font-size:10px;letter-spacing:1.6px;color:var(--dim)}
+.inspband .spacer{flex:1}
+.inspband .insp-head button{font-size:9px;padding:2px 7px;border:1px solid var(--line);
+  background:#1c2128;color:var(--fg);border-radius:4px;cursor:pointer}
+.inspband .mode-badge{background:#1d2a3d;color:#9fd0f5;border-radius:3px;
+  padding:1px 5px;font-size:8px;letter-spacing:.6px;margin-left:4px}
+.inspband .warn{color:#ffb066;font-size:9px;letter-spacing:0}
+.inspband .insp-body{display:flex;flex-direction:column;gap:5px}
+.inspband .insp-row{display:flex;gap:8px;align-items:flex-end}
+.inspband .insp-row label{display:flex;flex-direction:column;gap:2px;font-size:8px;
+  letter-spacing:1px;color:var(--dim2);font-weight:700;flex:1;min-width:0;margin:0}
+.inspband .insp-row label.chk{flex-direction:row;align-items:center;flex:none}
+.inspband .insp-row input[type=text],
+.inspband .insp-row input:not([type]),
+.inspband .insp-row input[type=number]{width:100%;background:#0b0a0f;border:1px solid #2a2930;
+  border-radius:4px;color:var(--orange);font:700 11px ui-monospace;padding:4px 6px}
+.inspband .insp-row input:disabled{opacity:.35}
+.inspband .insp-row input[type=color]{width:28px;height:24px;padding:0;border:1px solid #2a2930;
+  background:#0b0a0f;border-radius:4px}
+.inspband .seg{gap:3px;flex:none}
+.inspband .seg button{font-size:9px;padding:4px 8px;border-radius:4px;border:1px solid var(--line);
+  background:#1b1a21;color:var(--fg);cursor:pointer;flex:none}
+.inspband .seg button.on{border-color:#7a6a1f;background:#2a2410;color:#ffd766}
+.inspband .seg button:disabled{opacity:.4}
+.inspband .swatches{display:flex;gap:2px;align-items:center}
+.inspband .swatches i{width:13px;height:13px;border-radius:2px;cursor:pointer;
+  border:1px solid rgba(255,255,255,.14);display:block}
+.inspband .swatches i.on{border:2px solid #fff}
+.inspband .args{display:flex;flex-wrap:wrap;gap:4px;list-style:none;margin:0;padding:0}
+.inspband .args li{display:flex;gap:3px;align-items:center;margin:0}
+.inspband .args select{width:64px;background:#0b0a0f;border:1px solid #2a2930;color:var(--fg);
+  border-radius:4px;font-size:9px;padding:3px}
+.inspband .args input{width:62px;background:#0b0a0f;border:1px solid #2a2930;color:var(--orange);
+  border-radius:4px;font:700 10px ui-monospace;padding:3px 5px}
+.inspband .args button{width:18px;height:20px;padding:0;border:1px solid var(--line);
+  background:#1c2128;color:var(--fg);border-radius:4px;cursor:pointer;font-size:10px}
+.inspband button[data-testid=arg-add],
+.inspband button[data-testid=cue-send-now]{font-size:9px;padding:4px 9px;border-radius:4px;
+  border:1px solid #2f6bd8;background:#152036;color:#a8ccff;cursor:pointer;flex:none}
+.inspband .msg{margin-top:5px}
+.inspband .insp-grab:hover{background:#5a5968}
+
+/* ---------- left column additions ---------- */
+.lc-grip{color:#5a5960;font-size:10px;cursor:grab;letter-spacing:-1px;user-select:none}
+.lc-live{color:var(--orange);font-size:9px}
+.lc-folder{cursor:pointer}
+.lc-folder.playing{border-left:3px solid var(--orange)}
+.lc-folder.drop{border:1px dashed var(--orange);background:rgba(255,150,58,.08)}
+.lc-search{display:flex;align-items:center;gap:5px;margin:4px 5px;padding:0 6px;
+  height:22px;border:1px solid #3a3942;border-radius:4px;background:#0d0c11}
+.lc-search input{flex:1;background:transparent;border:0;outline:0;color:var(--fg);font-size:9px}
+.lc-search button{background:transparent;border:0;color:var(--dim);cursor:pointer;font-size:11px}
+.lc-palette{display:flex;gap:3px;flex-wrap:wrap;padding:5px 6px;border-bottom:1px solid var(--line);
+  background:#0f0e13;align-items:center}
+.lc-palette i{width:14px;height:14px;border-radius:2px;cursor:pointer;
+  border:1px solid rgba(255,255,255,.14)}
+.lc-palette i.on{border:2px solid #fff}
+.lc-palette input[type=color]{width:20px;height:16px;padding:0;border:1px solid var(--line);
+  background:#0b0a0f;border-radius:3px;cursor:pointer}
+.lc-searchres{padding:2px}
+.lc-srgroup{margin-bottom:6px}
+.lc-srhead{font-size:7.5px;letter-spacing:1px;color:var(--dim2);font-weight:800;padding:3px 4px}
+.lc-srrow{display:flex;gap:5px;align-items:center;padding:3px 4px;cursor:pointer;border-radius:3px;
+  font-size:9px}
+.lc-srrow:hover{background:#1b2740}
+.lc-preview{display:flex;align-items:center;gap:3px;padding:4px 5px;border-bottom:1px solid var(--line)}
+.lc-preview button{height:20px;min-width:22px;border:1px solid var(--line2);background:#1b1a21;
+  color:var(--fg);border-radius:4px;font-size:10px;cursor:pointer}
+.lc-preview button:disabled{opacity:.35;cursor:default}
+.lc-preview select{height:20px;background:#0b0a0f;border:1px solid #2a2930;color:var(--fg);
+  border-radius:4px;font-size:9px;padding:0 3px}
+.lc-hint{font-size:7px;color:var(--dim2);margin-left:3px;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap}
+.lc-song.on{border-color:#4aa3e0;background:#141d2b}
+.lc-mhead{display:flex;align-items:center;gap:3px;padding:4px 5px;border-bottom:1px solid var(--line)}
+.lc-mhead .spacer{flex:1}
+.lc-mhead button{height:19px;border:1px solid var(--line2);background:#1b1a21;color:var(--fg);
+  border-radius:4px;font-size:8px;cursor:pointer;padding:0 5px}
+.lc-mtitle{font-size:7.5px;letter-spacing:1.4px;color:var(--dim2);font-weight:800}
+.lc-song .lc-ico{background:transparent;border:0;color:var(--dim);cursor:pointer;font-size:10px}
+.lc-song .lc-ico:disabled{opacity:.3}
+
+/* ---------- reusable cue lists ---------- */
+.culist{position:absolute;left:8px;top:130px;width:260px;z-index:40;
+  background:#17161d;border:1px solid #3a3942;border-radius:7px;
+  box-shadow:0 12px 32px rgba(0,0,0,.55);padding:7px}
+.culist-head{display:flex;align-items:center;gap:5px;font-size:8px;letter-spacing:1.4px;
+  color:var(--dim2);margin-bottom:5px}
+.culist-head .spacer{flex:1}
+.culist-head button{background:transparent;border:0;color:var(--dim);font-size:13px;cursor:pointer}
+.culist-save{display:flex;gap:4px;margin-bottom:6px}
+.culist-save input{flex:1;min-width:0;background:#0b0a0f;border:1px solid #2a2930;
+  border-radius:4px;color:var(--fg);font-size:9px;padding:4px 6px}
+.culist-save button{font-size:8px;padding:4px 7px;border:1px solid #2f6bd8;background:#152036;
+  color:#a8ccff;border-radius:4px;cursor:pointer;white-space:nowrap}
+.culist-save button:disabled{opacity:.4}
+.culist-items{list-style:none;margin:0;padding:0;max-height:240px;overflow:auto}
+.culist-items li{display:flex;align-items:center;gap:4px;padding:4px 3px;
+  border-bottom:1px solid #1e1d24;font-size:9px}
+.culist-items li:last-child{border-bottom:0}
+.culist-name{flex:1;min-width:0}
+.culist-name b{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.culist-name small{display:block;font-size:7px;color:var(--dim2)}
+.culist-items button{font-size:8px;padding:2px 6px;border:1px solid var(--line2);
+  background:#1b1a21;color:var(--fg);border-radius:3px;cursor:pointer}
+.culist-items button.danger{color:#f85149}
+.culist-empty{color:var(--dim2);font-size:8px;padding:6px 3px}
+.culist-msg{font-size:8px;color:#8fd0ff;padding:4px 3px 0}
+.culist-note{font-size:7px;color:var(--dim2);padding:5px 3px 0;line-height:1.35;
+  border-top:1px solid #1e1d24;margin-top:4px}

@@ -31,7 +31,7 @@ fn main() {
              t0.elapsed().as_secs_f64() * 1000.0, json.len() as f64 / 1e6);
     drop(json);
 
-    let total_frames = project.cues.values().map(|c| c.trigger_frame).max().unwrap_or(0) + 60;
+    let total_frames = project.instances.values().map(|i| i.start_frame).max().unwrap_or(0) + 60;
 
     // --- 1. scheduler cost, clock pinned per frame
     let mut engine = PlaybackEngine::new(project.clone(), 0);

@@ -90,7 +90,7 @@ fn track_locked(p: &Project, track: &str) -> bool {
 ///
 /// `new_timeline_frame` is where the dragged edge should land, in timeline frames.
 ///
-/// * LEFT trim moves `start_frame` and advances `audio_offset_secs` by the same
+/// * LEFT trim moves `start_frame` and advances `source_in_secs` by the same
 ///   amount, so the audio content under the remaining part does not shift. Without
 ///   this the clip would keep playing from its original source-in and every left
 ///   trim would slide the audio.
@@ -144,18 +144,18 @@ pub fn trim_clip(
                 // Source-in advances by exactly the time removed from the left, so
                 // the audio under the remaining part stays on the same sample.
                 let delta_secs = removed as f64 / fps.max(1.0);
-                out.audio_offset_secs = (out.audio_offset_secs + delta_secs).max(0.0);
+                out.source_in_secs = (out.source_in_secs + delta_secs).max(0.0);
             } else {
                 // extending leftwards: source-in moves back, clamped at zero
                 let added = old_start - new_start;
-                let back = (added as f64 / fps.max(1.0)).min(out.audio_offset_secs);
+                let back = (added as f64 / fps.max(1.0)).min(out.source_in_secs);
                 let actual_back_frames = (back * fps.max(1.0)).round() as u64;
                 if actual_back_frames == 0 {
                     return Ok(TrimResult { clip: out, trimmed_left: 0, trimmed_right: 0 });
                 }
                 out.start_frame = old_start - actual_back_frames;
                 out.duration_frames = old_dur + actual_back_frames;
-                out.audio_offset_secs = (out.audio_offset_secs - back).max(0.0);
+                out.source_in_secs = (out.source_in_secs - back).max(0.0);
                 trimmed_left = actual_back_frames;
             }
         }
@@ -163,7 +163,14 @@ pub fn trim_clip(
             if new_timeline_frame <= old_start {
                 return Err(EditError::EmptyResult);
             }
-            let new_dur = new_timeline_frame - old_start;
+            let mut new_dur = new_timeline_frame - old_start;
+            // An audio clip may never extend past the end of its file: the
+            // timeline can run longer than the music, but the clip cannot invent
+            // silence. When the file length is unknown the limit is unbounded.
+            if let Some(file_secs) = media_secs(p, clip) {
+                let available = ((file_secs - out.source_in_secs.max(0.0)).max(0.0) * fps.max(1.0)).round() as u64;
+                new_dur = new_dur.min(available);
+            }
             if new_dur == old_dur {
                 return Ok(TrimResult { clip: out, trimmed_left: 0, trimmed_right: 0 });
             }
@@ -174,10 +181,24 @@ pub fn trim_clip(
                 return Err(EditError::EmptyResult);
             }
             out.duration_frames = new_dur;
+            // Right trim keeps source-in fixed and moves source-out.
+            out.source_out_secs = Some(out.source_in_secs + new_dur as f64 / fps.max(1.0));
         }
     }
 
     Ok(TrimResult { clip: out, trimmed_left, trimmed_right })
+}
+
+/// Length of the clip's media file in seconds, when the project knows it.
+///
+/// Used to clamp a right trim: a clip may never claim audio past the end of its
+/// file, because that would be inventing silence. Media that is missing from the
+/// library returns `None`, which leaves the trim unclamped rather than refusing
+/// the edit — a missing file must not block timeline work.
+fn media_secs(p: &Project, clip: &Clip) -> Option<f64> {
+    let mid = clip.media_id.as_ref()?;
+    let m = p.media.iter().find(|m| &m.id == mid)?;
+    if m.duration_secs > 0.0 { Some(m.duration_secs) } else { None }
 }
 
 /// Move a clip, keeping its duration and source-in.
@@ -235,7 +256,7 @@ mod tests {
         assert_eq!(r.clip.start_frame, 100, "start must not move");
         assert_eq!(r.clip.duration_frames, 60);
         assert_eq!(r.trimmed_right, 30);
-        assert_eq!(r.clip.audio_offset_secs, 0.0, "right trim must not move source-in");
+        assert_eq!(r.clip.source_in_secs, 0.0, "right trim must not move source-in");
     }
 
     #[test]
@@ -273,8 +294,8 @@ mod tests {
         assert_eq!(r.clip.start_frame, 360);
         assert_eq!(r.clip.duration_frames, 90);
         assert_eq!(r.trimmed_left, 60);
-        assert!((r.clip.audio_offset_secs - 2.0).abs() < 1e-9,
-                "source-in must advance by 2 s, got {}", r.clip.audio_offset_secs);
+        assert!((r.clip.source_in_secs - 2.0).abs() < 1e-9,
+                "source-in must advance by 2 s, got {}", r.clip.source_in_secs);
     }
 
     #[test]
@@ -290,7 +311,7 @@ mod tests {
     fn left_extend_is_clamped_by_the_available_source() {
         let mut p = proj();
         let mut c = audio_clip("x", 300, 60);
-        c.audio_offset_secs = 0.0;   // nothing before the start to reveal
+        c.source_in_secs = 0.0;   // nothing before the start to reveal
         p.clips.insert("x".into(), c);
         let r = trim_clip(&p, "x", Edge::Left, 200, 30.0).unwrap();
         assert_eq!(r.clip.start_frame, 300, "cannot reveal audio that does not exist");
@@ -301,12 +322,12 @@ mod tests {
     fn left_extend_uses_available_source_offset() {
         let mut p = proj();
         let mut c = audio_clip("x", 300, 60);
-        c.audio_offset_secs = 1.0;   // 1 s of source before the visible start
+        c.source_in_secs = 1.0;   // 1 s of source before the visible start
         p.clips.insert("x".into(), c);
         let r = trim_clip(&p, "x", Edge::Left, 200, 30.0).unwrap();
         assert_eq!(r.clip.start_frame, 270, "1 s = 30 frames earlier");
         assert_eq!(r.clip.duration_frames, 90);
-        assert!(r.clip.audio_offset_secs.abs() < 1e-9);
+        assert!(r.clip.source_in_secs.abs() < 1e-9);
     }
 
     #[test]
@@ -342,12 +363,12 @@ mod tests {
     fn move_clip_keeps_duration_and_source_in() {
         let mut p = proj();
         let mut c = audio_clip("x", 100, 90);
-        c.audio_offset_secs = 1.5;
+        c.source_in_secs = 1.5;
         p.clips.insert("x".into(), c);
         let m = move_clip(&p, "x", 400, None).unwrap();
         assert_eq!(m.start_frame, 400);
         assert_eq!(m.duration_frames, 90);
-        assert_eq!(m.audio_offset_secs, 1.5);
+        assert_eq!(m.source_in_secs, 1.5);
     }
 
     #[test]
@@ -398,10 +419,11 @@ impl Clipboard {
         for id in ids {
             if let Some(c) = p.clips.get(id) {
                 clips.push(c.clone());
-            } else if let Some(cue) = p.cues.get(id) {
-                // synthesise a timeline object for the bare cue
-                let mut c = Clip::new(id.clone(), "v1", cue.trigger_frame, 0);
-                c.cue_id = Some(cue.id.clone());
+            } else if let Some(inst) = p.instances.get(id) {
+                // A cue appearance is a timeline object in its own right; copying
+                // it copies where it sits, never the cue definition.
+                let mut c = Clip::new(id.clone(), &inst.track, inst.start_frame, inst.duration_frames);
+                c.cue_id = Some(inst.cue_id.clone());
                 clips.push(c);
             } else {
                 return Err(EditError::UnknownClip(id.clone()));

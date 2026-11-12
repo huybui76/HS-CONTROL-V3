@@ -2,11 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use super::cue::Cue;
+use super::instance::{is_audio_lane, is_cue_lane, CueInstance};
 use super::timeline::{Clip, Folder};
 use crate::time::Rate;
 
 /// Current schema version. Bump on any breaking model change and add a migration.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// A media reference. Media bytes never live in this document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +121,11 @@ pub struct Project {
     pub active_folder_id: String,
     #[serde(default)]
     pub cues: BTreeMap<String, Cue>,
+    /// One entry per appearance of a cue on a song's timeline. This is the only
+    /// thing the scheduler fires: a cue may appear many times, each with its own
+    /// start, length and lane, while sharing the cue's name/address/colour.
+    #[serde(default)]
+    pub instances: BTreeMap<String, CueInstance>,
     #[serde(default)]
     pub clips: BTreeMap<String, Clip>,
     #[serde(default)]
@@ -150,6 +156,7 @@ impl Project {
             active_folder_id: folder.id.clone(),
             folders: vec![folder],
             cues: BTreeMap::new(),
+            instances: BTreeMap::new(),
             clips: BTreeMap::new(),
             media: Vec::new(),
             osc_outputs: vec![OscTarget::new("out1", "OSC Out 1", "127.0.0.1", 7001)],
@@ -205,17 +212,145 @@ impl Project {
         Ok(())
     }
 
-    /// Remove a cue and every clip that referenced it.
+    /// Remove a cue and every clip/instance that referenced it.
     pub fn remove_cue(&mut self, id: &str) -> bool {
         self.revision += 1;
         let existed = self.cues.remove(id).is_some();
         if existed {
             self.clips.retain(|_, c| c.cue_id.as_deref() != Some(id));
+            self.instances.retain(|_, i| i.cue_id != id);
             for f in &mut self.folders {
                 f.children.retain(|c| c != id);
             }
         }
         existed
+    }
+
+    // ---- cue instances ----------------------------------------------------
+
+    /// Place a cue on a song's timeline.
+    ///
+    /// Rejects an instance whose folder does not own the cue (a cue may not be
+    /// shared across songs) and one on a lane that cannot carry cues.
+    pub fn add_instance(&mut self, instance: CueInstance) -> Result<(), ProjectError> {
+        if self.instances.contains_key(&instance.id) {
+            return Err(ProjectError::DuplicateInstance(instance.id.clone()));
+        }
+        let cue = self.cues.get(&instance.cue_id)
+            .ok_or_else(|| ProjectError::DanglingInstanceCue {
+                instance: instance.id.clone(), cue: instance.cue_id.clone(),
+            })?;
+        let owner = cue.folder_id.clone().unwrap_or_default();
+        if owner != instance.folder_id {
+            return Err(ProjectError::InstanceWrongFolder(instance.id.clone()));
+        }
+        if !self.folders.iter().any(|f| f.id == instance.folder_id) {
+            return Err(ProjectError::UnknownFolder(instance.folder_id.clone()));
+        }
+        if !is_cue_lane(&instance.track) {
+            return Err(ProjectError::InstanceBadTrack(instance.id.clone()));
+        }
+        self.instances.insert(instance.id.clone(), instance);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Remove one appearance. The cue itself and its other appearances survive.
+    pub fn remove_instance(&mut self, id: &str) -> bool {
+        self.revision += 1;
+        self.instances.remove(id).is_some()
+    }
+
+    /// Every appearance of one cue, ordered by start then id so the list is stable.
+    pub fn instances_of_cue(&self, cue_id: &str) -> Vec<&CueInstance> {
+        let mut v: Vec<&CueInstance> = self.instances.values().filter(|i| i.cue_id == cue_id).collect();
+        v.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
+        v
+    }
+
+    /// Every appearance belonging to one song, ordered by start then id.
+    pub fn instances_of_folder(&self, folder: &str) -> Vec<&CueInstance> {
+        let mut v: Vec<&CueInstance> = self.instances.values().filter(|i| i.folder_id == folder).collect();
+        v.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
+        v
+    }
+
+    // ---- songs ------------------------------------------------------------
+
+    /// Delete a song, its cues, its instances and its audio appearances.
+    ///
+    /// The shared music library is deliberately untouched: a media file is a
+    /// project-level resource and other songs may still use it. The last song
+    /// cannot be deleted, so the document always has somewhere to edit.
+    pub fn remove_folder(&mut self, id: &str) -> bool {
+        if self.folders.len() <= 1 { return false; }
+        let Some(pos) = self.folders.iter().position(|f| f.id == id) else { return false };
+        let cues: Vec<String> = self.folders[pos].children.clone();
+        let cue_ids: Vec<String> = self.cues.iter()
+            .filter(|(_, c)| c.folder_id.as_deref() == Some(id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let _ = cues;
+
+        self.folders.remove(pos);
+        for c in cue_ids {
+            self.cues.remove(&c);
+            self.clips.retain(|_, clip| clip.cue_id.as_deref() != Some(c.as_str()));
+        }
+        self.instances.retain(|_, i| i.folder_id != id);
+        self.clips.retain(|_, c| c.folder_id.as_deref() != Some(id));
+        self.revision += 1;
+        true
+    }
+
+    /// Set a song card's colour. Only the card is affected.
+    pub fn set_folder_color(&mut self, id: &str, color: &str) -> Result<(), ProjectError> {
+        let f = self.folders.iter_mut().find(|f| f.id == id)
+            .ok_or_else(|| ProjectError::UnknownFolder(id.to_string()))?;
+        f.color = color.to_string();
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Copy a cue definition into another song.
+    ///
+    /// This is the "drop a cue on a song card" operation: an independent copy
+    /// appears in the target song's list and **nothing** is placed on any
+    /// timeline. Editing either copy afterwards cannot affect the other.
+    pub fn copy_cue_to_folder(&mut self, cue_id: &str, target: &str, new_id: &str) -> Result<String, ProjectError> {
+        let src = self.cues.get(cue_id)
+            .ok_or_else(|| ProjectError::UnknownCue(cue_id.to_string()))?
+            .clone();
+        if self.cues.contains_key(new_id) {
+            return Err(ProjectError::DuplicateCue(new_id.to_string()));
+        }
+        if !self.folders.iter().any(|f| f.id == target) {
+            return Err(ProjectError::UnknownFolder(target.to_string()));
+        }
+        let mut copy = src;
+        copy.id = new_id.to_string();
+        copy.folder_id = Some(target.to_string());
+        self.add_cue_to_folder(copy, target)?;
+        Ok(new_id.to_string())
+    }
+
+    /// Create a cue in the active song and place one appearance of it at
+    /// `start_frame`. The convenience used by tools and tests that want "a cue
+    /// that fires at frame N" in one call.
+    pub fn add_placed_cue(&mut self, mut cue: Cue, start_frame: u64, track: &str) -> Result<String, ProjectError> {
+        cue.folder_id = Some(self.active_folder_id.clone());
+        let id = cue.id.clone();
+        self.add_cue(cue)?;
+        let cue = self.cues.get(&id).cloned().expect("just inserted");
+        let inst_id = format!("inst-{id}");
+        self.add_instance(CueInstance::from_cue(inst_id, &cue, start_frame, track))?;
+        Ok(id)
+    }
+
+    /// The default length of a freshly created cue: three seconds of real time at
+    /// the project rate, not a fixed frame count.
+    pub fn default_cue_duration_frames(&self) -> u64 {
+        (3.0 * self.rate.as_f64()).round().max(1.0) as u64
     }
 
     /// Reorder a cue inside its folder's cue list.
@@ -266,6 +401,34 @@ impl Project {
                     "clip {id:?} references neither a cue nor media"
                 )));
             }
+            if let Some(fid) = &clip.folder_id {
+                if !self.folders.iter().any(|f| &f.id == fid) {
+                    return Err(ProjectError::Invalid(format!(
+                        "clip {id:?} references missing folder {fid:?}"
+                    )));
+                }
+            }
+            if !is_audio_lane(&clip.track) && clip.is_audio() {
+                return Err(ProjectError::Invalid(format!(
+                    "audio clip {id:?} is on non-audio lane {:?}", clip.track
+                )));
+            }
+        }
+        for (id, inst) in &self.instances {
+            let Some(cue) = self.cues.get(&inst.cue_id) else {
+                return Err(ProjectError::DanglingInstanceCue {
+                    instance: id.clone(), cue: inst.cue_id.clone(),
+                });
+            };
+            if cue.folder_id.as_deref() != Some(inst.folder_id.as_str()) {
+                return Err(ProjectError::InstanceWrongFolder(id.clone()));
+            }
+            if !self.folders.iter().any(|f| f.id == inst.folder_id) {
+                return Err(ProjectError::UnknownFolder(inst.folder_id.clone()));
+            }
+            if !is_cue_lane(&inst.track) {
+                return Err(ProjectError::InstanceBadTrack(id.clone()));
+            }
         }
         Ok(())
     }
@@ -279,6 +442,16 @@ pub enum ProjectError {
     DuplicateCue(String),
     #[error("folder references missing cue {0:?}")]
     DanglingCueRef(String),
+    #[error("unknown cue {0:?}")]
+    UnknownCue(String),
+    #[error("duplicate cue instance id {0:?}")]
+    DuplicateInstance(String),
+    #[error("cue instance {instance:?} references missing cue {cue:?}")]
+    DanglingInstanceCue { instance: String, cue: String },
+    #[error("cue instance {0:?} would live in a song that does not own its cue")]
+    InstanceWrongFolder(String),
+    #[error("cue instance {0:?} is on a lane that cannot carry cues")]
+    InstanceBadTrack(String),
     #[error("duplicate folder id {0:?}")]
     DuplicateFolder(String),
     #[error("unknown folder {0:?}")]
@@ -312,7 +485,8 @@ mod tests {
         assert!(!p.osc_outputs[0].enabled, "output must start disabled");
         assert_eq!(p.osc_inputs[0].port, 7000);
         assert!(!p.osc_inputs[0].enabled, "listener must start disabled");
-        assert_eq!(p.active_folder().unwrap().tracks.len(), 4);
+        assert_eq!(p.active_folder().unwrap().tracks.len(), 5,
+                   "V3, V2, V1, A1 and the reserved record lane R1");
     }
 
     #[test]
@@ -385,9 +559,9 @@ mod tests {
     fn roundtrip_preserves_all_fields() {
         let mut p = Project::new("Round Trip");
         let mut cue = Cue::new("c1", "Cue 1");
-        cue.mode = CueMode::Hold;
+        cue.default_mode = CueMode::Hold;
         cue.osc_address = "/composition/layers/1/clips/1/connect".into();
-        cue.args = vec![OscArg::Int(1), OscArg::Float(0.5), OscArg::Str("s".into()), OscArg::Bool(false)];
+        cue.default_args = vec![OscArg::Int(1), OscArg::Float(0.5), OscArg::Str("s".into()), OscArg::Bool(false)];
         p.add_cue(cue).unwrap();
         let j = serde_json::to_string(&p).unwrap();
         let back: Project = serde_json::from_str(&j).unwrap();
@@ -451,5 +625,231 @@ mod ltc_config_tests {
         let p: Project = serde_json::from_value(v).unwrap();
         assert!(p.ltc.chase);
         assert_eq!(p.ltc.jump_threshold, 12.0, "missing fields take defaults");
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+    use crate::model::cue::{Cue, CueMode, OscArg};
+    use crate::model::instance::CueInstance;
+
+    fn song(p: &mut Project, id: &str, name: &str) {
+        p.add_folder(id, name).unwrap();
+        p.active_folder_id = p.folders[0].id.clone();
+    }
+
+    fn add_in(p: &mut Project, folder: &str, cue_id: &str, name: &str) -> String {
+        let mut c = Cue::new(cue_id, name);
+        c.folder_id = Some(folder.to_string());
+        c.osc_address = format!("/{cue_id}");
+        p.add_cue_to_folder(c, folder).unwrap();
+        cue_id.to_string()
+    }
+
+    #[test]
+    fn add_instance_links_cue_and_folder() {
+        let mut p = Project::new("t");
+        add_in(&mut p, "main", "q1", "OPENING");
+        let cue = p.cues.get("q1").unwrap().clone();
+        let i = CueInstance::from_cue("i1", &cue, 120, "v2");
+        p.add_instance(i).unwrap();
+        let got = p.instances.get("i1").unwrap();
+        assert_eq!(got.folder_id, "main");
+        assert_eq!(got.cue_id, "q1");
+        assert_eq!(got.start_frame, 120);
+        assert_eq!(got.track, "v2");
+        assert_eq!(p.instances_of_cue("q1").len(), 1);
+    }
+
+    #[test]
+    fn one_cue_can_have_many_instances_with_independent_duration() {
+        let mut p = Project::new("t");
+        add_in(&mut p, "main", "q1", "OPENING");
+        let cue = p.cues.get("q1").unwrap().clone();
+        for (i, (id, start, dur)) in [("i1", 5u64, 90u64), ("i2", 20, 150), ("i3", 40, 60)].iter().enumerate() {
+            let mut inst = CueInstance::from_cue(*id, &cue, *start, "v1");
+            inst.duration_frames = *dur;
+            p.add_instance(inst).unwrap();
+            assert!(i < 3);
+        }
+        assert_eq!(p.instances_of_cue("q1").len(), 3);
+        assert_eq!(p.instances.get("i1").unwrap().duration_frames, 90);
+        assert_eq!(p.instances.get("i2").unwrap().duration_frames, 150);
+        assert_eq!(p.instances.get("i3").unwrap().duration_frames, 60);
+    }
+
+    #[test]
+    fn instance_count_is_scoped_to_its_song() {
+        let mut p = Project::new("t");
+        add_in(&mut p, "main", "q1", "OPENING");
+        p.add_folder("b2", "Bài 2").unwrap();
+        p.active_folder_id = p.folders[0].id.clone();
+        add_in(&mut p, "b2", "q2", "OPENING");
+
+        let c1 = p.cues.get("q1").unwrap().clone();
+        let c2 = p.cues.get("q2").unwrap().clone();
+        p.add_instance(CueInstance::from_cue("i1", &c1, 0, "v1")).unwrap();
+        p.add_instance(CueInstance::from_cue("i2", &c1, 100, "v1")).unwrap();
+        p.add_instance(CueInstance::from_cue("i3", &c2, 0, "v1")).unwrap();
+
+        assert_eq!(p.instances_of_cue("q1").len(), 2);
+        assert_eq!(p.instances_of_cue("q2").len(), 1);
+    }
+
+    #[test]
+    fn instance_cannot_join_a_song_that_does_not_own_the_cue() {
+        let mut p = Project::new("t");
+        add_in(&mut p, "main", "q1", "OPENING");
+        let cue = p.cues.get("q1").unwrap().clone();
+        let mut inst = CueInstance::from_cue("i1", &cue, 0, "v1");
+        inst.folder_id = "main".into();
+        p.add_instance(inst).unwrap();
+
+        let mut rogue = CueInstance::from_cue("i2", &cue, 0, "v1");
+        rogue.folder_id = "other".into();
+        assert!(matches!(p.add_instance(rogue), Err(ProjectError::InstanceWrongFolder(_))));
+        assert!(p.instances.get("i2").is_none());
+    }
+
+    #[test]
+    fn cue_on_audio_lane_is_rejected() {
+        let mut p = Project::new("t");
+        add_in(&mut p, "main", "q1", "OPENING");
+        let cue = p.cues.get("q1").unwrap().clone();
+        let inst = CueInstance::from_cue("i1", &cue, 0, "a1");
+        assert!(matches!(p.add_instance(inst), Err(ProjectError::InstanceBadTrack(_))));
+    }
+
+    #[test]
+    fn removing_a_cue_cascades_every_instance() {
+        let mut p = Project::new("t");
+        add_in(&mut p, "main", "q1", "OPENING");
+        let cue = p.cues.get("q1").unwrap().clone();
+        p.add_instance(CueInstance::from_cue("i1", &cue, 0, "v1")).unwrap();
+        p.add_instance(CueInstance::from_cue("i2", &cue, 300, "v2")).unwrap();
+        p.remove_cue("q1");
+        assert!(p.instances.is_empty(), "instances of a deleted cue must not survive");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn removing_one_instance_leaves_the_cue_and_its_siblings() {
+        let mut p = Project::new("t");
+        add_in(&mut p, "main", "q1", "OPENING");
+        let cue = p.cues.get("q1").unwrap().clone();
+        p.add_instance(CueInstance::from_cue("i1", &cue, 0, "v1")).unwrap();
+        p.add_instance(CueInstance::from_cue("i2", &cue, 200, "v1")).unwrap();
+        assert!(p.remove_instance("i1"));
+        assert!(p.cues.contains_key("q1"));
+        assert_eq!(p.instances_of_cue("q1").len(), 1);
+    }
+
+    #[test]
+    fn removing_a_song_removes_its_cues_instances_and_audio_but_not_media() {
+        let mut p = Project::new("t");
+        p.add_folder("b2", "Bài 2").unwrap();
+        p.active_folder_id = p.folders[0].id.clone();
+        add_in(&mut p, "b2", "q2", "Đóng");
+        let cue = p.cues.get("q2").unwrap().clone();
+        p.add_instance(CueInstance::from_cue("i2", &cue, 0, "v1")).unwrap();
+        p.media.push(MediaRef {
+            id: "m1".into(), name: "Em.mp3".into(), relative_path: "media/em.mp3".into(),
+            original_path: None, sha256: None, duration_secs: 180.0, sample_rate: 44100,
+        });
+        let mut clip = Clip::new("a1c", "a1", 0, 900);
+        clip.folder_id = Some("b2".into());
+        clip.media_id = Some("m1".into());
+        p.clips.insert("a1c".into(), clip);
+
+        assert!(p.remove_folder("b2"));
+        assert!(p.cues.get("q2").is_none());
+        assert!(p.instances.get("i2").is_none());
+        assert!(p.clips.get("a1c").is_none(), "audio instances belong to the song");
+        assert_eq!(p.media.len(), 1, "the shared music library must survive");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn the_last_song_cannot_be_deleted() {
+        let mut p = Project::new("t");
+        assert!(!p.remove_folder(&p.folders[0].id.clone()));
+        assert_eq!(p.folders.len(), 1);
+    }
+
+    #[test]
+    fn copying_a_cue_makes_an_independent_definition_and_no_instance() {
+        let mut p = Project::new("t");
+        p.add_folder("b2", "Bài 2").unwrap();
+        p.active_folder_id = p.folders[0].id.clone();
+        add_in(&mut p, "b2", "q1", "OPENING");
+        let before = p.instances.len();
+
+        let copy_id = p.copy_cue_to_folder("q1", "b2", "q1c").unwrap();
+        assert_eq!(copy_id, "q1c");
+        let copy = p.cues.get("q1c").unwrap();
+        assert_eq!(copy.name, "OPENING");
+        assert_eq!(copy.osc_address, "/q1");
+        assert_eq!(copy.folder_id.as_deref(), Some("b2"));
+        assert!(p.folders.iter().find(|f| f.id == "b2").unwrap().children.contains(&"q1c".to_string()));
+        assert_eq!(p.instances.len(), before, "copying into a song card must not place anything on the timeline");
+
+        // independent: editing one does not touch the other
+        p.cues.get_mut("q1c").unwrap().name = "RENAMED".into();
+        assert_eq!(p.cues.get("q1").unwrap().name, "OPENING");
+    }
+
+    #[test]
+    fn copying_a_cue_carries_the_defaults() {
+        let mut p = Project::new("t");
+        p.add_folder("b2", "Bài 2").unwrap();
+        p.active_folder_id = p.folders[0].id.clone();
+        add_in(&mut p, "b2", "q1", "OPENING");
+        {
+            let q = p.cues.get_mut("q1").unwrap();
+            q.default_args = vec![OscArg::Float(0.25)];
+            q.default_mode = CueMode::Hold;
+            q.default_duration_frames = 45;
+            q.color = "#4aa3e0".into();
+            q.default_enabled = false;
+        }
+        p.copy_cue_to_folder("q1", "b2", "q1c").unwrap();
+        let c = p.cues.get("q1c").unwrap();
+        assert_eq!(c.default_args, vec![OscArg::Float(0.25)]);
+        assert_eq!(c.default_mode, CueMode::Hold);
+        assert_eq!(c.default_duration_frames, 45);
+        assert_eq!(c.color, "#4aa3e0");
+        assert!(!c.default_enabled);
+    }
+
+    #[test]
+    fn set_folder_color_touches_only_the_song_card() {
+        let mut p = Project::new("t");
+        add_in(&mut p, "main", "q1", "OPENING");
+        let before = p.cues.get("q1").unwrap().clone();
+        p.set_folder_color("main", "#4aa3e0").unwrap();
+        assert_eq!(p.folders[0].color, "#4aa3e0");
+        assert_eq!(p.cues.get("q1").unwrap(), &before);
+    }
+
+    #[test]
+    fn default_duration_is_three_seconds_at_the_project_rate() {
+        assert_eq!(Project::new("t").default_cue_duration_frames(), 90);
+        let mut p = Project::new("t");
+        p.rate = crate::time::Rate::new(25, 1);
+        assert_eq!(p.default_cue_duration_frames(), 75);
+    }
+
+    #[test]
+    fn instances_are_dropped_when_their_cue_or_folder_is_missing() {
+        let mut p = Project::new("t");
+        add_in(&mut p, "main", "q1", "OPENING");
+        let cue = p.cues.get("q1").unwrap().clone();
+        let mut inst = CueInstance::from_cue("i1", &cue, 0, "v1");
+        inst.folder_id = "main".into();
+        p.add_instance(inst).unwrap();
+        // simulate a corrupt document
+        p.instances.get_mut("i1").unwrap().cue_id = "ghost".into();
+        assert!(p.validate().is_err());
     }
 }

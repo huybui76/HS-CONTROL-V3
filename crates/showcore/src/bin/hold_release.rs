@@ -14,16 +14,19 @@ impl showcore::engine::Sink for NullSink {
 fn engine_with_hold() -> PlaybackEngine {
     let mut p = Project::new("hold");
     let mut c = Cue::new("h", "hold");
-    c.mode = CueMode::Hold;
+    c.default_mode = CueMode::Hold;
     c.osc_address = "/test/hold".into();
-    c.args = vec![OscArg::Int(1)];
-    c.trigger_frame = 0;
-    c.duration_frames = 10_000;   // long enough that only an explicit action ends it
-    p.add_cue(c).unwrap();
+    c.default_args = vec![OscArg::Int(1)];
+    c.default_duration_frames = 10_000;   // long enough that only an explicit action ends it
+    c.folder_id = Some("main".into());
+    p.add_cue_to_folder(c, "main").unwrap();
+    let cue = p.cues.get("h").unwrap().clone();
+    p.add_instance(showcore::model::instance::CueInstance::from_cue("i-h", &cue, 0, "v1")).unwrap();
     // Project::new() ships outputs disabled, which is correct: a new show must not
     // transmit until the operator enables an output. Enable it for this test.
     for o in p.osc_outputs.iter_mut() { o.enabled = true; }
     let mut e = PlaybackEngine::new(p, 0);
+    e.play_song(Some("main".into()));
     e.set_mode(OutputMode::Live);
     // enable the port the project actually routes to, otherwise every emission is
     // dropped as DroppedDestinationDisabled

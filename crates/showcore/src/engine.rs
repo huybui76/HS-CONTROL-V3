@@ -82,6 +82,13 @@ pub struct PlaybackEngine {
     osc_map: OscMap,
     /// Recently executed remote actions, for the diagnostics panel.
     remote_actions: Vec<(f64, String)>,
+    /// The song whose cues are actually being fired. `None` means nothing is
+    /// playing. Deliberately separate from the song the operator is *editing*:
+    /// looking at song B while song A runs must not stop A or fire B.
+    playing_song: Option<String>,
+    /// Editing playhead per song. Never persisted: reopening a show starts each
+    /// song at zero (the operator's last look is not part of the document).
+    playheads: std::collections::HashMap<String, u64>,
 }
 
 impl PlaybackEngine {
@@ -103,7 +110,76 @@ impl PlaybackEngine {
             osc_in_log: Vec::new(),
             osc_map: OscMap::new(),
             remote_actions: Vec::new(),
+            playing_song: None,
+            playheads: std::collections::HashMap::new(),
         }
+    }
+
+    // ---- per-song playback ------------------------------------------------
+
+    pub fn playing_song(&self) -> Option<&str> { self.playing_song.as_deref() }
+
+    /// The editing playhead remembered for a song.
+    pub fn playhead(&self, song: &str) -> u64 {
+        self.playheads.get(song).copied().unwrap_or(0)
+    }
+
+    /// Move a song's editing playhead. This is what seeking while *looking* at a
+    /// song does; it must not disturb the transport of a different song that is
+    /// currently playing.
+    pub fn set_playhead(&mut self, song: &str, frame: u64) {
+        self.playheads.insert(song.to_string(), frame);
+    }
+
+    /// Switch which song is scheduled, without touching the clock.
+    ///
+    /// Used at load and after a delete; it deliberately does not start playback.
+    pub fn play_song(&mut self, song: Option<String>) {
+        self.playing_song = song.clone();
+        self.scheduler.set_song(song);
+    }
+
+    /// Start (or resume) playback of `song`.
+    ///
+    /// Rules from the specification, in one place:
+    ///  * a different song stops the current one completely before starting;
+    ///  * the song's own remembered playhead is the starting point;
+    ///  * resuming the song that is already paused continues from where it was.
+    pub fn play_song_now(&mut self, song: &str) {
+        if self.playing_song.as_deref() != Some(song) {
+            self.stop();
+            self.playing_song = Some(song.to_string());
+            self.scheduler.set_song(Some(song.to_string()));
+            let at = self.playhead(song);
+            self.clock.seek(at);
+            self.scheduler.set_epoch(self.clock.epoch());
+        } else if self.clock.state() == TransportState::Playing {
+            return;
+        }
+        self.play();
+    }
+
+    /// Pause whatever is actually playing, ignoring the selected song.
+    pub fn pause_playing(&mut self) {
+        if self.clock.state() == TransportState::Playing {
+            let frame = self.clock.frame();
+            if let Some(song) = self.playing_song.clone() {
+                self.playheads.insert(song, frame);
+            }
+            self.pause();
+        }
+    }
+
+    /// Stop playback and remember where it stopped, for the song that was playing.
+    pub fn stop_playing(&mut self) {
+        if let Some(song) = self.playing_song.clone() {
+            let frame = self.clock.frame();
+            // Stop returns to zero, so the remembered position for the show is
+            // zero too: the next Play starts this song from the top.
+            let _ = frame;
+            self.playheads.insert(song, 0);
+        }
+        self.stop();
     }
 
     /// Mutable clock access, for chase rate trim.
@@ -287,6 +363,10 @@ impl PlaybackEngine {
         self.scheduler.set_epoch(self.clock.epoch());
     }
     pub fn pause(&mut self) {
+        let frame = self.clock.frame();
+        if let Some(song) = self.playing_song.clone() {
+            self.playheads.insert(song, frame);
+        }
         self.clock.pause();
         // Releasing on pause prevents parameters sticking in the media server.
         // The actions must be QUEUED, not dropped: the previous version called
@@ -394,25 +474,29 @@ impl PlaybackEngine {
         let project = self.project.lock().unwrap();
         let mut sent = Vec::new();
         for a in actions {
-            let (cue_id, kind, epoch) = match &a {
-                SchedAction::Trigger { cue_id, epoch } => (cue_id.clone(), EmissionKind::Trigger, *epoch),
-                SchedAction::HoldStart { cue_id, epoch } => (cue_id.clone(), EmissionKind::HoldStart, *epoch),
-                SchedAction::HoldEnd { cue_id, epoch } => (cue_id.clone(), EmissionKind::HoldEnd, *epoch),
+            let (instance_id, cue_id, kind, epoch) = match &a {
+                SchedAction::Trigger { instance_id, cue_id, epoch } =>
+                    (instance_id.clone(), cue_id.clone(), EmissionKind::Trigger, *epoch),
+                SchedAction::HoldStart { instance_id, cue_id, epoch } =>
+                    (instance_id.clone(), cue_id.clone(), EmissionKind::HoldStart, *epoch),
+                SchedAction::HoldEnd { instance_id, cue_id, epoch } =>
+                    (instance_id.clone(), cue_id.clone(), EmissionKind::HoldEnd, *epoch),
             };
-            let (address, args) = match project.cues.get(&cue_id) {
-                Some(c) => {
-                    // Hold cues encode their asserted value as an int (1 down, 0 up).
-                    // Every other cue ships its own arguments verbatim.
-                    let args = if c.mode == crate::model::cue::CueMode::Hold {
+            // Shared data comes from the cue; the payload and mode belong to the
+            // appearance. An appearance whose cue vanished emits nothing.
+            let (address, args, mode) = match (project.cues.get(&cue_id), project.instances.get(&instance_id)) {
+                (Some(c), Some(i)) => {
+                    let args = if i.mode == crate::model::cue::CueMode::Hold {
                         let v = if matches!(kind, EmissionKind::HoldEnd) { 0 } else { 1 };
                         vec![crate::model::cue::OscArg::Int(v)]
                     } else {
-                        c.args.clone()
+                        i.args.clone()
                     };
-                    (c.osc_address.clone(), args)
+                    (c.osc_address.clone(), args, i.mode)
                 }
-                None => continue,
+                _ => continue,
             };
+            let _ = mode;
             // Route to every enabled OSC output configured on the project.
             // (Previously this hard-coded 127.0.0.1:7001, which silently never
             // matched a differently-configured destination -- caught by the E2E run.)
@@ -468,6 +552,7 @@ impl PlaybackEngine {
         // mutex; here we keep it simple and correct by re-anchoring.
         let mut clk = ShowClock::new(rate);
         let mut sched = CueScheduler::new(lookahead);
+        sched.set_song(self.playing_song.clone());
         let proj = self.project.clone();
         let st = self.stats.clone();
         let run = self.running.clone();
@@ -486,16 +571,24 @@ impl PlaybackEngine {
                 let p = proj.lock().unwrap();
                 let actions = sched.advance(&p, frame);
                 for a in actions {
-                    let (cue_id, kind, ep) = match &a {
-                        SchedAction::Trigger { cue_id, epoch } => (cue_id.clone(), EmissionKind::Trigger, *epoch),
-                        SchedAction::HoldStart { cue_id, epoch } => (cue_id.clone(), EmissionKind::HoldStart, *epoch),
-                        SchedAction::HoldEnd { cue_id, epoch } => (cue_id.clone(), EmissionKind::HoldEnd, *epoch),
+                    let (instance_id, cue_id, kind, ep) = match &a {
+                        SchedAction::Trigger { instance_id, cue_id, epoch } =>
+                            (instance_id.clone(), cue_id.clone(), EmissionKind::Trigger, *epoch),
+                        SchedAction::HoldStart { instance_id, cue_id, epoch } =>
+                            (instance_id.clone(), cue_id.clone(), EmissionKind::HoldStart, *epoch),
+                        SchedAction::HoldEnd { instance_id, cue_id, epoch } =>
+                            (instance_id.clone(), cue_id.clone(), EmissionKind::HoldEnd, *epoch),
                     };
-                    if let Some(c) = p.cues.get(&cue_id) {
-                        let e = Emission { cue_id, kind, osc_address: c.osc_address.clone(), args: c.args.clone(), epoch: ep };
-                        sink.send(&e);
-                        st.lock().unwrap().0 += 1;
-                    }
+                    let (Some(c), Some(i)) = (p.cues.get(&cue_id), p.instances.get(&instance_id)) else { continue };
+                    let args = if i.mode == crate::model::cue::CueMode::Hold {
+                        let v = if matches!(kind, EmissionKind::HoldEnd) { 0 } else { 1 };
+                        vec![crate::model::cue::OscArg::Int(v)]
+                    } else {
+                        i.args.clone()
+                    };
+                    let e = Emission { cue_id, kind, osc_address: c.osc_address.clone(), args, epoch: ep };
+                    sink.send(&e);
+                    st.lock().unwrap().0 += 1;
                 }
                 drop(p);
                 thread::sleep(period);
@@ -545,16 +638,22 @@ mod tests {
         fn send(&mut self, e: &Emission) { self.0.push(e.clone()); }
     }
 
+    /// Build an engine playing song "main" with one appearance per cue, all at
+    /// frame 0, on V1 — the shape every emission test needs.
     fn engine_with(cues: Vec<Cue>) -> PlaybackEngine {
         let mut p = Project::new("t");
-        // Outputs start disabled by design; a test that expects traffic must
-        // enable one, exactly as a user would.
         p.osc_outputs[0].enabled = true;
         for mut c in cues {
             if c.osc_address.is_empty() { c.osc_address = format!("/c/{}", c.id); }
-            p.add_cue(c).unwrap();
+            c.folder_id = Some("main".into());
+            let id = c.id.clone();
+            p.add_cue_to_folder(c, "main").unwrap();
+            let cue = p.cues.get(&id).unwrap().clone();
+            p.add_instance(crate::model::instance::CueInstance::from_cue(
+                format!("i-{id}"), &cue, 0, "v1")).unwrap();
         }
         let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
         e.router.enable_destination("osc:127.0.0.1:7001");
         e
     }
@@ -583,10 +682,13 @@ mod tests {
         let mut p = Project::new("t");
         let mut c = Cue::new("a", "A");
         c.osc_address = "/a".into();
-        c.trigger_frame = 0;
-        p.add_cue(c).unwrap();
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        p.add_instance(crate::model::instance::CueInstance::from_cue("i-a", &cue, 0, "v1")).unwrap();
         // osc_outputs[0].enabled stays false
         let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
         e.set_mode(OutputMode::Live);
         let mut sink = CollectSink(Vec::new());
         e.tick(&mut sink);
@@ -597,8 +699,8 @@ mod tests {
     #[test]
     fn hold_released_on_pause() {
         let mut c = Cue::new("h", "H");
-        c.mode = CueMode::Hold;
-        c.duration_frames = 10_000;
+        c.default_mode = CueMode::Hold;
+        c.default_duration_frames = 10_000;
         c.osc_address = "/h".into();
         let mut e = engine_with(vec![c]);
         e.set_mode(OutputMode::Live);
@@ -626,7 +728,6 @@ mod tests {
     fn threaded_engine_delivers_and_stops() {
         let cues: Vec<Cue> = (0..10).map(|i| {
             let mut c = Cue::new(format!("c{i}"), format!("C{i}"));
-            c.trigger_frame = i as u64 * 2;
             c.osc_address = format!("/c/{i}");
             c
         }).collect();
@@ -1019,4 +1120,160 @@ mod rate_tests {
         // one hour of DF frames must map to exactly one hour of labels
         assert_eq!(frames_to_timecode(107_892, r, true).unwrap().to_string(), "01:00:00;00");
     }
+}
+
+#[cfg(test)]
+mod song_playback_tests {
+    //! The two-state model: what the operator is *looking at* is not what the
+    //! show is *playing*. Every rule from the specification is pinned here so a
+    //! future refactor cannot quietly merge them back into one variable.
+    use super::*;
+    use crate::model::cue::Cue;
+    use crate::model::instance::CueInstance;
+
+    fn two_songs() -> PlaybackEngine {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        for (song, cue_id) in [("main", "qa"), ("b2", "qb")] {
+            if song == "b2" { p.add_folder("b2", "Bài 2").unwrap(); }
+            let mut c = Cue::new(cue_id, cue_id);
+            c.osc_address = format!("/{cue_id}");
+            c.folder_id = Some(song.into());
+            p.add_cue_to_folder(c, song).unwrap();
+            let cue = p.cues.get(cue_id).unwrap().clone();
+            p.add_instance(CueInstance::from_cue(format!("i-{cue_id}"), &cue, 0, "v1")).unwrap();
+        }
+        let mut e = PlaybackEngine::new(p, 0);
+        e.router.enable_destination("osc:127.0.0.1:7001");
+        e.set_mode(OutputMode::Live);
+        e
+    }
+
+    #[test]
+    fn pressing_play_on_another_song_stops_the_first_one() {
+        let mut e = two_songs();
+        e.play_song_now("main");
+        assert_eq!(e.playing_song(), Some("main"));
+        assert!(e.clock.state().is_running());
+
+        e.play_song_now("b2");
+        assert_eq!(e.playing_song(), Some("b2"), "exactly one song plays");
+        assert!(e.clock.state().is_running());
+    }
+
+    #[test]
+    fn resuming_the_same_song_continues_from_where_it_paused() {
+        let mut e = two_songs();
+        e.play_song_now("main");
+        e.seek(75);
+        e.pause_playing();
+        assert_eq!(e.clock.state(), TransportState::Paused);
+        assert_eq!(e.playhead("main"), 75);
+
+        e.play_song_now("main");
+        assert_eq!(e.clock.frame(), 75, "resume must not restart at zero");
+    }
+
+    #[test]
+    fn pause_acts_on_the_playing_song_not_the_selected_one() {
+        let mut e = two_songs();
+        e.play_song_now("main");
+        // The operator is now looking at b2 (the UI's selected song), but the
+        // transport still belongs to main.
+        e.pause_playing();
+        assert_eq!(e.playing_song(), Some("main"), "pausing must not switch songs");
+        assert_eq!(e.clock.state(), TransportState::Paused);
+    }
+
+    #[test]
+    fn a_song_keeps_its_own_playhead() {
+        let mut e = two_songs();
+        e.set_playhead("main", 1500);
+        e.set_playhead("b2", 2400);
+        assert_eq!(e.playhead("main"), 1500);
+        assert_eq!(e.playhead("b2"), 2400);
+        assert_eq!(e.playhead("never-opened"), 0);
+    }
+
+    #[test]
+    fn playing_a_song_starts_at_its_own_playhead() {
+        let mut e = two_songs();
+        e.set_playhead("b2", 300);
+        e.play_song_now("b2");
+        assert_eq!(e.clock.frame(), 300);
+    }
+
+    #[test]
+    fn stop_returns_the_song_to_the_top() {
+        let mut e = two_songs();
+        e.play_song_now("main");
+        e.seek(400);
+        e.stop_playing();
+        assert_eq!(e.clock.frame(), 0);
+        assert_eq!(e.playhead("main"), 0, "a stopped show restarts from the top");
+        assert_eq!(e.clock.state(), TransportState::Stopped);
+    }
+
+    #[test]
+    fn seeking_one_song_does_not_move_the_transport_of_another() {
+        // The UI seeks the *editing* playhead through `set_playhead`; the
+        // transport of the playing song must be untouched by that.
+        let mut e = two_songs();
+        e.play_song_now("main");
+        e.seek(120);
+        let transport_before = e.clock.frame();
+        e.set_playhead("b2", 900);
+        assert_eq!(e.clock.frame(), transport_before, "editing seek must not move the show");
+        assert_eq!(e.playing_song(), Some("main"));
+        assert_eq!(e.playhead("b2"), 900);
+    }
+
+    #[test]
+    fn only_the_playing_song_fires_cues() {
+        struct Collect(Vec<Emission>);
+        impl Sink for Collect { fn send(&mut self, e: &Emission) { self.0.push(e.clone()); } }
+
+        let mut e = two_songs();
+        e.play_song_now("main");
+        let mut sink = Collect(Vec::new());
+        e.tick(&mut sink);
+        let ids: Vec<&str> = sink.0.iter().map(|e| e.cue_id.as_str()).collect();
+        assert_eq!(ids, vec!["qa"], "only main's cue may fire: {ids:?}");
+
+        e.play_song_now("b2");
+        let mut sink = Collect(Vec::new());
+        e.tick(&mut sink);
+        let ids: Vec<&str> = sink.0.iter().map(|e| e.cue_id.as_str()).collect();
+        assert_eq!(ids, vec!["qb"], "after switching, only b2's cue fires: {ids:?}");
+    }
+
+    #[test]
+    fn switching_songs_releases_the_holds_of_the_old_one() {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        p.add_folder("b2", "Bài 2").unwrap();
+        let mut c = Cue::new("h", "H");
+        c.osc_address = "/h".into();
+        c.default_mode = crate::model::cue::CueMode::Hold;
+        c.default_duration_frames = 100_000;
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("h").unwrap().clone();
+        p.add_instance(CueInstance::from_cue("i-h", &cue, 0, "v1")).unwrap();
+
+        let mut e = PlaybackEngine::new(p, 0);
+        e.router.enable_destination("osc:127.0.0.1:7001");
+        e.set_mode(OutputMode::Live);
+        e.play_song_now("main");
+        let mut sink = Collect2(Vec::new());
+        e.tick(&mut sink);
+        assert_eq!(e.scheduler.active_holds().len(), 1);
+
+        e.play_song_now("b2");
+        assert!(e.scheduler.active_holds().is_empty(),
+                "leaving a song must not leave its parameters asserted");
+    }
+
+    struct Collect2(Vec<Emission>);
+    impl Sink for Collect2 { fn send(&mut self, e: &Emission) { self.0.push(e.clone()); } }
 }

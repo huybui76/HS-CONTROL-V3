@@ -9,6 +9,7 @@
 
 pub mod audio;
 pub mod clock;
+pub mod cue_list;
 pub mod edit;
 pub mod engine;
 pub mod chase;

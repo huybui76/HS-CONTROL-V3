@@ -3,13 +3,28 @@
 
 export type CueMode = 'trigger' | 'hold' | 'float';
 
+/** A cue *definition*: shared name/address/colour plus the defaults a new
+ *  appearance is born with. It carries no timeline position of its own. */
 export interface Cue {
   id: string; name: string; mode: CueMode;
   osc_address: string; args: OscArgValue[];
-  enabled: boolean; duration_frames: number; trigger_frame: number; color: string;
-  /** True once placed on the timeline; false for a cue that lives only in a bài. */
-  placed?: boolean;
+  enabled: boolean; duration_frames: number; color: string;
   folder_id?: string | null;
+}
+
+/** One appearance of a cue on a song's timeline. */
+export interface CueInstance {
+  id: string; folder_id: string; cue_id: string;
+  start_frame: number; duration_frames: number; track: string;
+  args: OscArgValue[]; mode: CueMode; enabled: boolean;
+  protocol: 'osc' | 'midi';
+}
+
+/** One appearance of an audio file on a song's timeline. */
+export interface AudioClipDto {
+  id: string; folder_id?: string | null; media_id?: string | null;
+  track: string; start_frame: number; duration_frames: number;
+  source_in_secs: number; source_out_secs?: number | null; name: string;
 }
 
 export interface MediaItem {
@@ -50,6 +65,7 @@ export interface TransportSnap {
   epoch: number; timecode: string; rate: string;
   forwarded: number; dropped_safe: number; held: number;
   transport_mode: 'safe' | 'live'; revision: number;
+  playing_song?: string | null;
 }
 
 export interface LtcDevice { name: string; channels: number; sample_rate: number; }
@@ -75,7 +91,9 @@ export interface Snapshot {
   epoch: number; timecode: string; rate: string;
   forwarded: number; dropped_safe: number; held: number;
   transport_mode: 'safe' | 'live';
-  cues: Cue[]; active_folder: string; folders: {
+  cues: Cue[]; instances: CueInstance[]; clips: AudioClipDto[];
+  active_folder: string; playing_song?: string | null; playhead?: number;
+  folders: {
     id: string; name: string; cue_count: number;
     color?: string; offset_frames?: number; children?: string[];
   }[];
@@ -99,13 +117,19 @@ export function makeMock(): Snapshot {
       osc_address: `/composition/layers/${1 + (i % 3)}/clips/${1 + (i % 8)}/connect`,
       args: [{ type: 'int', value: 1 }],
       enabled: i % 13 !== 0,
-      duration_frames: 90, trigger_frame: i * 45, color: '#46f0b0',
+      duration_frames: 90, color: '#46f0b0',
     });
   }
+  const clips: AudioClipDto[] = [];
+  const instances: CueInstance[] = cues.map((c, i) => ({
+    id: `i-${c.id}`, folder_id: 'main', cue_id: c.id,
+    start_frame: i * 45, duration_frames: c.duration_frames, track: 'v1',
+    args: c.args, mode: c.mode, enabled: c.enabled, protocol: 'osc',
+  }));
   return {
     frame: 0, state: 'stopped', epoch: 0, timecode: '00:00:00:00', rate: '30',
     forwarded: 0, dropped_safe: 0, held: 0, transport_mode: 'safe',
-    cues, active_folder: 'main',
+    cues, instances, clips, active_folder: 'main',
     folders: [{ id: 'main', name: 'Bài 1', cue_count: cues.length,
                   color: '#ff963a', offset_frames: 0,
                   children: cues.map((c) => c.id) }],
@@ -117,8 +141,9 @@ export const api = {
   snapshot: () => call<Snapshot>('full_snapshot'),
   transport: () => call<TransportSnap>('transport'),
   cues: () => call<{
-    revision: number; cues: Cue[];
+    revision: number; cues: Cue[]; instances: CueInstance[]; clips: AudioClipDto[];
     folders?: Snapshot['folders']; active_folder?: string;
+    playing_song?: string | null; playhead?: number;
   }>('cues'),
   play: () => call<void>('transport_play'),
   pause: () => call<void>('transport_pause'),
@@ -127,8 +152,28 @@ export const api = {
   nudge: (seconds: number) => call<void>('transport_nudge', { seconds }),
   setMode: (mode: 'safe' | 'live') => call<void>('set_output_mode', { mode }),
   addFolder: () => call<string>('add_folder'),
-  addCue: (frame: number, folderId?: string) =>
-    call<string>('add_cue', { frame, folderId: folderId ?? null }),
+  addCue: (folderId?: string) => call<string>('add_cue', { folderId: folderId ?? null }),
+  addCueAt: (frame: number, track: string) =>
+    call<{ cue_id: string; instance_id: string }>('add_cue_at', { frame, track }),
+  addInstance: (cueId: string, frame: number, track: string) =>
+    call<string>('add_instance', { cueId, frame, track }),
+  removeInstance: (id: string) => call<void>('remove_instance', { id }),
+  moveInstance: (id: string, frame: number, track?: string) =>
+    call<void>('move_instance', { id, frame, track: track ?? null }),
+  setInstanceField: (id: string, field: string, value: unknown) =>
+    call<void>('set_instance_field', { id, field, value }),
+  selectFolder: (id: string) => call<void>('select_folder', { id }),
+  removeFolder: (id: string) => call<void>('remove_folder', { id }),
+  setFolderColor: (id: string, color: string) =>
+    call<void>('set_folder_color', { id, color }),
+  copyCueToFolder: (cueId: string, target: string) =>
+    call<string>('copy_cue_to_folder', { cueId, target }),
+  cueLists: () => call<{ name: string; count: number; created_at: string }[]>('cue_lists'),
+  saveCueList: (folderId: string, name: string) =>
+    call<number>('save_cue_list', { folderId, name }),
+  loadCueList: (name: string, folderId?: string) =>
+    call<string[]>('load_cue_list', { name, folderId: folderId ?? null }),
+  deleteCueList: (name: string) => call<void>('delete_cue_list', { name }),
   removeCue: (id: string) => call<void>('remove_cue', { id }),
   trimClip: (id: string, edge: 'left' | 'right', frame: number) =>
     call<void>('trim_clip', { id, edge, frame }),
@@ -139,15 +184,19 @@ export const api = {
   clipsDelete: (ids: string[]) => call<void>('clips_delete', { ids }),
   clipboardSize: () => call<number>('clipboard_size'),
   debugClipboard: () => call<{ count: number; anchor: number; ids: string[] }>('debug_clipboard'),
-  moveCueToFrame: (id: string, frame: number) => call<void>('move_cue_to_frame', { id, frame }),
   setCueField: (id: string, field: string, value: unknown) =>
     call<void>('set_cue_field', { id, field, value }),
   library: () => call<MediaItem[]>('library'),
   importMedia: (path: string) => call<MediaItem>('import_media', { path }),
-  waveform: (mediaId: string, px: number) => call<[number, number][]>('waveform', { mediaId, px }),
+  waveform: (mediaId: string, px: number) =>
+    call<[number, number][]>('waveform', { mediaId, px }),
   placeAudio: (mediaId: string, track: string, startFrame: number) =>
     call<string>('place_audio', { mediaId, track, startFrame }),
   audioStart: () => call<boolean>('audio_start'),
+  previewPlay: (mediaId: string, speed?: number) =>
+    call<void>('preview_play', { mediaId, speed: speed ?? 1 }),
+  previewStop: () => call<void>('preview_stop'),
+  previewSpeed: (speed: number) => call<boolean>('preview_speed', { speed }),
   oscStart: (host: string, port: number) => call<void>('osc_listen_start', { host, port }),
   oscStop: () => call<void>('osc_listen_stop'),
   oscStatus: () => call<OscStatus>('osc_listen_status'),

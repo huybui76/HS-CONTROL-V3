@@ -22,11 +22,10 @@ fn main() {
     for i in 0..3 {
         let id = format!("cue-{i}");
         let mut c = Cue::new(&id, format!("Cue {i}"));
-        c.mode = CueMode::Trigger;
+        c.default_mode = CueMode::Trigger;
         c.osc_address = "/x".into();
-        c.args = vec![OscArg::Int(1)];
-        c.trigger_frame = i * 60;
-        p.add_cue(c).unwrap();
+        c.default_args = vec![OscArg::Int(1)];
+        p.add_placed_cue(c, i * 60, "v1").unwrap();
     }
     check("3 cues to start", p.cues.len() == 3, format!("{}", p.cues.len()));
 
@@ -50,8 +49,7 @@ fn main() {
     let new_id = r.ids[0].clone();
     let mut nc = p.cues["cue-0"].clone();
     nc.id = format!("{new_id}-cue");
-    nc.trigger_frame = r.clips[0].start_frame;
-    p.add_cue(nc).unwrap();
+    p.add_placed_cue(nc, r.clips[0].start_frame, "v1").unwrap();
     let mut cl = r.clips[0].clone();
     cl.cue_id = Some(format!("{new_id}-cue"));
     p.clips.insert(cl.id.clone(), cl);
@@ -59,9 +57,10 @@ fn main() {
     check("paste restores a cue", p.cues.len() == 3, format!("{}", p.cues.len()));
     check("pasted cue lands where asked",
           p.cues.contains_key(&format!("{new_id}-cue")), String::new());
-    check("pasted cue is at frame 600",
-          p.cues[&format!("{new_id}-cue")].trigger_frame == 600,
-          format!("{}", p.cues[&format!("{new_id}-cue")].trigger_frame));
+    let pasted_inst = p.instances.values()
+        .find(|inst| inst.cue_id == format!("{new_id}-cue"))
+        .map(|inst| inst.start_frame);
+    check("pasted cue is at frame 600", pasted_inst == Some(600), format!("{pasted_inst:?}"));
     check("pasted cue has a fresh id", new_id != "cue-1", new_id.clone());
 
     // --- DELETE: remove a cue-shaped object and the cue behind it
