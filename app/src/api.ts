@@ -44,6 +44,9 @@ export interface MediaItem {
 export interface AudioDiag {
   peak: number; blocks: number; stale: number;
   voices: number; resyncs: number; device: string;
+  /** Timeline voices whose window covers the show position right now. */
+  active?: number;
+  preview_voices?: number;
 }
 
 export interface OscStatus {

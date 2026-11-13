@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, makeMock, type Cue, type CueInstance, type Snapshot } from './api';
+import { api, makeMock, type AudioDiag, type Cue, type CueInstance, type Snapshot } from './api';
 import { formatTimecode, applyNudge } from './timecode';
 import { viewedFrame } from './uiFormat';
 import { shouldSuppressSelection } from './dragPayload';
@@ -24,7 +24,7 @@ export default function App() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [status, setStatus] = useState<string>(api.isTauri ? 'core connected' : 'browser mock (no core)');
   const [level, setLevel] = useState(0);
-  const [audioDiag, setAudioDiag] = useState<{ peak: number; blocks: number; voices: number; preview_voices?: number; device: string } | null>(null);
+  const [audioDiag, setAudioDiag] = useState<AudioDiag | null>(null);
   const [diag, setDiag] = useState<{ sent: number; held: number; epoch: number; uptime_s: number } | null>(null);
   const [clipboardCount, setClipboardCount] = useState(0);
   const [leftView, setLeftView] = useState<LeftView>('bai');
@@ -191,16 +191,18 @@ export default function App() {
    * Put a Music-library file on the audio lane.
    *
    * `atFrame` is the drop position; when omitted the playhead is used (the "+A1"
-   * button). The file itself is never copied — only a new appearance is created,
-   * so the same media can appear any number of times across songs.
+   * button). `track` is the A lane under the drop; defaulting to a1 must not make
+   * every added audio lane ignore the pointer. The file itself is never copied —
+   * only a new appearance is created, so the same media can appear any number of
+   * times across songs.
    */
-  const placeAudio = useCallback(async (mediaId: string, atFrame?: number) => {
+  const placeAudio = useCallback(async (mediaId: string, atFrame?: number, track = 'a1') => {
     try {
       if (!api.isTauri) { setStatus('placed audio (mock)'); return; }
       const frame = Math.max(0, Math.round(atFrame ?? snapRef.current.frame));
-      const clipId = await api.placeAudio(mediaId, 'a1', frame);
+      const clipId = await api.placeAudio(mediaId, track, frame);
       try { await api.audioAddClip(clipId); } catch { /* audio not started yet */ }
-      setStatus(`đặt nhạc tại ${formatTimecode(frame, fpsRef.current)}`);
+      setStatus(`đặt nhạc tại ${formatTimecode(frame, fpsRef.current)} trên ${track}`);
       await refreshCues();
     } catch (e) { setStatus(`place failed: ${e}`); }
   }, [refreshCues]);
@@ -272,30 +274,24 @@ export default function App() {
       await refreshCues();
     } catch (e) { setStatus(`duplicate failed: ${e}`); }
   };
-  const doDelete = async () => {
-    if (!api.isTauri || selected.size === 0) return;
-    try {
-      await api.clipsDelete([...selected]);
-      setStatus(`deleted ${selected.size}`);
-      setSelected(new Set());
-      await refreshCues();
-    } catch (e) { setStatus(`delete failed: ${e}`); }
-  };
-
   /**
    * Delete whatever is selected.
    *
-   * An appearance is removed on its own; a cue definition takes every appearance
-   * with it. The two are different operations and must not be conflated, which is
-   * why the ids are resolved first instead of assuming everything is a clip.
+   * Three different objects can be selected and each has its own command:
+   * an audio clip (its voice disappears with it, via the edit resync), a cue
+   * appearance (only that appearance), and a cue definition (every appearance).
+   * The previous version silently ignored selected audio clips.
    */
   const deleteSelection = async () => {
     if (!api.isTauri || selected.size === 0) return;
     const ids = [...selected];
+    const clipIds = ids.filter((id) => clips.some((c) => c.id === id));
+    const rest = ids.filter((id) => !clipIds.includes(id));
     const isInst = new Set(instances.map((i) => i.id));
     const isCue = new Set(snap.cues.map((c) => c.id));
     try {
-      for (const id of ids) {
+      if (clipIds.length) await api.clipsDelete(clipIds);
+      for (const id of rest) {
         if (isInst.has(id)) await api.removeInstance(id);
         else if (isCue.has(id)) await api.removeCue(id);
       }
@@ -314,11 +310,15 @@ export default function App() {
 
   const addFolder = () => act(async () => {
     if (!api.isTauri) return;
+    // A new song is a new context: a selection that pointed into the previous
+    // song must not survive into an empty timeline.
+    setSelected(new Set());
     await api.addFolder();
-  }, 'add bài');
+  }, 'thêm bài');
 
   const selectSong = (id: string) => act(async () => {
-    if (!api.isTauri) { setSnap((s) => ({ ...s, active_folder: id })); return; }
+    if (!api.isTauri) { setSnap((s) => ({ ...s, active_folder: id })); setSelected(new Set()); return; }
+    setSelected(new Set());
     await api.selectFolder(id);
   }, 'chọn bài');
 
@@ -374,6 +374,19 @@ export default function App() {
 
   const removeLane = (id: string) => act(async () => {
     if (!api.isTauri) return;
+    // Deleting a populated lane also deletes its appearances. Confirm first so a
+    // single mis-click in the gutter cannot destroy the timeline contents.
+    const items = songInstances.filter((i) => i.track === id).length
+      + songClips.filter((c) => c.track === id).length;
+    if (items > 0) {
+      const lane = activeLanes.find((l) => l.id === id);
+      const { confirm } = await import('@tauri-apps/plugin-dialog');
+      const ok = await confirm(
+        `Line ${lane?.name ?? id} đang có ${items} item. Xoá cả line và nội dung?`,
+        { title: 'Xoá line', kind: 'warning' },
+      );
+      if (!ok) { setStatus('đã huỷ xoá line'); return; }
+    }
     await api.removeLane(id);
   }, `xoá line ${id}`);
 
@@ -420,9 +433,9 @@ export default function App() {
     } catch (e) { setStatus(`thả cue thất bại: ${e}`); }
   }, [refreshCues]);
 
-  /** A Music-library file dropped onto the audio lane. */
-  const dropAudioOnTimeline = useCallback(async (mediaId: string, frame: number) => {
-    await placeAudio(mediaId, frame);
+  /** A Music-library file dropped onto an audio lane. */
+  const dropAudioOnTimeline = useCallback(async (mediaId: string, frame: number, track: string) => {
+    await placeAudio(mediaId, frame, track);
   }, [placeAudio]);
 
   /** Right-click on a cue lane: create a cue *and* its first appearance. */
@@ -591,7 +604,7 @@ export default function App() {
           selected={selected} onSelect={setSelected}
           onAddCue={(fid) => addCue(fid)} onAddFolder={addFolder}
           onCopy={() => void doCopy()} onCut={() => void doCut()}
-          onPaste={() => void doPaste()} onDelete={() => void doDelete()}
+          onPaste={() => void doPaste()} onDelete={() => void deleteSelection()}
           onPlaceAudio={placeAudio}
           onSelectSong={selectSong}
           onSetSongColor={setSongColor}
@@ -660,6 +673,7 @@ export default function App() {
             <span className="lanebar-hint">
               {activeLanes.map((l) => `${l.name}${l.locked ? ' 🔒' : ''}`).join(' · ')}
             </span>
+            <span className="lanebar-hint lanebar-tip">khoá/xoá ngay trong cột line</span>
           </div>
 
           <div className="tlwrap">
@@ -691,7 +705,7 @@ export default function App() {
               }}
               onAddCueAt={(frame, track) => void addCueAt(frame, track)}
               onDropCue={(cueId, frame, track) => void dropCueOnTimeline(cueId, frame, track)}
-              onDropAudio={(mediaId, frame) => void dropAudioOnTimeline(mediaId, frame)}
+              onDropAudio={(mediaId, frame, track) => void dropAudioOnTimeline(mediaId, frame, track)}
               onMoveInstance={(id, f, track) => {
                 if (!api.isTauri) return;
                 void api.moveInstance(id, f, track).then(refreshCues);
@@ -733,7 +747,7 @@ export default function App() {
             </div>
             <div className="k" data-testid="audio-diag">
               {audioDiag
-                ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · timeline ${audioDiag.voices} · preview ${audioDiag.preview_voices ?? 0}`
+                ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · active ${audioDiag.active ?? 0} · timeline ${audioDiag.voices} · preview ${audioDiag.preview_voices ?? 0}`
                 : 'audio not started'}
             </div>
             <div className="btnrow">

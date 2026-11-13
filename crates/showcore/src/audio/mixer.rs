@@ -124,6 +124,10 @@ pub struct MixStats {
     pub clipped_samples: u64,
     /// Blocks that required sample-rate conversion (0 = all rates matched).
     pub resampled_blocks: u64,
+    /// Timeline voices whose window covered the last rendered show position.
+    /// Allocated voices are not the same thing: a clip moved ahead of the
+    /// playhead keeps its voice but must not be active.
+    pub active_voices: u32,
 }
 
 /// Largest device buffer the mixer preallocates for. 4096 frames is ~85 ms at
@@ -322,6 +326,7 @@ impl Mixer {
         self.cuts.push(show_frame);
         self.cuts.push(show_frame + span_show);
         let audible = self.audible_song.clone();
+        let mut active = 0u32;
         for v in self.voices.iter() {
             // A preview has no timeline window, so it must never create a split
             // point: doing so would zero the buffer at arbitrary places.
@@ -342,10 +347,12 @@ impl Mixer {
                     f64::INFINITY
                 }
             };
+            if show_frame >= start && show_frame < end { active += 1; }
             for b in [start, end] {
                 if b > show_frame && b < show_frame + span_show { self.cuts.push(b); }
             }
         }
+        self.stats.active_voices = active;
         self.cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         self.cuts.dedup();
         let cuts = std::mem::take(&mut self.cuts);

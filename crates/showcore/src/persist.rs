@@ -118,8 +118,12 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
     // a second pass a no-op.
     value["schema_version"] = serde_json::json!(SCHEMA_VERSION);
 
-    let project: Project = serde_json::from_value(value)
+    let mut project: Project = serde_json::from_value(value)
         .map_err(|e| ProjectError::Malformed(e.to_string()))?;
+    // A song without lanes cannot be drawn: the timeline falls back to the five
+    // reference lanes while the model would only gain one when +V ran, which was
+    // how the default lanes disappeared. Normalise on every load.
+    project.ensure_default_lanes();
     project.validate()?;
     Ok(Loaded { project, migrated_from })
 }
@@ -599,6 +603,115 @@ mod migration_tests {
         assert_eq!(loaded.project.folders[0].tracks.len(), 1,
                    "top-level tracks must move into the folder, not be lost");
         assert_eq!(loaded.migrated_from, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod song_and_lane_persistence_tests {
+    //! An id and a lane are document state: they must survive save → load
+    //! unchanged, or a reload would re-attach data to the wrong song or lane.
+    use super::*;
+    use crate::model::cue::Cue;
+    use crate::model::timeline::TrackKind;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("showcore-songs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn duplicate_songs_save_and_load_independently() {
+        let d = tmpdir("dup");
+        let mut p = Project::new("Show");
+        let a = p.create_folder("Bài 1").unwrap();
+        let b = p.create_folder("Bài 1").unwrap();
+        let c = p.create_folder("Bài 1").unwrap();
+        for (i, id) in [&a, &b, &c].iter().enumerate() {
+            let mut cue = Cue::new(format!("cue-{i}"), format!("Cue {i}"));
+            cue.osc_address = format!("/song/{i}");
+            cue.folder_id = Some((*id).clone());
+            p.add_cue_to_folder(cue, id).unwrap();
+        }
+        save_package(&d, &p).unwrap();
+        let loaded = load_package(&d).unwrap();
+
+        assert_eq!(loaded.project.folders.len(), 4);
+        let names: Vec<&str> = loaded.project.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["Chính", "Bài 1", "Bài 1 (2)", "Bài 1 (3)"]);
+        let ids: Vec<&str> = loaded.project.folders.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["main", a.as_str(), b.as_str(), c.as_str()]);
+
+        // Each song still owns exactly its own cue; nothing leaked between them.
+        for (i, id) in [&a, &b, &c].iter().enumerate() {
+            let f = loaded.project.folders.iter().find(|f| &f.id == *id).unwrap();
+            assert_eq!(f.children, vec![format!("cue-{i}")]);
+        }
+        assert_eq!(loaded.project.cues["cue-1"].osc_address, "/song/1");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn lanes_persist_after_save_reload() {
+        let d = tmpdir("lanes");
+        let mut p = Project::new("Show");
+        let song = p.active_folder_id.clone();
+        let f = p.folders.iter_mut().find(|f| f.id == song).unwrap();
+        f.add_lane(TrackKind::Video).unwrap();   // v4
+        f.add_lane(TrackKind::Audio).unwrap();   // a2
+        f.add_lane(TrackKind::Record).unwrap();  // r2
+        let before: Vec<(String, String, TrackKind, bool)> = p.folders[0].tracks.iter()
+            .map(|t| (t.id.clone(), t.name.clone(), t.kind, t.locked)).collect();
+        p.set_lane_locked("a2", true);
+        save_package(&d, &p).unwrap();
+        let loaded = load_package(&d).unwrap();
+
+        let after: Vec<(String, String, TrackKind, bool)> = loaded.project.folders[0].tracks.iter()
+            .map(|t| (t.id.clone(), t.name.clone(), t.kind, t.locked)).collect();
+        assert_eq!(after.len(), 8, "five defaults plus three added lanes");
+        for ((id0, _, _, _), (id1, name, kind, locked)) in before.iter().zip(after.iter()) {
+            assert_eq!(id0, id1, "lane order and ids must not change on reload");
+            let _ = name;
+            let _ = kind;
+            let _ = locked;
+        }
+        let a2 = after.iter().find(|(id, _, _, _)| id == "a2").unwrap();
+        assert_eq!(a2.2, TrackKind::Audio);
+        assert!(a2.3, "a locked lane must stay locked after reload");
+        assert!(after.iter().any(|(id, _, k, _)| id == "v4" && *k == TrackKind::Video));
+        assert!(after.iter().any(|(id, _, k, _)| id == "r2" && *k == TrackKind::Record));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn lane_lock_state_is_per_song_after_reload() {
+        let d = tmpdir("lane-lock-isolation");
+        let mut p = Project::new("Show");
+        let main = p.active_folder_id.clone();
+        let other = p.create_folder("Bài 2").unwrap();
+        p.set_lane_locked_in(&main, "v1", true);
+        p.set_lane_locked_in(&other, "v2", true);
+        save_package(&d, &p).unwrap();
+        let loaded = load_package(&d).unwrap();
+        assert!(loaded.project.lane_locked_in(&main, "v1"));
+        assert!(!loaded.project.lane_locked_in(&main, "v2"));
+        assert!(loaded.project.lane_locked_in(&other, "v2"));
+        assert!(!loaded.project.lane_locked_in(&other, "v1"),
+                "a lock in one song must not leak into the same lane id elsewhere");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_document_without_lanes_gains_the_defaults_when_opened() {
+        let d = tmpdir("nolanes");
+        let mut p = Project::new("Show");
+        p.folders[0].tracks.clear();
+        save_package(&d, &p).unwrap();
+        let loaded = load_package(&d).unwrap();
+        assert_eq!(loaded.project.folders[0].tracks.len(), 5,
+                   "the timeline would otherwise draw lanes the model does not have");
+        std::fs::remove_dir_all(&d).ok();
     }
 }
 

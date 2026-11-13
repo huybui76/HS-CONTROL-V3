@@ -132,6 +132,10 @@ pub struct Project {
     /// saves without scanning the table.
     #[serde(default)]
     pub next_clip_id: u64,
+    /// Monotonic counter behind generated song ids. `folders.len() + 1` reused an
+    /// id after a delete, which would attach the old song's data to a new one.
+    #[serde(default)]
+    pub next_folder_id: u64,
     #[serde(default)]
     pub media: Vec<MediaRef>,
     #[serde(default)]
@@ -163,6 +167,7 @@ impl Project {
             instances: BTreeMap::new(),
             clips: BTreeMap::new(),
             next_clip_id: 0,
+            next_folder_id: 0,
             media: Vec::new(),
             osc_outputs: vec![OscTarget::new("out1", "OSC Out 1", "127.0.0.1", 7001)],
             ltc: LtcConfig::default(),
@@ -175,18 +180,84 @@ impl Project {
         self.folders.iter().find(|f| f.id == self.active_folder_id)
     }
 
-    /// Insert a cue and append it to the active folder's ordered list.
-    /// Create a new empty folder ("Bài") and make it active.
+    /// Create a new folder ("Bài") and make it active.
+    ///
+    /// A song always starts with the reference lane layout. `add_folder` used to
+    /// leave `tracks` empty; the timeline then drew the five fallback lanes while
+    /// the model had none, so the first +V replaced the fallback with a single
+    /// lane and every default lane appeared to vanish.
     pub fn add_folder(&mut self, id: &str, name: &str) -> Result<(), ProjectError> {
         if self.folders.iter().any(|f| f.id == id) {
             return Err(ProjectError::DuplicateFolder(id.to_string()));
         }
-        let mut f = Folder::new(id, name);
+        let mut f = Folder::new(id, name).with_default_tracks();
         f.children.clear();
         self.folders.push(f);
         self.active_folder_id = id.to_string();
         self.revision += 1;
         Ok(())
+    }
+
+    /// A display name that is not used by another song in this project.
+    ///
+    /// Names are labels, not keys: two songs may legitimately be called the same
+    /// thing, and the second one is shown with ` (2)`, ` (3)`, … The suffix is
+    /// chosen against the *whole* project so reload cannot produce a collision.
+    pub fn unique_folder_name(&self, base: &str) -> String {
+        let base = base.trim();
+        let base = if base.is_empty() { "Bài" } else { base };
+        let taken = |n: &str| self.folders.iter().any(|f| f.name == n);
+        if !taken(base) { return base.to_string(); }
+        let mut i = 2u32;
+        loop {
+            let candidate = format!("{base} ({i})");
+            if !taken(&candidate) { return candidate; }
+            i += 1;
+        }
+    }
+
+    /// Create a song with a fresh id, a unique display name and the default lanes.
+    ///
+    /// Used by the UI so that "Bài 2" can exist twice: the id is monotonic and the
+    /// name gets a suffix. Returns the id, which is the identity everywhere else.
+    pub fn create_folder(&mut self, base_name: &str) -> Result<String, ProjectError> {
+        // A document written before the counter existed rebuilds it from the ids
+        // it already has, so the first new song cannot reuse one of them.
+        if self.next_folder_id == 0 {
+            self.next_folder_id = self.folders.iter()
+                .filter_map(|f| f.id.strip_prefix("folder-")?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0);
+        }
+        let id = loop {
+            self.next_folder_id += 1;
+            let candidate = format!("folder-{}", self.next_folder_id);
+            if !self.folders.iter().any(|f| f.id == candidate) {
+                break candidate;
+            }
+        };
+        let name = self.unique_folder_name(base_name);
+        // Build the folder directly: `add_folder` must not reset the counter.
+        self.add_folder(&id, &name)?;
+        Ok(id)
+    }
+
+    /// Give every folder that has no lanes the reference layout.
+    ///
+    /// Loaded documents can be missing lanes (they were written while
+    /// `add_folder` forgot them). The timeline's fallback would draw lanes the
+    /// model does not have, so normalise on load rather than let the two disagree.
+    pub fn ensure_default_lanes(&mut self) -> bool {
+        let template = Folder::new("_", "_").with_default_tracks().tracks;
+        let mut changed = false;
+        for f in &mut self.folders {
+            if f.tracks.is_empty() {
+                f.tracks = template.clone();
+                changed = true;
+            }
+        }
+        if changed { self.revision += 1; }
+        changed
     }
 
     /// Add a cue into a specific folder, regardless of which folder is active.
@@ -310,48 +381,98 @@ impl Project {
 
     // ---- lanes -----------------------------------------------------------
 
-    /// Remove a lane and every item that lives on it.
+    /// Remove a lane and every item that lives on it, scoped to one song.
+    ///
+    /// Lane ids are per song (`v1` in song A is a different lane from `v1` in
+    /// song B), so the deletion must name its song. The old version removed the
+    /// id from every folder and every clip table at once, which silently deleted
+    /// another song's lane and its audio.
     ///
     /// Cue *definitions* stay in the sidebar (they are the operator's cue list,
     /// not the timeline) and the shared music library is untouched, so anything
-    /// can be dragged back later.
-    pub fn remove_lane(&mut self, lane: &str) -> bool {
-        let removed = self.folders.iter_mut().any(|f| f.remove_lane(lane));
-        if !removed { return false; }
-        self.instances.retain(|_, i| !i.track.eq_ignore_ascii_case(lane));
-        self.clips.retain(|_, c| !c.track.eq_ignore_ascii_case(lane));
+    /// can be dragged back later. A locked lane is refused: its contents are
+    /// explicitly protected.
+    pub fn remove_lane_in(&mut self, song: &str, lane: &str) -> bool {
+        let Some(f) = self.folders.iter_mut().find(|f| f.id == song) else { return false };
+        if f.is_lane_locked(lane) { return false; }
+        if !f.remove_lane(lane) { return false; }
+        let song = song.to_string();
+        self.instances.retain(|_, i| {
+            if !i.track.eq_ignore_ascii_case(lane) { return true; }
+            i.folder_id != song
+        });
+        self.clips.retain(|_, c| {
+            if !c.track.eq_ignore_ascii_case(lane) { return true; }
+            c.folder_id.as_deref().unwrap_or(&song) != song
+        });
         self.revision += 1;
         true
     }
 
-    pub fn set_lane_locked(&mut self, lane: &str, locked: bool) -> bool {
-        let ok = self.folders.iter_mut().any(|f| f.set_lane_locked(lane, locked));
+    /// Remove a lane from the active song.
+    pub fn remove_lane(&mut self, lane: &str) -> bool {
+        let song = self.active_folder_id.clone();
+        self.remove_lane_in(&song, lane)
+    }
+
+    /// Lock or unlock one lane of one song.
+    ///
+    /// Lane ids repeat across songs: `v1` exists in every song and is a
+    /// *different* lane in each. Locking by id alone used to lock `v1` in every
+    /// song at once, which made an unrelated song read-only.
+    pub fn set_lane_locked_in(&mut self, song: &str, lane: &str, locked: bool) -> bool {
+        let Some(f) = self.folders.iter_mut().find(|f| f.id == song) else { return false };
+        let ok = f.set_lane_locked(lane, locked);
         if ok { self.revision += 1; }
         ok
     }
 
-    pub fn lane_locked(&self, lane: &str) -> bool {
-        self.folders.iter().any(|f| f.is_lane_locked(lane))
+    /// Lock or unlock a lane of the active song.
+    pub fn set_lane_locked(&mut self, lane: &str, locked: bool) -> bool {
+        let song = self.active_folder_id.clone();
+        self.set_lane_locked_in(&song, lane, locked)
     }
 
-    /// Whether this lane may receive new items.
+    pub fn lane_locked_in(&self, song: &str, lane: &str) -> bool {
+        self.folders.iter().find(|f| f.id == song)
+            .map(|f| f.is_lane_locked(lane))
+            .unwrap_or(false)
+    }
+
+    /// Lock state of a lane in the active song.
+    pub fn lane_locked(&self, lane: &str) -> bool {
+        self.lane_locked_in(&self.active_folder_id, lane)
+    }
+
+    /// Whether this lane of `song` may receive new items.
+    pub fn lane_accepts_in(&self, song: &str, lane: &str) -> bool {
+        self.folders.iter().find(|f| f.id == song)
+            .map(|f| f.tracks.iter().any(|t| t.id.eq_ignore_ascii_case(lane)))
+            .unwrap_or(false)
+            && !self.lane_locked_in(song, lane)
+    }
+
+    /// Whether a lane of the active song may receive new items.
     pub fn lane_accepts(&self, lane: &str) -> bool {
-        self.folders.iter().any(|f| f.tracks.iter().any(|t| t.id.eq_ignore_ascii_case(lane)))
-            && !self.lane_locked(lane)
+        self.lane_accepts_in(&self.active_folder_id, lane)
     }
 
     /// Whether the item on `lane` may be edited. Selection and inspection are
-    /// always allowed; only mutations are blocked.
+    /// always allowed; only mutations are blocked. The check is scoped to the
+    /// item's own song so a lock elsewhere cannot freeze this timeline.
     pub fn can_edit_instance(&self, instance_id: &str) -> bool {
         match self.instances.get(instance_id) {
-            Some(i) => !self.lane_locked(&i.track),
+            Some(i) => !self.lane_locked_in(&i.folder_id, &i.track),
             None => false,
         }
     }
 
     pub fn can_edit_clip(&self, clip_id: &str) -> bool {
         match self.clips.get(clip_id) {
-            Some(c) => !self.lane_locked(&c.track),
+            Some(c) => {
+                let song = c.folder_id.as_deref().unwrap_or(self.active_folder_id.as_str());
+                !self.lane_locked_in(song, &c.track)
+            }
             None => false,
         }
     }
@@ -365,9 +486,31 @@ impl Project {
         if trimmed.is_empty() {
             return Err(ProjectError::Invalid("a song needs a name".into()));
         }
+        if !self.folders.iter().any(|f| f.id == id) {
+            return Err(ProjectError::UnknownFolder(id.to_string()));
+        }
+        // The name is a label, so renaming onto another song's name is allowed;
+        // the label is disambiguated instead of rejected. Without this two cards
+        // could read "Bài 2" and the operator could not tell them apart.
+        let unique = {
+            let taken: Vec<&str> = self.folders.iter()
+                .filter(|f| f.id != id)
+                .map(|f| f.name.as_str())
+                .collect();
+            if !taken.iter().any(|n| *n == trimmed) {
+                trimmed.to_string()
+            } else {
+                let mut i = 2u32;
+                loop {
+                    let candidate = format!("{trimmed} ({i})");
+                    if !taken.iter().any(|n| *n == candidate) { break candidate; }
+                    i += 1;
+                }
+            }
+        };
         let f = self.folders.iter_mut().find(|f| f.id == id)
             .ok_or_else(|| ProjectError::UnknownFolder(id.to_string()))?;
-        f.name = trimmed.to_string();
+        f.name = unique;
         self.revision += 1;
         Ok(())
     }
@@ -1217,6 +1360,24 @@ mod audio_overlap_tests {
     }
 
     #[test]
+    fn duplicate_audio_source_does_not_create_unintended_overlapping_voices() {
+        // The operator added the same track several times. On one lane the model
+        // must keep exactly one appearance per time range, so the scheduler can
+        // never build two decoders of the same source on top of each other.
+        let mut p = song();
+        let fps = 30.0;
+        assert!(p.place_audio("m1", "a1", 0, fps).is_ok());
+        for _ in 0..4 {
+            assert!(p.place_audio("m1", "a1", 0, fps).is_err(),
+                    "a duplicate at the same position is an overlap");
+        }
+        assert_eq!(p.clips.len(), 1);
+        let windows = crate::audio::schedule::windows_for(&p);
+        assert_eq!(windows.len(), 1, "one clip means one voice window");
+        assert_eq!(windows[0].media_id, "m1");
+    }
+
+    #[test]
     fn clips_that_touch_but_do_not_overlap_are_allowed() {
         let mut p = song();
         let fps = 30.0;
@@ -1278,9 +1439,11 @@ mod audio_overlap_tests {
 
 #[cfg(test)]
 mod song_name_tests {
-    //! A song's name is a label, not an identity. Several songs may share one —
-    //! a show has many "Opening" sections — and every operation must key on
-    //! `folder_id`, so renaming one never touches another.
+    //! A song's name is a label, not an identity. Several songs may be created
+    //! from the same base name — a show has many "Opening" sections — and every
+    //! operation must key on `folder_id`, so renaming one never touches another.
+    //! The display label gets a ` (2)`, ` (3)`, … suffix so the sidebar remains
+    //! unambiguous, while the id never changes.
     use super::*;
 
     #[test]
@@ -1299,8 +1462,11 @@ mod song_name_tests {
         p.add_folder("f2", "Bài 2").unwrap();
         p.rename_folder(&id, "Opening").unwrap();
         p.rename_folder("f2", "Opening").unwrap();
-        assert_eq!(p.folders.iter().filter(|f| f.name == "Opening").count(), 2,
-                   "two songs may share a name");
+        // Both renames succeed; the second is displayed with a suffix rather than
+        // failing or overwriting the first.
+        assert_eq!(p.folders.iter().find(|f| f.id == id).unwrap().name, "Opening");
+        assert_eq!(p.folders.iter().find(|f| f.id == "f2").unwrap().name, "Opening (2)");
+        assert_eq!(p.folders.iter().filter(|f| f.name.starts_with("Opening")).count(), 2);
         p.validate().unwrap();
     }
 
@@ -1311,7 +1477,7 @@ mod song_name_tests {
         p.add_folder("b", "Opening").unwrap();
         p.rename_folder(&a, "Opening").unwrap();
         p.rename_folder("b", "Finale").unwrap();
-        assert_eq!(p.folders.iter().find(|f| f.id == a).unwrap().name, "Opening");
+        assert_eq!(p.folders.iter().find(|f| f.id == a).unwrap().name, "Opening (2)");
         assert_eq!(p.folders.iter().find(|f| f.id == "b").unwrap().name, "Finale");
     }
 
@@ -1443,5 +1609,216 @@ mod lane_ops_tests {
         p.set_lane_locked("v3", true);
         assert!(p.instances.get("i-v3").is_some());
         assert!(p.instances["i-v3"].enabled, "playback state is unchanged by a lock");
+    }
+}
+
+#[cfg(test)]
+mod song_identity_tests {
+    //! A song's identity is its id. The name is a label the operator reads, so
+    //! repeating it is allowed and the model disambiguates the display.
+    use super::*;
+    use crate::model::timeline::TrackKind;
+
+    fn media(p: &mut Project) {
+        p.media.push(MediaRef {
+            id: "m1".into(), name: "a.wav".into(), relative_path: "media/a.wav".into(),
+            original_path: None, sha256: None, duration_secs: 20.0, sample_rate: 48_000,
+        });
+    }
+
+    #[test]
+    fn create_duplicate_song_name_succeeds() {
+        let mut p = Project::new("t");
+        assert!(p.create_folder("Bài 2").is_ok());
+        assert!(p.create_folder("Bài 2").is_ok(), "a repeated name must not fail");
+        assert!(p.create_folder("Bài 2").is_ok());
+        assert_eq!(p.folders.len(), 4);
+    }
+
+    #[test]
+    fn duplicate_song_names_receive_unique_display_suffix() {
+        let mut p = Project::new("t");
+        p.create_folder("Bài 2").unwrap();
+        p.create_folder("Bài 2").unwrap();
+        p.create_folder("Bài 2").unwrap();
+        let names: Vec<&str> = p.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["Chính", "Bài 2", "Bài 2 (2)", "Bài 2 (3)"]);
+    }
+
+    #[test]
+    fn a_name_with_spaces_or_an_existing_suffix_still_gets_the_next_number() {
+        let mut p = Project::new("t");
+        p.create_folder("  Bài 1  ").unwrap();
+        p.create_folder("Bài 1 (2)").unwrap();
+        p.create_folder("Bài 1 (2)").unwrap();
+        let names: Vec<&str> = p.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["Chính", "Bài 1", "Bài 1 (2)", "Bài 1 (2) (2)"]);
+        assert!(names.iter().filter(|n| **n == "Bài 1 (2)").count() == 1,
+                "no two songs may share a display name");
+    }
+
+    #[test]
+    fn duplicate_songs_have_distinct_ids() {
+        let mut p = Project::new("t");
+        let a = p.create_folder("Bài 1").unwrap();
+        let b = p.create_folder("Bài 1").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(p.folders.iter().filter(|f| f.id == a).count(), 1);
+        assert_eq!(p.folders.iter().filter(|f| f.id == b).count(), 1);
+    }
+
+    #[test]
+    fn an_id_is_never_reused_after_a_delete() {
+        let mut p = Project::new("t");
+        let a = p.create_folder("Bài 2").unwrap();
+        p.remove_folder(&a);
+        let b = p.create_folder("Bài 2").unwrap();
+        assert_ne!(a, b, "reusing the id would attach old data to the new song");
+        assert!(p.folders.iter().any(|f| f.id == b));
+    }
+
+    #[test]
+    fn a_new_song_starts_with_the_five_default_lanes() {
+        let mut p = Project::new("t");
+        let id = p.create_folder("Bài 2").unwrap();
+        let f = p.folders.iter().find(|f| f.id == id).unwrap();
+        let names: Vec<&str> = f.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["V3", "V2", "V1", "A1", "R1"]);
+    }
+
+    #[test]
+    fn adding_each_lane_kind_keeps_every_default_lane() {
+        let mut p = Project::new("t");
+        let id = p.create_folder("Bài 2").unwrap();
+        let lane = |p: &mut Project, k: TrackKind| -> String {
+            let f = p.folders.iter_mut().find(|f| f.id == id).unwrap();
+            f.add_lane(k).unwrap()
+        };
+        lane(&mut p, TrackKind::Video);
+        assert_eq!(p.folders.iter().find(|f| f.id == id).unwrap().tracks.len(), 6);
+        lane(&mut p, TrackKind::Audio);
+        assert_eq!(p.folders.iter().find(|f| f.id == id).unwrap().tracks.len(), 7);
+        lane(&mut p, TrackKind::Record);
+        let f = p.folders.iter().find(|f| f.id == id).unwrap();
+        assert_eq!(f.tracks.len(), 8);
+        for want in ["V3", "V2", "V1", "A1", "R1"] {
+            assert!(f.tracks.iter().any(|t| t.name == want),
+                    "the default lane {want} disappeared");
+        }
+    }
+
+    #[test]
+    fn multiple_lanes_of_one_kind_can_be_added() {
+        let mut p = Project::new("t");
+        for _ in 0..3 {
+            p.folders[0].add_lane(TrackKind::Video).unwrap();
+            p.folders[0].add_lane(TrackKind::Audio).unwrap();
+            p.folders[0].add_lane(TrackKind::Record).unwrap();
+        }
+        let count = |k: TrackKind| p.folders[0].tracks.iter().filter(|t| t.kind == k).count();
+        assert_eq!(count(TrackKind::Video), 6);
+        assert_eq!(count(TrackKind::Audio), 4);
+        assert_eq!(count(TrackKind::Record), 4);
+    }
+
+    #[test]
+    fn deleting_a_lane_only_touches_the_song_that_owns_it() {
+        let mut p = Project::new("t");
+        media(&mut p);
+        let a = p.active_folder_id.clone();
+        let clip_a = p.place_audio("m1", "a1", 0, 30.0).unwrap();
+        // Creating B makes it active; its a1 is a different lane from A's.
+        let b = p.create_folder("Bài 2").unwrap();
+        let clip_b = p.place_audio("m1", "a1", 0, 30.0).unwrap();
+
+        assert!(p.remove_lane_in(&b, "a1"));
+        assert!(p.clips.get(&clip_b).is_none(), "the deleted lane's clip goes");
+        assert!(p.clips.get(&clip_a).is_some(), "the other song keeps its audio");
+        assert!(p.folders.iter().find(|f| f.id == a).unwrap().tracks.iter().any(|t| t.id == "a1"),
+                "the other song still has its A1 lane");
+        assert!(!p.folders.iter().find(|f| f.id == b).unwrap().tracks.iter().any(|t| t.id == "a1"));
+    }
+
+    #[test]
+    fn deleting_a_lane_leaves_the_other_lanes_in_order() {
+        let mut p = Project::new("t");
+        let before: Vec<String> = p.folders[0].tracks.iter().map(|t| t.id.clone()).collect();
+        assert!(p.remove_lane("v2"));
+        let after: Vec<String> = p.folders[0].tracks.iter().map(|t| t.id.clone()).collect();
+        let want: Vec<String> = before.into_iter().filter(|id| id != "v2").collect();
+        assert_eq!(after, want);
+    }
+
+    #[test]
+    fn a_locked_lane_cannot_be_deleted() {
+        let mut p = Project::new("t");
+        p.set_lane_locked("v2", true);
+        assert!(!p.remove_lane_in("main", "v2"), "a locked lane is protected");
+        assert!(p.folders[0].tracks.iter().any(|t| t.id == "v2"));
+    }
+
+    #[test]
+    fn lock_and_unlock_control_editing_of_audio_and_cues() {
+        let mut p = Project::new("t");
+        media(&mut p);
+        let clip = p.place_audio("m1", "a1", 0, 30.0).unwrap();
+        assert!(p.can_edit_clip(&clip));
+        p.set_lane_locked("a1", true);
+        assert!(!p.can_edit_clip(&clip), "a locked lane blocks clip edits");
+        assert!(!p.lane_accepts("a1"), "and blocks new drops");
+        p.set_lane_locked("a1", false);
+        assert!(p.can_edit_clip(&clip), "unlocking restores editing");
+        assert!(p.lane_accepts("a1"));
+    }
+
+    #[test]
+    fn locking_a_lane_only_locks_that_song() {
+        // Lane ids repeat across songs: `a1` in song A is not `a1` in song B.
+        let mut p = Project::new("t");
+        media(&mut p);
+        let a_clip = p.place_audio("m1", "a1", 0, 30.0).unwrap();
+        let b = p.create_folder("Bài 2").unwrap();
+        let b_clip = p.place_audio("m1", "a1", 0, 30.0).unwrap();
+        p.set_lane_locked_in(&b, "a1", true);
+        assert!(!p.can_edit_clip(&b_clip), "B's A1 is locked");
+        assert!(p.can_edit_clip(&a_clip), "A's A1 must stay editable");
+        // The active song is B, so the default lookup is B's lane.
+        assert!(p.lane_locked("a1"));
+        p.set_lane_locked_in("main", "a1", true);
+        p.set_lane_locked_in(&b, "a1", false);
+        assert!(p.can_edit_clip(&b_clip), "B's A1 is unlocked");
+        assert!(!p.can_edit_clip(&a_clip), "A's A1 is still locked");
+    }
+
+    #[test]
+    fn renaming_onto_another_songs_name_keeps_the_labels_unique() {
+        let mut p = Project::new("t");
+        let a = p.create_folder("Bài 1").unwrap();
+        let b = p.create_folder("Bài 1").unwrap();
+        assert_eq!(p.folders.iter().find(|f| f.id == a).unwrap().name, "Bài 1");
+        assert_eq!(p.folders.iter().find(|f| f.id == b).unwrap().name, "Bài 1 (2)");
+
+        p.rename_folder(&b, "Bài 1").unwrap();
+        assert_eq!(p.folders.iter().find(|f| f.id == b).unwrap().name, "Bài 1 (2)",
+                   "an occupied label is suffixed, not refused");
+        // "Bài 1 (2)" is now free (b itself released it), so it is reused before
+        // jumping to (3): the smallest free suffix always wins.
+        p.rename_folder(&b, "Bài 1").unwrap();
+        assert_eq!(p.folders.iter().find(|f| f.id == b).unwrap().name, "Bài 1 (2)");
+        let names: Vec<&str> = p.folders.iter().map(|f| f.name.as_str()).collect();
+        let mut sorted = names.clone(); sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "no two songs may share a label");
+        assert_eq!(p.folders.iter().find(|f| f.id == b).unwrap().id, b,
+                   "the id must survive a rename");
+    }
+
+    #[test]
+    fn ensure_default_lanes_repairs_a_document_written_without_lanes() {
+        let mut p = Project::new("t");
+        p.folders[0].tracks.clear();
+        assert!(p.ensure_default_lanes());
+        assert_eq!(p.folders[0].tracks.len(), 5);
+        assert!(!p.ensure_default_lanes(), "a second pass is a no-op");
     }
 }

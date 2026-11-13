@@ -12,6 +12,7 @@ pub mod bridge;
 pub mod decode;
 pub mod mixer;
 pub mod resample;
+pub mod schedule;
 pub mod peak;
 pub mod source;
 

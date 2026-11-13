@@ -144,7 +144,8 @@ export default function Inspector({ mode, cue, instance, count, onChanged }: Pro
                      onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
             </label>
             <label>KÍCH HOẠT
-              <input data-testid="cue-start" defaultValue={tc(startFrame, fps)}
+              <input data-testid="cue-start" key={`start-${instance?.id ?? cue.id}-${startFrame}`}
+                     defaultValue={tc(startFrame, fps)}
                      disabled={colourOnly || mode === 'cue' && count === 0}
                      onBlur={(e) => {
                        const v = parseTc(e.target.value, fps);
@@ -155,7 +156,8 @@ export default function Inspector({ mode, cue, instance, count, onChanged }: Pro
                      }} />
             </label>
             <label>ĐỘ DÀI
-              <input data-testid="cue-duration" defaultValue={tc(durFrame, fps)}
+              <input data-testid="cue-duration" key={`dur-${instance?.id ?? cue.id}-${durFrame}`}
+                     defaultValue={tc(durFrame, fps)}
                      disabled={colourOnly}
                      onBlur={(e) => {
                        const v = parseTc(e.target.value, fps);

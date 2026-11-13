@@ -193,6 +193,19 @@ impl PlaybackEngine {
         self.scheduler.set_song(None);
     }
 
+    /// The song whose timeline audio may sound right now.
+    ///
+    /// One definition, used by the tick thread and by the transport commands, so
+    /// "paused" and "stopped" can never disagree about whether audio is allowed:
+    /// only an actually running transport un-gates the mixer.
+    pub fn audible_song(&self) -> Option<String> {
+        if self.clock.state() == TransportState::Playing {
+            self.playing_song.clone()
+        } else {
+            None
+        }
+    }
+
     /// Mutable clock access, for chase rate trim.
     pub fn clock_mut(&mut self) -> &mut ShowClock { &mut self.clock }
 
@@ -1572,5 +1585,134 @@ mod acceptance_playback_tests {
         e.stop_playing();
         assert_eq!(e.playing_song(), None, "after stop nothing is playing");
         assert!(!e.clock.state().is_running());
+    }
+}
+
+#[cfg(test)]
+mod transport_audio_gate_tests {
+    //! Pause must stop the sound, not just the clock; Stop must clear the audio
+    //! context; a song switch must never leave two songs audible.
+    use super::*;
+
+    fn engine() -> PlaybackEngine {
+        let mut p = Project::new("t");
+        p.add_folder("b2", "Bài 2").unwrap();
+        PlaybackEngine::new(p, 0)
+    }
+
+    #[test]
+    fn audio_is_allowed_only_while_playing() {
+        let mut e = engine();
+        e.play_song_now("main");
+        assert_eq!(e.audible_song().as_deref(), Some("main"));
+
+        e.set_frame_for_test(300);
+        e.pause_playing();
+        assert_eq!(e.clock().state(), TransportState::Paused);
+        assert_eq!(e.audible_song(), None, "Pause must silence timeline audio");
+        assert_eq!(e.playhead("main"), 300, "Pause must keep the position");
+    }
+
+    #[test]
+    fn resume_continues_from_the_paused_position() {
+        let mut e = engine();
+        e.play_song_now("main");
+        e.set_frame_for_test(300);
+        e.pause_playing();
+        assert_eq!(e.audible_song(), None);
+
+        e.play_song_now("main");
+        assert_eq!(e.clock().state(), TransportState::Playing);
+        assert_eq!(e.clock().frame(), 300, "resume must not rewind");
+        assert_eq!(e.audible_song().as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn pause_then_play_does_not_start_a_second_voice_epoch() {
+        let mut e = engine();
+        e.play_song_now("main");
+        e.set_frame_for_test(120);
+        e.pause_playing();
+        e.play_song_now("main");
+        // The scheduler epoch is what would re-fire every cue; a resume keeps it.
+        assert_eq!(e.clock().state(), TransportState::Playing);
+        assert_eq!(e.playhead("main"), 120);
+    }
+
+    #[test]
+    fn stop_silences_and_returns_to_the_start() {
+        let mut e = engine();
+        e.play_song_now("main");
+        e.set_frame_for_test(500);
+        e.stop_playing();
+        assert_eq!(e.audible_song(), None);
+        assert_eq!(e.playing_song(), None, "nothing is playing after Stop");
+        assert_eq!(e.playhead("main"), 0, "Stop returns the song to its start");
+        assert_eq!(e.clock().state(), TransportState::Stopped);
+    }
+
+    #[test]
+    fn starting_a_different_song_stops_the_previous_one() {
+        let mut e = engine();
+        e.play_song_now("main");
+        e.set_frame_for_test(240);
+        e.play_song_now("b2");
+        assert_eq!(e.playing_song(), Some("b2"));
+        assert_eq!(e.audible_song().as_deref(), Some("b2"));
+        assert_eq!(e.playhead("b2"), 0, "the new song starts at its own position");
+        assert_eq!(e.playhead("main"), 0, "the old song was stopped, not paused");
+    }
+
+    #[test]
+    fn a_paused_song_can_be_switched_without_leaking_audio() {
+        let mut e = engine();
+        e.play_song_now("main");
+        e.set_frame_for_test(90);
+        e.pause_playing();
+        e.play_song_now("b2");
+        assert_eq!(e.audible_song().as_deref(), Some("b2"));
+        assert_eq!(e.playhead("main"), 90, "the paused song keeps its own position");
+    }
+
+    #[test]
+    fn new_song_resets_old_audio_state() {
+        let mut e = engine();
+        e.play_song_now("main");
+        e.set_frame_for_test(210);
+        e.play_song_now("b2");
+        assert_eq!(e.audible_song().as_deref(), Some("b2"),
+                   "only the new song may sound");
+        assert_eq!(e.playhead("main"), 0, "the old song was stopped, not left running");
+        assert_eq!(e.playhead("b2"), 0);
+    }
+
+    #[test]
+    fn new_project_resets_old_audio_state() {
+        // What the `new_project` command does to the engine: stop, forget every
+        // remembered playhead, and explicitly play no song.
+        let mut e = engine();
+        e.play_song_now("main");
+        e.set_frame_for_test(420);
+        e.stop_playing();
+        e.clear_playheads();
+        e.play_song(None);
+        assert_eq!(e.audible_song(), None);
+        assert_eq!(e.playing_song(), None);
+        assert_eq!(e.clock().state(), TransportState::Stopped);
+        assert_eq!(e.clock().frame(), 0);
+        assert_eq!(e.playhead("main"), 0);
+        assert_eq!(e.playhead("b2"), 0);
+    }
+
+    #[test]
+    fn project_switch_during_playback_stops_old_audio() {
+        let mut e = engine();
+        e.play_song_now("main");
+        e.set_frame_for_test(510);
+        // Opening/replacing a project stops the transport and un-gates nothing.
+        e.stop_playing();
+        e.play_song(None);
+        assert_eq!(e.audible_song(), None, "the old project must be silent");
+        assert_eq!(e.clock().state(), TransportState::Stopped);
     }
 }

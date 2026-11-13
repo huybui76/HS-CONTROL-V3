@@ -190,11 +190,15 @@ export function dropTarget(
   y: number,
   v: View,
   trackIds: readonly string[],
-  rowH: number = ROW_H,
+  rowH: number = rowHOf(v),
   rulerH: number = RULER_H,
 ): DropTarget {
   const frame = Math.max(0, Math.round(fOf(x, v)));
-  const lane = Math.floor((y - rulerH) / rowH);
+  // Same transform as drawing and hit-testing: stretched lanes and a vertical
+  // scroll move the target with the picture. The previous version used the
+  // reference lane height and ignored scrollY, so after a vertical zoom the drop
+  // landed on a different lane than the one highlighted.
+  const lane = Math.floor((y - rulerH + scrollYOf(v)) / Math.max(1, rowH));
   const inside = lane >= 0 && lane < trackIds.length && x >= HEADER_W;
   return { frame, lane: inside ? lane : -1, track: inside ? trackIds[lane] : null };
 }
@@ -202,15 +206,61 @@ export function dropTarget(
 /** What is being dragged onto the timeline. */
 export type DropKind = 'cue' | 'audio';
 
+/** A lane as the UI knows it: its id is always present, kind/lock when known. */
+export interface LaneArg {
+  id: string;
+  kind?: 'video' | 'audio' | 'record';
+  locked?: boolean;
+}
+
+export type LaneAccept = string | LaneArg | null | undefined;
+
+export function laneKindOfId(id: string): 'video' | 'audio' | 'record' | null {
+  const t = id.toLowerCase();
+  if (/^v\d+$/.test(t)) return 'video';
+  if (/^a\d+$/.test(t)) return 'audio';
+  if (/^r\d+$/.test(t)) return 'record';
+  return null;
+}
+
 /**
  * Whether a lane accepts this kind of drop.
  *
- * A cue may live on V1/V2/V3/R1; audio only on A1. Keeping this in one predicate
- * means the drag highlight, the drop handler and the context menu all agree.
+ * Cues live on video and record lanes, audio on audio lanes. The answer must come
+ * from the lane's *kind*, not from a hardcoded list: lanes are created at runtime,
+ * and a locked lane accepts nothing at all. One predicate keeps the drag
+ * highlight, the drop handler and the context menu in agreement.
  */
-export function acceptsDrop(kind: DropKind, track: string | null): boolean {
-  if (!track) return false;
-  const t = track.toLowerCase();
-  if (kind === 'audio') return t === 'a1';
-  return t === 'v1' || t === 'v2' || t === 'v3' || t === 'r1';
+export function acceptsDrop(kind: DropKind, lane: LaneAccept): boolean {
+  if (!lane) return false;
+  const info: LaneArg = typeof lane === 'string' ? { id: lane } : lane;
+  if (info.locked) return false;
+  const k = info.kind ?? laneKindOfId(info.id);
+  if (!k) return false;
+  if (kind === 'audio') return k === 'audio';
+  return k === 'video' || k === 'record';
+}
+
+/**
+ * What the context menu should offer at a pointer position.
+ *
+ * Right-click → Add Cue is a two-step gesture: this resolves the lane and frame,
+ * and the component only has to keep the menu open long enough for the click to
+ * arrive. `canAddCue` is false on an audio lane and on a locked lane, so the item
+ * is not offered where the model would refuse it.
+ */
+export interface ContextTarget extends DropTarget {
+  canAddCue: boolean;
+}
+
+export function contextMenuTarget(
+  x: number,
+  y: number,
+  v: View,
+  lanes: readonly LaneArg[],
+  rulerH: number = RULER_H,
+): ContextTarget {
+  const t = dropTarget(x, y, v, lanes.map((l) => l.id), rowHOf(v), rulerH);
+  const lane = t.lane >= 0 ? lanes[t.lane] : null;
+  return { ...t, canAddCue: acceptsDrop('cue', lane) };
 }

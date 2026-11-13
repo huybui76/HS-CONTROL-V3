@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {
   AUDIO_LANE, HEADER_W, ROW_H, RULER_H, TRIM_PX,
   audioRect, dragFrame, hitAudio, onPointerDown, trimFrame, xOf,
-  dropTarget, acceptsDrop, cursorFor, laneOf,
+  dropTarget, acceptsDrop, cursorFor, laneOf, contextMenuTarget,
 } from './timelineInteraction.ts';
-import { CUE_DRAG_SENSITIVITY } from './uiFormat.ts';
+import { CUE_DRAG_SENSITIVITY, ITEM_DRAG_SENSITIVITY } from './uiFormat.ts';
 
 const V = { pxPerFrame: 4, scrollFrames: 0 };
 // Audio lives on a concrete lane; A1 is lane 3 in the default layout.
@@ -366,12 +366,18 @@ test('cue drags move at 30% of the pointer travel', () => {
   assert.ok(slow < full, 'the cue must lag the pointer');
 });
 
-test('audio moves and drops keep 1:1 sensitivity', () => {
-  // Only cue instances are slowed down; a drop or an audio move must land where
-  // the pointer is.
+test('audio item drags also move at 30% of the pointer travel', () => {
+  // The operator asked for cue AND audio items to follow 30% of the pointer; a
+  // 1:1 audio move overshot the same way. A fresh DROP still lands under the
+  // pointer, because it is not an existing item being dragged.
+  assert.equal(ITEM_DRAG_SENSITIVITY, 0.3);
   const v = { pxPerFrame: 4, scrollFrames: 0 };
-  assert.equal(dragFrame(0, 100, v), 25);
-  assert.equal(dropTarget(HEADER_W + 100, RULER_H + 30, v, ['v3', 'v2']).frame, 25);
+  const full = dragFrame(0, 100, v);                        // 25 frames at 1:1
+  const slow = dragFrame(0, 100 * ITEM_DRAG_SENSITIVITY, v); // 7.5 -> 8
+  assert.equal(full, 25);
+  assert.equal(slow, 8);
+  assert.equal(dropTarget(HEADER_W + 100, RULER_H + 30, v, ['v3', 'v2']).frame, 25,
+               'a drop is not scaled: it must land where the pointer is');
 });
 
 // ---- vertical scroll / row height -----------------------------------------
@@ -393,4 +399,132 @@ test('lane geometry and hit boxes share one source of truth', () => {
     const hit = hitAudio((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, [c], v);
     assert.equal(hit?.id, 'c', `row height ${rowH} must keep render and hit aligned`);
   }
+});
+
+// ---- vertical zoom must reach the drop side --------------------------------
+//
+// Bug 10: the lanes were drawn with the stretched row height but the drop zone
+// kept using the reference 25 px and ignored scrollY, so a drop landed on a
+// different lane than the one highlighted.
+
+test('vertical zoom updates the drop zone geometry', () => {
+  const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
+  for (const rowH of [14, 18, 25, 40, 72]) {
+    const v = { pxPerFrame: 4, scrollFrames: 0, rowH, scrollY: 0 };
+    ids.forEach((want, i) => {
+      // A point just inside the middle of lane i must resolve to lane i.
+      const y = RULER_H + i * rowH + rowH / 2;
+      assert.equal(dropTarget(HEADER_W + 40, y, v, ids).track, want,
+                   `rowH ${rowH}: lane ${i} must accept its own drop`);
+    });
+  }
+});
+
+test('vertical zoom updates hit-test coordinates and the drop zone together', () => {
+  for (const rowH of [14, 25, 40, 72]) {
+    const v = { pxPerFrame: 4, scrollFrames: 0, rowH, scrollY: 0 };
+    const y = RULER_H + 3 * rowH + rowH / 2;
+    const clip = { id: 'a', startFrame: 0, durationFrames: 90, lane: 3 };
+    // The clip is drawn on lane 3; a click and a drop at the same point must
+    // agree with that lane.
+    assert.ok(hitAudio(HEADER_W + 50, y, [clip], v), `rowH ${rowH}: click must hit the clip`);
+    assert.equal(dropTarget(HEADER_W + 50, y, v, ['v3', 'v2', 'v1', 'a1', 'r1']).lane, 3);
+  }
+});
+
+test('the drop target matches the visible lane while lanes are scrolled', () => {
+  const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
+  for (const scrollY of [0, 10, 25, 60]) {
+    for (const rowH of [18, 40]) {
+      const v = { pxPerFrame: 4, scrollFrames: 0, rowH, scrollY };
+      for (let y = RULER_H; y < RULER_H + 5 * rowH; y += 3) {
+        const visible = laneOf(y, v);
+        const inside = visible >= 0 && visible < ids.length;
+        const t = dropTarget(HEADER_W + 40, y, v, ids);
+        assert.equal(t.lane, inside ? visible : -1,
+                     `scrollY ${scrollY}, rowH ${rowH}, y ${y}: same lane`);
+        assert.equal(t.track, inside ? ids[visible] : null);
+      }
+    }
+  }
+});
+
+test('zoom in then out returns to the original drop geometry', () => {
+  const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
+  const base = { pxPerFrame: 4, scrollFrames: 0, rowH: 25, scrollY: 0 };
+  const before = dropTarget(HEADER_W + 40, RULER_H + 2 * 25 + 12, base, ids);
+  for (const rowH of [72, 14, 72, 25]) {
+    dropTarget(HEADER_W + 40, RULER_H + 2 * rowH + 12, { ...base, rowH }, ids);
+  }
+  const after = dropTarget(HEADER_W + 40, RULER_H + 2 * 25 + 12, base, ids);
+  assert.deepEqual(after, before);
+});
+
+// ---- right-click menu target ----------------------------------------------
+
+test('right-click on an empty video lane offers Add Cue at that frame', () => {
+  const lanes = [
+    { id: 'v3', kind: 'video' as const, locked: false },
+    { id: 'v2', kind: 'video' as const, locked: false },
+    { id: 'v1', kind: 'video' as const, locked: false },
+    { id: 'a1', kind: 'audio' as const, locked: false },
+    { id: 'r1', kind: 'record' as const, locked: false },
+  ];
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 25, scrollY: 0 };
+  const x = HEADER_W + 5 * 30 * 4;
+  const y = RULER_H + 2 * 25 + 10;
+  const t = contextMenuTarget(x, y, v, lanes);
+  assert.equal(t.lane, 2);
+  assert.equal(t.track, 'v1');
+  assert.equal(t.frame, 150, 'the cue must be created at the clicked time');
+  assert.equal(t.canAddCue, true);
+});
+
+test('right-click never offers Add Cue on an audio or locked lane', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 25, scrollY: 0 };
+  const audio = contextMenuTarget(HEADER_W + 40, RULER_H + 3 * 25 + 10, v, [
+    { id: 'v1', kind: 'video' as const },
+    { id: 'a1', kind: 'audio' as const },
+  ]);
+  assert.equal(audio.canAddCue, false);
+
+  const locked = contextMenuTarget(HEADER_W + 40, RULER_H + 0 * 25 + 10, v, [
+    { id: 'v1', kind: 'video' as const, locked: true },
+  ]);
+  assert.equal(locked.canAddCue, false, 'a locked lane is read-only');
+});
+
+test('right-click resolves the same lane and frame as a drop', () => {
+  const lanes = [
+    { id: 'v3', kind: 'video' as const },
+    { id: 'v2', kind: 'video' as const },
+    { id: 'v1', kind: 'video' as const },
+    { id: 'a1', kind: 'audio' as const },
+    { id: 'r1', kind: 'record' as const },
+  ];
+  const v = { pxPerFrame: 4, scrollFrames: 120, rowH: 32, scrollY: 20 };
+  const y = RULER_H + 1 * 32 + 15;
+  const menu = contextMenuTarget(HEADER_W + 300, y, v, lanes);
+  const drop = dropTarget(HEADER_W + 300, y, v, lanes.map((l) => l.id));
+  assert.deepEqual({ ...menu, canAddCue: undefined }, { ...drop, canAddCue: undefined });
+});
+
+// ---- lanes added at runtime ------------------------------------------------
+
+test('lanes created at runtime accept the same payloads as the defaults', () => {
+  assert.equal(acceptsDrop('cue', 'v4'), true);
+  assert.equal(acceptsDrop('cue', 'r2'), true);
+  assert.equal(acceptsDrop('audio', 'a2'), true);
+  assert.equal(acceptsDrop('audio', 'v4'), false);
+  assert.equal(acceptsDrop('cue', 'a2'), false);
+  assert.equal(acceptsDrop('cue', { id: 'v4', kind: 'video', locked: true }), false,
+               'a locked lane accepts nothing');
+  assert.equal(acceptsDrop('audio', { id: 'a2', kind: 'audio', locked: false }), true);
+});
+
+test('dropTarget resolves lanes beyond the five defaults', () => {
+  const ids = ['v5', 'v4', 'v3', 'v2', 'v1', 'a1', 'a2', 'r1'];
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 25, scrollY: 0 };
+  assert.equal(dropTarget(HEADER_W + 10, RULER_H + 6 * 25 + 10, v, ids).track, 'a2');
+  assert.equal(dropTarget(HEADER_W + 10, RULER_H + 7 * 25 + 10, v, ids).track, 'r1');
 });

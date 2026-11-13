@@ -25,10 +25,33 @@ export function laneIndexOf(track: string | undefined): number {
   return i < 0 ? 0 : i;
 }
 
+/**
+ * Lane kind for any lane id, including lanes created at runtime.
+ *
+ * The five reference lanes are listed in `TRACKS`; everything else is a lane the
+ * operator added with +V/+A/+R, and the model names those v{N}/a{N}/r{N}. Reading
+ * the prefix is what makes drops and "Add Cue" work on a lane that was added
+ * after load — the static table only knows the defaults.
+ */
+export function laneKindOf(track: string | undefined): TrackInfo['kind'] | null {
+  const id = String(track ?? '').toLowerCase();
+  const known = TRACKS.find((x) => x.id === id);
+  if (known) return known.kind;
+  if (/^v\d+$/.test(id)) return 'video';
+  if (/^a\d+$/.test(id)) return 'audio';
+  if (/^r\d+$/.test(id)) return 'record';
+  return null;
+}
+
 /** True when a lane accepts cue appearances (everything except audio). */
 export function isCueLane(track: string | undefined): boolean {
-  const t = TRACKS.find((x) => x.id === String(track ?? '').toLowerCase());
-  return !!t && t.kind !== 'audio';
+  const kind = laneKindOf(track);
+  return kind !== null && kind !== 'audio';
+}
+
+/** True when a lane accepts audio clips. */
+export function isAudioLane(track: string | undefined): boolean {
+  return laneKindOf(track) === 'audio';
 }
 
 /** Ruler text: whole seconds, `HH:MM:SS`. The UI never shows frame numbers. */
@@ -113,10 +136,14 @@ export function viewedFrame(
 }
 
 /**
- * Horizontal drag gain for cue instances.
+ * Horizontal drag gain for items that already live on a lane.
  *
- * A cue bar dragged 1:1 across the canvas moved far too fast to place accurately,
- * so the cue follows 30% of the pointer travel. Drops from the sidebar, audio
- * moves, trims and seeks are unaffected.
+ * A bar dragged 1:1 across the canvas moved far too fast to place accurately, so
+ * both cue instances and audio clips follow 30% of the pointer travel. Drops from
+ * the library, trims, seeks and the playhead are unaffected: only an existing
+ * item being dragged horizontally is scaled.
  */
-export const CUE_DRAG_SENSITIVITY = 0.3;
+export const ITEM_DRAG_SENSITIVITY = 0.3;
+
+/** Old name kept for callers and tests that speak in terms of cue drags. */
+export const CUE_DRAG_SENSITIVITY = ITEM_DRAG_SENSITIVITY;

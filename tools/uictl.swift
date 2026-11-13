@@ -52,6 +52,13 @@ case "click":
     usleep(60_000)
   }
   print("click \(x),\(y) x\(n)")
+case "rclick":
+  guard args.count >= 4, let x = Double(args[2]), let y = Double(args[3]) else { exit(2) }
+  let p = CGPoint(x: x, y: y)
+  post(CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: p, mouseButton: .right))
+  usleep(60_000)
+  post(CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: p, mouseButton: .right))
+  print("rclick \(x),\(y)")
 case "type":
   let text = CommandLine.arguments.dropFirst(2).joined(separator: " ")
   let src = CGEventSource(stateID: .hidSystemState)

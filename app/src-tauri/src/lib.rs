@@ -104,6 +104,76 @@ impl AppState {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> { self.inner.lock().unwrap() }
 }
 
+impl Inner {
+    /// Make the mixer's timeline voices match the document.
+    ///
+    /// A voice copies a clip's window when it is created. That copy is what made a
+    /// moved clip keep sounding at its old position: the drawing followed the
+    /// model, the decoder did not. Reconciling after every edit keeps the two in
+    /// step, drops voices whose clip is gone and collapses duplicates.
+    fn sync_timeline_audio(&mut self) {
+        // Without a device there are no voices to keep in step; the first
+        // `audio_start` builds them from the document.
+        if self.audio_bridge.is_none() { return; }
+        // Only the song the transport owns may keep voices. Holding every song's
+        // decoders let a newly created song inherit the previous one's state;
+        // while stopped/paused-to-stop there is no playback context, so no
+        // timeline voice survives an edit.
+        let windows = match self.engine.playing_song() {
+            Some(song) => showcore::audio::schedule::windows_for_song(&self.project, song),
+            None => Vec::new(),
+        };
+        let media: std::collections::HashMap<String, showcore::model::MediaRef> =
+            self.project.media.iter().map(|m| (m.id.clone(), m.clone())).collect();
+        let pkg = self.package.clone();
+        let mut mixer = self.mixer_handle.inner_mut();
+        showcore::audio::schedule::reconcile(&mut mixer, &windows, |w| {
+            let media = media.get(&w.media_id)?;
+            let pkg = pkg.as_ref()?;
+            let real = showcore::media::resolve(pkg, media)?;
+            match showcore::audio::decode::FileSource::open(&real) {
+                Ok(src) => Some(Box::new(src) as Box<dyn showcore::audio::AudioSource>),
+                Err(_) => None,
+            }
+        });
+    }
+
+    /// Silence timeline audio and invalidate every voice position.
+    ///
+    /// Used when the document itself is replaced (new song, new project, load):
+    /// the previous context's audio must not be resumed from a stale cursor.
+    fn reset_timeline_audio(&mut self) {
+        let mut m = self.mixer_handle.inner_mut();
+        m.set_audible_song(None);
+        for v in m.voices_mut().iter_mut().filter(|v| !v.is_preview()) {
+            v.rendered_frames = 0.0;
+            v.src_cursor = f64::NAN;
+            v.hist_frames = 0;
+            v.stream_pos = 0;
+        }
+    }
+
+    /// Drop every timeline voice that belongs to `song`.
+    ///
+    /// Creating a new song is a new world: the previous song's decoders must not
+    /// stay in the scheduler, even muted. They are rebuilt by `sync_timeline_audio`
+    /// when that song is played again. Preview voices are unaffected.
+    fn drop_timeline_voices_for(&mut self, song: &str) {
+        self.mixer_handle.inner_mut().voices_mut().retain(|v| {
+            v.is_preview() || v.folder.as_deref() != Some(song)
+        });
+    }
+
+    /// Point the mixer at the song that is allowed to sound, right now.
+    ///
+    /// The tick thread also does this every 2 ms; doing it in the transport
+    /// command closes the window between a Pause and the next tick.
+    fn set_audible_now(&mut self) {
+        let audible = self.engine.audible_song();
+        self.mixer_handle.inner_mut().set_audible_song(audible);
+    }
+}
+
 /// The master tick loop. This is the ONLY place the scheduler advances.
 /// It runs on a dedicated thread so playback is independent of the UI event
 /// loop: minimising or hiding the window cannot stall the show.
@@ -153,11 +223,7 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     // re-rendering the frozen block (sound with a stopped clock).
                     // Paused and stopped both mean "no timeline audio", while the
                     // library preview keeps its own lifecycle.
-                    let audible = if g.engine.clock().state() == showcore::TransportState::Playing {
-                        g.engine.playing_song().map(|s| s.to_string())
-                    } else {
-                        None
-                    };
+                    let audible = g.engine.audible_song();
                     g.mixer_handle.inner_mut().set_audible_song(audible);
 
                     if g.engine.clock().state() == showcore::TransportState::Playing {
@@ -210,6 +276,10 @@ where
         g.revision = g.revision.wrapping_add(1);
         let snapshot = g.project.clone();
         g.engine.replace_project(snapshot);
+        // Clips are the document's description of what should sound. Reconcile
+        // here, once, so every mutation path (move, trim, paste, undo, …) reaches
+        // the mixer without each command having to remember.
+        g.sync_timeline_audio();
     }
     Ok(())
 }
@@ -474,14 +544,39 @@ fn transport_play(st: State<AppState>) {
     let mut g = st.lock();
     let song = g.project.active_folder_id.clone();
     g.engine.play_song_now(&song);
+    // A new song drops the previous song's voices; rebuild from the document
+    // before un-gating so the first block of a resumed show is not silent.
+    g.sync_timeline_audio();
+    // Un-gate the mixer in the same command: waiting for the next tick left a
+    // few milliseconds where the clock ran but the previous gate still applied.
+    g.set_audible_now();
 }
 
 /// Pause whatever is actually playing, even if another song is selected.
+///
+/// Pause is not Stop: the clock keeps its position and the voices keep their
+/// rendered position, so Play resumes exactly here. Only the audible gate closes,
+/// which silences the device immediately instead of letting the last rendered
+/// position keep sounding.
 #[tauri::command]
-fn transport_pause(st: State<AppState>) { st.lock().engine.pause_playing(); }
+fn transport_pause(st: State<AppState>) {
+    let mut g = st.lock();
+    g.engine.pause_playing();
+    g.set_audible_now();
+}
 
 #[tauri::command]
-fn transport_stop(st: State<AppState>) { st.lock().engine.stop_playing(); }
+fn transport_stop(st: State<AppState>) {
+    let mut g = st.lock();
+    let playing = g.engine.playing_song().map(|s| s.to_string());
+    g.engine.stop_playing();
+    // Stop ends the audio context, unlike Pause: release the voices so no
+    // invalid decoder stays in the scheduler. Play rebuilds from the document.
+    g.reset_timeline_audio();
+    if let Some(song) = playing {
+        g.drop_timeline_voices_for(&song);
+    }
+}
 
 /// Seek within the song being *edited*.
 ///
@@ -618,7 +713,11 @@ fn add_instance(st: State<AppState>, cue_id: String, frame: u64, track: String) 
 #[tauri::command]
 fn remove_instance(st: State<AppState>, id: String) {
     let mut g = st.lock();
-    let _ = edit(&mut g, |p| { p.remove_instance(&id); Ok(()) });
+    let _ = edit(&mut g, |p| {
+        if !p.can_edit_instance(&id) { return Err("lane is locked".into()); }
+        p.remove_instance(&id);
+        Ok(())
+    });
 }
 
 /// Move one appearance. Its siblings and its cue are untouched.
@@ -627,8 +726,13 @@ fn move_instance(st: State<AppState>, id: String, frame: u64, track: Option<Stri
     let mut g = st.lock();
     edit(&mut g, |p| {
         if !p.can_edit_instance(&id) { return Err("lane is locked".into()); }
+        let song = p.instances.get(&id)
+            .map(|i| i.folder_id.clone())
+            .ok_or_else(|| format!("no instance {id}"))?;
         if let Some(t) = &track {
-            if p.lane_locked(t) { return Err("target lane is locked".into()); }
+            if !p.lane_accepts_in(&song, t) {
+                return Err("target lane is locked or missing".into());
+            }
         }
         let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
         inst.start_frame = frame;
@@ -655,6 +759,21 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
         if !p.can_edit_instance(&id) {
             return Err("lane is locked".into());
         }
+        let folder = p.instances.get(&id)
+            .map(|i| i.folder_id.clone())
+            .ok_or_else(|| format!("no instance {id}"))?;
+        // Validate a requested lane before taking the mutable instance borrow:
+        // `p` cannot be read while `inst` is alive.
+        let requested_track = if field == "track" {
+            let t = value.as_str().unwrap_or_default().to_string();
+            if !showcore::model::is_cue_lane(&t) {
+                return Err(format!("lane {t:?} cannot carry cues"));
+            }
+            if !p.lane_accepts_in(&folder, &t) {
+                return Err("target lane is locked or missing".into());
+            }
+            Some(t)
+        } else { None };
         match field.as_str() {
             // shared, written through to the cue
             "name" | "osc_address" | "color" => {
@@ -667,13 +786,7 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                 match field.as_str() {
                     "start_frame" => inst.start_frame = value.as_u64().unwrap_or(0),
                     "duration_frames" => inst.duration_frames = value.as_u64().unwrap_or(1).max(1),
-                    "track" => {
-                        let t = value.as_str().unwrap_or_default().to_string();
-                        if !showcore::model::is_cue_lane(&t) {
-                            return Err(format!("lane {t:?} cannot carry cues"));
-                        }
-                        inst.track = t;
-                    }
+                    "track" => inst.track = requested_track.clone().expect("validated above"),
                     "args" => inst.args = serde_json::from_value(value)
                         .map_err(|e| format!("bad args: {e}"))?,
                     "mode" => inst.mode = parse_mode(value.as_str().unwrap_or("trigger")),
@@ -740,13 +853,35 @@ fn apply_cue_field(c: &mut Cue, field: &str, value: serde_json::Value) -> Result
 ///
 /// Creating a song is an ordinary undoable edit: the previous implementation
 /// cleared the whole history, so a mis-click could not be undone.
+///
+/// Two rules the old version broke:
+///  * the display name may repeat, so the model appends ` (2)`, ` (3)`, … and the
+///    id comes from a monotonic sequence rather than `folders.len() + 1`;
+///  * a new song starts with the reference lanes, otherwise the fallback lanes
+///    drawn by the UI were replaced by the first +V.
+///
+/// Switching songs is also a playback boundary: audio from the previous song must
+/// not keep sounding while a new, empty song is being prepared.
 #[tauri::command]
 fn add_folder(st: State<AppState>) -> Result<String, String> {
     let mut g = st.lock();
+    let previous = g.project.active_folder_id.clone();
+    // Stop the show first; a new song is a new context, not a continuation.
+    if g.engine.playing_song().is_some()
+        || g.engine.clock().state() != showcore::TransportState::Stopped {
+        g.engine.stop_playing();
+    }
+    // The previous song's decoders must not survive into the new song, even when
+    // the transport was already stopped (they would still be in the scheduler).
+    g.reset_timeline_audio();
+    g.drop_timeline_voices_for(&previous);
     let n = g.project.folders.len() + 1;
-    let id = format!("folder-{n}");
-    edit(&mut g, |p| p.add_folder(&id, &format!("Bài {n}")).map_err(|e| e.to_string()))?;
-    Ok(id)
+    let mut created = String::new();
+    edit(&mut g, |p| {
+        created = p.create_folder(&format!("Bài {n}")).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    Ok(created)
 }
 
 /// Select the song being edited. Never touches what is playing.
@@ -818,8 +953,10 @@ fn add_lane(st: State<AppState>, kind: String) -> Result<String, String> {
 #[tauri::command]
 fn remove_lane(st: State<AppState>, id: String) -> Result<(), String> {
     let mut g = st.lock();
+    let song = g.project.active_folder_id.clone();
     edit(&mut g, |p| {
-        if p.remove_lane(&id) { Ok(()) } else { Err("cannot delete that lane".into()) }
+        if p.remove_lane_in(&song, &id) { Ok(()) }
+        else { Err("không xoá được line (đang khoá, là line cuối, hoặc không tồn tại)".into()) }
     })
 }
 
@@ -838,20 +975,20 @@ fn move_audio(st: State<AppState>, id: String, frame: u64, lane: Option<String>)
     let fps = g.project.rate.as_f64();
     edit(&mut g, |p| {
         let clip = p.clips.get(&id).ok_or_else(|| format!("no clip {id}"))?.clone();
-        if p.lane_locked(&clip.track) {
+        let song = clip.folder_id.clone().unwrap_or_else(|| p.active_folder_id.clone());
+        if p.lane_locked_in(&song, &clip.track) {
             return Err("lane is locked".into());
         }
         if let Some(to) = lane {
             if !showcore::model::is_audio_lane(&to) {
                 return Err(format!("{to:?} cannot carry audio"));
             }
-            if p.lane_locked(&to) {
-                return Err("target lane is locked".into());
+            if !p.lane_accepts_in(&song, &to) {
+                return Err("target lane is locked or missing".into());
             }
             // Moving across lanes also needs its own overlap check.
             if let Some(other) = p.audio_collides_in(
-                clip.folder_id.as_deref().unwrap_or(&p.active_folder_id),
-                &to, frame, clip.duration_frames, Some(&id)) {
+                &song, &to, frame, clip.duration_frames, Some(&id)) {
                 return Err(format!("chồng lấn với clip {}", other.id));
             }
             let c = p.clips.get_mut(&id).expect("checked");
@@ -1010,6 +1147,13 @@ fn debug_save_project(st: State<AppState>, path: String) -> Result<serde_json::V
 fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::Value, String> {
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
     let mut g = st.lock();
+    // Opening a document is a new world: nothing may keep sounding from the one
+    // that was open before it.
+    g.engine.stop_playing();
+    g.engine.clear_playheads();
+    g.mixer_handle.inner_mut().take_voices();
+    g.mixer_handle.inner_mut().clear_preview();
+    g.mixer_handle.inner_mut().set_audible_song(None);
     g.project = l.project;
     g.package = Some(std::path::PathBuf::from(&path));
     g.history.clear();
@@ -1130,7 +1274,8 @@ fn trim_clip(st: State<AppState>, id: String, edge: String, frame: u64) -> Resul
     let fps = g.project.rate.as_f64();
     let e = if edge == "left" { showcore::edit::Edge::Left } else { showcore::edit::Edge::Right };
     if let Some(c) = g.project.clips.get(&id) {
-        if g.project.lane_locked(&c.track) {
+        let song = c.folder_id.as_deref().unwrap_or(g.project.active_folder_id.as_str());
+        if g.project.lane_locked_in(song, &c.track) {
             return Err("lane is locked".into());
         }
     }
@@ -1263,6 +1408,22 @@ fn clips_delete(st: State<AppState>, ids: Vec<String>) -> Result<(), String> {
         .filter(|id| g.project.clips.contains_key(*id)).cloned().collect();
     let mut cue_ids: Vec<String> = ids.iter()
         .filter(|id| g.project.cues.contains_key(*id)).cloned().collect();
+    // A locked lane is read-only: deleting from it would be an edit the operator
+    // explicitly forbade.
+    for id in &clip_ids {
+        if let Some(c) = g.project.clips.get(id) {
+            let song = c.folder_id.as_deref().unwrap_or(g.project.active_folder_id.as_str());
+            if g.project.lane_locked_in(song, &c.track) { return Err("lane is locked".into()); }
+        }
+    }
+    for id in &cue_ids {
+        // A cue may be the definition behind instances on several lanes; deleting
+        // it removes all of them, so one locked lane is enough to refuse.
+        if g.project.instances.values()
+            .any(|i| (&i.cue_id == id) && g.project.lane_locked_in(&i.folder_id, &i.track)) {
+            return Err("lane is locked".into());
+        }
+    }
     for id in &clip_ids {
         if let Some(cl) = g.project.clips.get(id) {
             if let Some(cid) = &cl.cue_id {
@@ -1411,6 +1572,7 @@ fn undo(st: State<AppState>) -> bool {
         let s = g.project.clone();
         g.engine.replace_project(s);
         touch(&mut g);
+        g.sync_timeline_audio();
         true
     } else { false }
 }
@@ -1424,6 +1586,7 @@ fn redo(st: State<AppState>) -> bool {
         let s = g.project.clone();
         g.engine.replace_project(s);
         touch(&mut g);
+        g.sync_timeline_audio();
         true
     } else { false }
 }
@@ -1460,7 +1623,6 @@ fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
     g.project = p;
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
-    g.engine.stop();
     // A new project must be a new world: no song, cue, audio voice or preview
     // from the previous document may survive. Without this, a fresh project kept
     // playing the music of the one before it.
@@ -1512,6 +1674,11 @@ fn recover_from_autosave(st: State<AppState>) -> Result<(), String> {
 fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
     let mut g = st.lock();
+    g.engine.stop_playing();
+    g.engine.clear_playheads();
+    g.mixer_handle.inner_mut().take_voices();
+    g.mixer_handle.inner_mut().clear_preview();
+    g.mixer_handle.inner_mut().set_audible_song(None);
     g.project = l.project;
     g.history.clear();
     g.dirty = false;
@@ -1708,66 +1875,33 @@ fn audio_start(st: State<AppState>) -> Result<bool, String> {
         .map_err(|e| e.to_string())?;
     let bridge = showcore::audio::bridge::AudioBridge::new();
 
-    // The device callback pulls from this shared mixer; the state keeps a handle
-    // so clips can be registered later without reopening the stream.
-    let shared = g.mixer_handle.clone();
-    {
-        let mut sm = shared.clone();
-        for clip in g.project.clips.values() {
-            let Some(mid) = clip.media_id.clone() else { continue };
-            let Some(media) = g.project.media.iter().find(|m| m.id == mid).cloned() else { continue };
-            let Some(pkg) = g.package.clone() else { continue };
-            let Some(real) = showcore::media::resolve(&pkg, &media) else { continue };
-            if let Ok(src) = showcore::audio::decode::FileSource::open(&real) {
-                // source-in: left trim advances audio_offset_secs, so the voice
-                // must start that far into the file or the audio slides.
-                // The source's own rate, so seconds convert to the right frame count.
-                let src_rate = {
-                    use showcore::audio::source::AudioSource as _;
-                    src.format().sample_rate
-                };
-                let off = (clip.source_in_secs.max(0.0) * src_rate as f64).round() as u64;
-                sm.add_source_at(clip.id.clone(), Box::new(src), clip.start_frame,
-                                 clip.duration_frames, off);
-                // Tag with the owning song: the mixer then only renders the song
-                // that is actually playing.
-                let song = clip.folder_id.clone();
-                let cid = clip.id.clone();
-                if let Some(v) = sm.inner_mut().voices_mut().iter_mut().find(|v| v.id == cid) {
-                    v.folder = song;
-                }
-            }
-        }
-    }
+    // The device callback pulls from this shared mixer. Voices are built from the
+    // document by the same reconcile used for every later edit, so there is one
+    // definition of "what should sound" rather than a startup-only copy.
+    g.audio_bridge = Some(bridge);
+    g.sync_timeline_audio();
 
     let mut backend = backend;
-    use showcore::audio::AudioBackend as _;
-    backend.start(Box::new(bridge.sink(shared))).map_err(|e| e.to_string())?;
+    {
+        use showcore::audio::AudioBackend as _;
+        let bridge = g.audio_bridge.as_ref().expect("bridge set above");
+        backend.start(Box::new(bridge.sink(g.mixer_handle.clone()))).map_err(|e| e.to_string())?;
+    }
     g.engine.attach_audio(Box::new(backend)).map_err(|e| e.to_string())?;
-    bridge.set_running(true);
-    g.audio_bridge = Some(bridge);
+    if let Some(b) = &g.audio_bridge { b.set_running(true); }
+    g.set_audible_now();
     Ok(true)
 }
 
 #[tauri::command]
 fn audio_add_clip(st: State<AppState>, clip_id: String) -> Result<(), String> {
     let mut g = st.lock();
-    let Some(bridge) = g.audio_bridge.clone() else { return Err("audio not started".into()) };
-    let Some(clip) = g.project.clips.get(&clip_id).cloned() else { return Err(format!("no clip {clip_id}")) };
-    let Some(mid) = clip.media_id.clone() else { return Err("clip has no media".into()) };
-    let Some(media) = g.project.media.iter().find(|m| m.id == mid).cloned() else { return Err("media missing".into()) };
-    let Some(pkg) = g.package.clone() else { return Err("no package".into()) };
-    let real = showcore::media::resolve(&pkg, &media).ok_or("media file missing")?;
-    let src = showcore::audio::decode::FileSource::open(&real).map_err(|e| e.to_string())?;
-    // The mixer lives inside the backend's sink; route through the engine's
-    // shared mixer handle by rebuilding the sink is not possible, so we keep a
-    // mixer handle on the state instead.
-    let _ = bridge;
-    let song = clip.folder_id.clone();
-    g.mixer_handle.add_source(clip_id.clone(), Box::new(src), clip.start_frame, clip.duration_frames);
-    if let Some(v) = g.mixer_handle.inner_mut().voices_mut().iter_mut().find(|v| v.id == clip_id) {
-        v.folder = song;
-    }
+    if g.audio_bridge.is_none() { return Err("audio not started".into()); }
+    if !g.project.clips.contains_key(&clip_id) { return Err(format!("no clip {clip_id}")); }
+    // Idempotent: the reconcile updates an existing voice instead of stacking a
+    // second decoder for the same clip. Registering the same clip twice used to
+    // double its gain and produce the "rè" the operator reported.
+    g.sync_timeline_audio();
     Ok(())
 }
 
@@ -1947,6 +2081,9 @@ fn audio_level(st: State<AppState>) -> serde_json::Value {
         // in the library is not part of the timeline, and mixing the two numbers
         // made the voice count jump during a soundcheck.
         "voices": g.mixer_handle.timeline_voice_count(),
+        // Voices whose window covers the show position right now. This is the
+        // observable that proves a moved clip stopped sounding.
+        "active": g.mixer_handle.stats().active_voices,
         "preview_voices": g.mixer_handle.preview_count(),
         "resyncs": g.mixer_handle.stats().resyncs,
         "device": g.engine.audio_backend_info().map(|i| i.name).unwrap_or_default(),
