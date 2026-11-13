@@ -1535,28 +1535,19 @@ fn place_audio(st: State<AppState>, media_id: String, track: String, start_frame
     let media = g.project.media.iter().find(|m| m.id == media_id).cloned()
         .ok_or_else(|| format!("no media {media_id}"))?;
     let pkg = g.package.clone().ok_or("no package")?;
-    let real = showcore::media::resolve(&pkg, &media).ok_or("media file missing")?;
-
-    g.next_id += 1;
-    let clip_id = format!("clip-{}", g.next_id);
+    if showcore::media::resolve(&pkg, &media).is_none() {
+        return Err("media file missing".into());
+    }
     let fps = g.project.rate.as_f64();
-    let dur = (media.duration_secs * fps).round() as u64;
-    let song = g.project.active_folder_id.clone();
-    g.project.clips.insert(clip_id.clone(), showcore::model::timeline::Clip {
-        id: clip_id.clone(),
-        track,
-        start_frame,
-        duration_frames: dur,
-        cue_id: None,
-        media_id: Some(media_id.clone()),
-        source_in_secs: 0.0,
-        source_out_secs: Some(media.duration_secs.max(0.0)),
-        folder_id: Some(song),
-        note: String::new(),
-        hidden: false,
-    });
-    drop(g);
-    Ok(clip_id)
+    let mut id = String::new();
+    // Routed through `edit` so the revision bumps (the UI refetches on revision)
+    // and the engine is refreshed. Writing `clips` directly used to leave a placed
+    // file invisible until some unrelated edit happened.
+    edit(&mut g, |p| {
+        id = p.place_audio(&media_id, &track, start_frame, fps).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    Ok(id)
 }
 
 /// Start audible playback: attach the device, hand the mixer over, publish the clock.

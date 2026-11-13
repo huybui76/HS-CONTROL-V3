@@ -6,12 +6,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Cue, CueInstance, AudioClipDto } from './api';
 import { TRACKS, isCueLane, laneIndexOf, rulerLabel, rulerStepFrames } from './uiFormat';
+import { currentDrag, DROP_EVENT, type DropEventDetail } from './dragPayload';
 export { TRACKS, laneIndexOf, rulerLabel };
 import {
   HEADER_W as TW_HEADER_W, RULER_H as TW_RULER_H, ROW_H as TW_ROW_H,
   audioRect as twAudioRect, dragFrame as twDragFrame,
   onPointerDown as twPointerDown, trimFrame as twTrimFrame,
-  type AudioClipGeom,
+  acceptsDrop, dropTarget,
+  type AudioClipGeom, type DropKind,
 } from './timelineInteraction';
 
 const HEADER_W = TW_HEADER_W;
@@ -37,11 +39,16 @@ interface Props {
   /** Create a cue and place it at the clicked frame and lane. */
   onAddCueAt?: (frame: number, track: string) => void;
   onMoveInstance?: (id: string, frame: number, track?: string) => void;
+  /** A cue definition dropped from the sidebar. */
+  onDropCue?: (cueId: string, frame: number, track: string) => void;
+  /** A Music-library file dropped from the library. */
+  onDropAudio?: (mediaId: string, frame: number, track: string) => void;
 }
 
 export default function Timeline({
   cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, selected, onSelect, onSeek,
   clipboardCount = 0, onTrim, onContextAction, onAddCueAt, onMoveInstance,
+  onDropCue, onDropAudio,
 }: Props) {
   const cv = useRef<HTMLCanvasElement | null>(null);
   const [pxPerFrame, setPxPerFrame] = useState(4);
@@ -50,6 +57,10 @@ export default function Timeline({
   const drag = useRef<{ id: string; startX: number; startFrame: number; track: string } | null>(null);
   const trim = useRef<{ id: string; edge: 'left' | 'right' } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; lane: number; frame: number; hasSel: boolean } | null>(null);
+  // Where a drag would land, so the lane under the pointer can be highlighted and
+  // the drop can be refused before the operator releases the mouse.
+  const [dropHint, setDropHint] = useState<{ lane: number; frame: number; ok: boolean } | null>(null);
+  const dragKind = useRef<DropKind | null>(null);
   const [drawMs, setDrawMs] = useState(0);
 
   const cueById = useMemo(() => {
@@ -209,6 +220,17 @@ export default function Timeline({
       ctx.fillText(t.label, 18, ly);
     });
 
+    // Drop hint: highlight the lane the pointer is over, and refuse visibly when
+    // the payload does not belong there.
+    if (dropHint && dropHint.lane >= 0) {
+      const hy = RULER_H + dropHint.lane * ROW_H;
+      ctx.fillStyle = dropHint.ok ? 'rgba(255,150,58,.13)' : 'rgba(248,81,73,.15)';
+      ctx.fillRect(HEADER_W, hy, size.w - HEADER_W, ROW_H);
+      const hx = Math.round(xOf(dropHint.frame)) + 0.5;
+      ctx.strokeStyle = dropHint.ok ? '#ff963a' : '#f85149';
+      ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx, hy + ROW_H); ctx.stroke();
+    }
+
     // playhead: red when this song is the one playing, grey otherwise
     const px = xOf(frame);
     if (px > HEADER_W && px < size.w) {
@@ -219,7 +241,8 @@ export default function Timeline({
       ctx.beginPath(); ctx.moveTo(px - 4, 0); ctx.lineTo(px + 4, 0); ctx.lineTo(px, 6); ctx.closePath(); ctx.fill();
     }
     setDrawMs(performance.now() - t0);
-  }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf, ordered, cueById, clips, peaks, isPlayingSong]);
+  }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf, ordered, cueById, clips, peaks,
+      isPlayingSong, dropHint]);
 
   useEffect(() => { draw(); }, [draw]);
 
@@ -245,6 +268,73 @@ export default function Timeline({
   const laneOfY = (y: number) => {
     const lane = Math.floor((y - RULER_H) / ROW_H);
     return lane >= 0 && lane < TRACKS.length ? lane : -1;
+  };
+
+  /**
+   * External drops (sidebar cue / library music).
+   *
+   * `pointermove` only paints the hint; the drop itself arrives as an explicit
+   * event from the drag source, so the result cannot depend on which of two
+   * `pointerup` listeners happened to run first.
+   */
+  useEffect(() => {
+    const move = (e: PointerEvent) => {
+      const p = currentDrag();
+      if (!p || p.kind === 'song') return;
+      const el = cv.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const x = e.clientX - r.left;
+      const y = e.clientY - r.top;
+      const inside = x >= 0 && x <= r.width && y >= 0 && y <= r.height;
+      if (!inside) { setDropHint(null); return; }
+      const t = dropTarget(x, y, { pxPerFrame, scrollFrames }, TRACKS.map((tr) => tr.id));
+      setDropHint({ lane: t.lane, frame: t.frame, ok: acceptsDrop(p.kind, t.track) });
+    };
+    // Only clear the *hint*. The payload is owned by the drag source, which
+    // clears it when it dispatches the drop — clearing here would race the source
+    // and make drops intermittently do nothing.
+    const up = () => { setDropHint(null); };
+    const drop = (ev: Event) => {
+      setDropHint(null);
+      const { payload, clientX, clientY } = (ev as CustomEvent<DropEventDetail>).detail;
+      if (payload.kind !== 'cue' && payload.kind !== 'audio') return;
+      const el = cv.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const x = clientX - r.left;
+      const y = clientY - r.top;
+      // Outside the canvas: nothing to do (the source may have another target).
+      if (x < 0 || y < 0 || x > r.width || y > r.height) return;
+      const t = dropTarget(x, y, { pxPerFrame, scrollFrames }, TRACKS.map((tr) => tr.id));
+      if (!t.track || !acceptsDrop(payload.kind, t.track)) return;
+      if (payload.kind === 'cue') onDropCue?.(payload.id, t.frame, t.track);
+      else onDropAudio?.(payload.id, t.frame, t.track);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+    window.addEventListener(DROP_EVENT, drop);
+    return () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      window.removeEventListener(DROP_EVENT, drop);
+    };
+  }, [pxPerFrame, scrollFrames, onDropCue, onDropAudio]);
+
+  /** Pointer position inside the canvas, independent of page scroll. */
+  const localPoint = (e: React.DragEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  };
+
+  /** Which kind of payload is being carried (set by the drag source). */
+  const kindOf = (e: React.DragEvent): DropKind | null => {
+    const t = e.dataTransfer.types;
+    if (t.includes('text/audio-id') || t.includes('text/media-id')) return 'audio';
+    if (t.includes('text/cue-id')) return 'cue';
+    return dragKind.current;
   };
 
   return (
@@ -285,6 +375,36 @@ export default function Timeline({
             frame: Math.max(0, Math.round(fOf(x))),
             hasSel: selected.size > 0,
           });
+        }}
+        onDragOver={(e) => {
+          const kind = kindOf(e);
+          if (!kind) return;
+          // Only preventDefault() marks the element as a valid drop target; without
+          // it the browser refuses the drop and nothing is ever delivered.
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          const { x, y } = localPoint(e);
+          const t = dropTarget(x, y, { pxPerFrame, scrollFrames }, TRACKS.map((tr) => tr.id));
+          setDropHint({ lane: t.lane, frame: t.frame, ok: acceptsDrop(kind, t.track) });
+        }}
+        onDragLeave={() => setDropHint(null)}
+        onDrop={(e) => {
+          e.preventDefault();
+          const kind = kindOf(e);
+          setDropHint(null);
+          if (!kind) return;
+          const { x, y } = localPoint(e);
+          const t = dropTarget(x, y, { pxPerFrame, scrollFrames }, TRACKS.map((tr) => tr.id));
+          if (!t.track || t.lane < 0) return;            // dropped outside a lane
+          if (!acceptsDrop(kind, t.track)) return;       // wrong lane for this payload
+          if (kind === 'cue') {
+            const id = e.dataTransfer.getData('text/cue-id');
+            if (id) onDropCue?.(id, t.frame, t.track);
+          } else {
+            const id = e.dataTransfer.getData('text/audio-id')
+              || e.dataTransfer.getData('text/media-id');
+            if (id) onDropAudio?.(id, t.frame, t.track);
+          }
         }}
         onPointerDown={(e) => {
           // Any press dismisses an open context menu. Closing only on mouse-leave

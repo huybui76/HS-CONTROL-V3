@@ -19,6 +19,12 @@ MUTATES = re.compile(
     r'g\.project\s*=\s|p\.add_cue|p\.remove_cue'
     r'|c\.(name|osc_address|trigger_frame|mode|args|color|enabled|duration_frames)\s*='
     r'|project\.media\.push|\.cues\.get_mut|engine\.set_rate\('
+    # Direct writes to the timeline tables bypass `edit()`, which is how a placed
+    # audio clip once stayed invisible to the UI: revision never changed, so the
+    # refetch never happened. Any write to these maps must be synced.
+    r'|(g\.)?project\.clips\.(insert|remove|retain)'
+    r'|(g\.)?project\.instances\.(insert|remove|retain)'
+    r'|(?:^|[^.\w])p\.clips\.(insert|remove|retain)'
 )
 # edit() bumps the revision AND calls engine.replace_project, so a command routed
 # through it is synced on both counts.

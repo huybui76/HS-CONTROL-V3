@@ -128,6 +128,10 @@ pub struct Project {
     pub instances: BTreeMap<String, CueInstance>,
     #[serde(default)]
     pub clips: BTreeMap<String, Clip>,
+    /// Monotonic counter behind generated clip ids, so ids stay unique across
+    /// saves without scanning the table.
+    #[serde(default)]
+    pub next_clip_id: u64,
     #[serde(default)]
     pub media: Vec<MediaRef>,
     #[serde(default)]
@@ -158,6 +162,7 @@ impl Project {
             cues: BTreeMap::new(),
             instances: BTreeMap::new(),
             clips: BTreeMap::new(),
+            next_clip_id: 0,
             media: Vec::new(),
             osc_outputs: vec![OscTarget::new("out1", "OSC Out 1", "127.0.0.1", 7001)],
             ltc: LtcConfig::default(),
@@ -344,6 +349,43 @@ impl Project {
         let cue = self.cues.get(&id).cloned().expect("just inserted");
         let inst_id = format!("inst-{id}");
         self.add_instance(CueInstance::from_cue(inst_id, &cue, start_frame, track))?;
+        Ok(id)
+    }
+
+    /// Place a Music-library file on a song's timeline.
+    ///
+    /// The library entry is referenced, never copied, so the same file can appear
+    /// on many songs and many times. Returns the new clip id.
+    ///
+    /// This bumps `revision` because the UI refetches the document only when the
+    /// revision changes: a placement that skipped it would be invisible until some
+    /// other edit happened.
+    pub fn place_audio(&mut self, media_id: &str, track: &str, start_frame: u64, fps: f64) -> Result<String, ProjectError> {
+        let media = self.media.iter().find(|m| m.id == media_id)
+            .ok_or_else(|| ProjectError::UnknownCue(format!("media {media_id}")))?;
+        if !is_audio_lane(track) {
+            return Err(ProjectError::Invalid(format!(
+                "audio cannot be placed on lane {track:?}"
+            )));
+        }
+        self.next_clip_id += 1;
+        let id = format!("clip-{}", self.next_clip_id);
+        let duration = (media.duration_secs.max(0.0) * fps.max(1.0)).round() as u64;
+        let song = self.active_folder_id.clone();
+        self.clips.insert(id.clone(), Clip {
+            id: id.clone(),
+            track: track.to_string(),
+            folder_id: Some(song),
+            start_frame,
+            duration_frames: duration,
+            cue_id: None,
+            media_id: Some(media_id.to_string()),
+            source_in_secs: 0.0,
+            source_out_secs: Some(media.duration_secs.max(0.0)),
+            note: String::new(),
+            hidden: false,
+        });
+        self.revision += 1;
         Ok(id)
     }
 
@@ -936,5 +978,67 @@ mod delete_undo_tests {
         let id = p.folders[0].id.clone();
         assert!(!p.remove_folder(&id));
         assert_eq!(p.folders.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod clip_placement_tests {
+    //! Placing audio is an ordinary document edit: it must be visible to the UI
+    //! (revision) and to the scheduler (engine refresh). A path that writes
+    //! `clips` directly bypasses both, which is exactly how a dropped file could
+    //! silently never appear on the timeline.
+    use super::*;
+
+    fn with_media() -> Project {
+        let mut p = Project::new("t");
+        p.media.push(MediaRef {
+            id: "m1".into(), name: "Em.mp3".into(), relative_path: "media/em.mp3".into(),
+            original_path: None, sha256: None, duration_secs: 12.0, sample_rate: 48000,
+        });
+        p
+    }
+
+    #[test]
+    fn placing_audio_bumps_the_revision_so_the_ui_refetches() {
+        let mut p = with_media();
+        let before = p.revision;
+        let id = p.place_audio("m1", "a1", 90, 30.0).unwrap();
+        assert!(p.revision > before, "the UI polls by revision; it must change");
+        assert!(p.clips.contains_key(&id));
+    }
+
+    #[test]
+    fn a_placed_clip_belongs_to_a_song_and_carries_the_file_range() {
+        let mut p = with_media();
+        let id = p.place_audio("m1", "a1", 300, 30.0).unwrap();
+        let c = &p.clips[&id];
+        assert_eq!(c.folder_id.as_deref(), Some("main"));
+        assert_eq!(c.start_frame, 300);
+        assert_eq!(c.track, "a1");
+        assert_eq!(c.media_id.as_deref(), Some("m1"));
+        assert_eq!(c.source_in_secs, 0.0);
+        assert_eq!(c.source_out_secs, Some(12.0));
+        assert_eq!(c.duration_frames, 360, "12 s at 30 fps");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn audio_cannot_be_placed_on_a_cue_lane() {
+        let mut p = with_media();
+        assert!(p.place_audio("m1", "v2", 0, 30.0).is_err(),
+                "audio belongs on the audio lane only");
+        assert!(p.clips.is_empty(), "a refused placement must not leave a clip");
+    }
+
+    #[test]
+    fn the_same_media_can_be_placed_many_times_without_duplicating_the_library() {
+        let mut p = with_media();
+        let a = p.place_audio("m1", "a1", 0, 30.0).unwrap();
+        let b = p.place_audio("m1", "a1", 600, 30.0).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(p.media.len(), 1, "the library entry is shared, never copied");
+        assert_eq!(p.clips.len(), 2);
+        assert_eq!(p.clips[&a].start_frame, 0);
+        assert_eq!(p.clips[&b].start_frame, 600);
     }
 }

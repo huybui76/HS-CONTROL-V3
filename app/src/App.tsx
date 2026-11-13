@@ -37,6 +37,7 @@ export default function App() {
   }, [snap.rate]);
   const snapRef = useRef(snap);
   const cueRev = useRef(-1);
+  const fpsRef = useRef(fps);
   /** media id -> reduced peaks, fetched once per file and never re-decoded. */
   const [peaks, setPeaks] = useState<Record<string, [number, number][]>>({});
   const peakFetched = useRef<Set<string>>(new Set());
@@ -51,6 +52,8 @@ export default function App() {
    * the show. The viewed song therefore shows its own remembered position.
    */
   const viewFrame = viewedFrame(snap.frame, snap.active_folder, snap.playing_song, snap.playhead);
+
+  fpsRef.current = fps;
 
   const instances = snap.instances ?? [];
   const clips = snap.clips ?? [];
@@ -173,16 +176,22 @@ export default function App() {
   }, `mode ${snap.transport_mode === 'safe' ? 'live' : 'safe'}`);
 
   /** Place an audio file on the timeline of the song being edited. */
-  const placeAudio = useCallback(async (mediaId: string, durationFrames: number) => {
+  /**
+   * Put a Music-library file on the audio lane.
+   *
+   * `atFrame` is the drop position; when omitted the playhead is used (the "+A1"
+   * button). The file itself is never copied — only a new appearance is created,
+   * so the same media can appear any number of times across songs.
+   */
+  const placeAudio = useCallback(async (mediaId: string, atFrame?: number) => {
     try {
       if (!api.isTauri) { setStatus('placed audio (mock)'); return; }
-      const clipId = await api.placeAudio(mediaId, 'a1', snapRef.current.frame);
+      const frame = Math.max(0, Math.round(atFrame ?? snapRef.current.frame));
+      const clipId = await api.placeAudio(mediaId, 'a1', frame);
       try { await api.audioAddClip(clipId); } catch { /* audio not started yet */ }
-      setStatus(`placed ${clipId}`);
-      // The clip list now comes from the document, so no local copy is needed.
+      setStatus(`đặt nhạc tại ${formatTimecode(frame, fpsRef.current)}`);
       await refreshCues();
     } catch (e) { setStatus(`place failed: ${e}`); }
-    void durationFrames;
   }, [refreshCues]);
 
   // Waveforms are decoded once per media file and cached; zooming and scrolling
@@ -310,11 +319,33 @@ export default function App() {
     await api.setFolderColor(id, color);
   }, 'màu bài');
 
-  const deleteSong = (id: string) => act(async () => {
+  /**
+   * Delete a song, after confirmation.
+   *
+   * The dialog says what goes with it (cues and appearances) and whether that song
+   * is the one being played, because deleting what the audience is hearing should
+   * never happen on a stray click. The shared music library is not listed as lost
+   * because it survives. Undo can bring the whole thing back.
+   */
+  const deleteSong = (id: string) => {
     if (!api.isTauri) return;
-    if (snapRef.current.folders.length <= 1) { setStatus('phải giữ ít nhất một bài'); return; }
-    await api.removeFolder(id);
-  }, 'xoá bài');
+    const folders = snapRef.current.folders;
+    if (folders.length <= 1) { setStatus('phải giữ ít nhất một bài'); return; }
+    const song = folders.find((f) => f.id === id);
+    const cues = snapRef.current.cues.filter((c) => c.folder_id === id).length;
+    const insts = (snapRef.current.instances ?? []).filter((i) => i.folder_id === id).length;
+    const playing = snapRef.current.playing_song === id;
+    const lines = [
+      `Xoá "${song?.name ?? id}"?`,
+      '',
+      `• ${cues} cue và ${insts} lần xuất hiện trên timeline sẽ bị xoá`,
+      '• Nhạc trong thư viện dùng chung vẫn được giữ',
+    ];
+    if (playing) lines.push('• Bài này ĐANG PHÁT — sẽ dừng trước khi xoá');
+    lines.push('', 'Có thể hoàn tác bằng Undo.');
+    if (!window.confirm(lines.join('\n'))) { setStatus('đã huỷ xoá bài'); return; }
+    void act(async () => { await api.removeFolder(id); }, 'xoá bài');
+  };
 
   const copyCueToSong = (cueId: string, target: string) => act(async () => {
     if (!api.isTauri) return;
@@ -327,6 +358,37 @@ export default function App() {
     const instId = await api.addInstance(cueId, frame, 'v1');
     setSelected(new Set([instId]));
   }, 'đặt cue vào timeline');
+
+  /**
+   * A cue definition dropped from the sidebar onto the timeline.
+   *
+   * Three cases, and they are genuinely different:
+   *  * same song  -> a new appearance of the existing cue (the cue is untouched);
+   *  * other song -> copy the cue into the current song first, then place the copy
+   *                  (a cue may never be shared across songs);
+   *  * audio lane -> refused by the drop target before we get here.
+   */
+  const dropCueOnTimeline = useCallback(async (cueId: string, frame: number, track: string) => {
+    if (!api.isTauri) return;
+    const cue = snapRef.current.cues.find((c) => c.id === cueId);
+    if (!cue) { setStatus('cue không còn tồn tại'); return; }
+    const song = snapRef.current.active_folder;
+    try {
+      let targetCueId = cueId;
+      if (cue.folder_id && cue.folder_id !== song) {
+        targetCueId = await api.copyCueToFolder(cueId, song);
+        setStatus(`đã copy cue sang bài hiện tại`);
+      }
+      const instId = await api.addInstance(targetCueId, Math.max(0, Math.round(frame)), track);
+      setSelected(new Set([instId]));
+      await refreshCues();
+    } catch (e) { setStatus(`thả cue thất bại: ${e}`); }
+  }, [refreshCues]);
+
+  /** A Music-library file dropped onto the audio lane. */
+  const dropAudioOnTimeline = useCallback(async (mediaId: string, frame: number) => {
+    await placeAudio(mediaId, frame);
+  }, [placeAudio]);
 
   /** Right-click on a cue lane: create a cue *and* its first appearance. */
   const addCueAt = (frame: number, track: string) => act(async () => {
@@ -548,6 +610,8 @@ export default function App() {
                 else if (a === 'delete') void deleteSelection();
               }}
               onAddCueAt={(frame, track) => void addCueAt(frame, track)}
+              onDropCue={(cueId, frame, track) => void dropCueOnTimeline(cueId, frame, track)}
+              onDropAudio={(mediaId, frame) => void dropAudioOnTimeline(mediaId, frame)}
               onMoveInstance={(id, f, track) => {
                 if (!api.isTauri) return;
                 void api.moveInstance(id, f, track).then(refreshCues);

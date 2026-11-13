@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, type MediaItem } from './api';
+import { beginDrag, endDrag, finishDrag, DRAG_THRESHOLD_PX } from './dragPayload';
 
 interface Props {
-  onPlace: (mediaId: string, durationFrames: number) => void;
+  /** Place at the playhead when no frame is given. */
+  onPlace: (mediaId: string, atFrame?: number) => void;
   frame: number;
   fps: number;
   /** True while the show is actually playing: preview is forbidden then. */
@@ -207,6 +209,27 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
       <ul className="lc-songs">
         {visible.map((m, i) => (
           <li key={m.id}
+              title={m.missing ? 'file thiếu — nối lại trước khi kéo' : 'kéo vào A1 để đặt tại vị trí'}
+              onPointerDown={m.missing ? undefined : (e) => {
+                // Only audio lane accepts this; the timeline refuses anything else.
+                const x0 = e.clientX, y0 = e.clientY;
+                const id = m.id;
+                let armed = false;
+                const start = (ev: PointerEvent) => {
+                  if (Math.abs(ev.clientX - x0) > DRAG_THRESHOLD_PX
+                   || Math.abs(ev.clientY - y0) > DRAG_THRESHOLD_PX) {
+                    armed = true;
+                    beginDrag({ kind: 'audio', id, label: m.name }, x0, y0);
+                    window.removeEventListener('pointermove', start);
+                  }
+                };
+                window.addEventListener('pointermove', start);
+                window.addEventListener('pointerup', (ev) => {
+                  window.removeEventListener('pointermove', start);
+                  if (armed) finishDrag(ev.clientX, ev.clientY);
+                  else endDrag();
+                }, { once: true });
+              }}
               className={`lc-song ${previewId === m.id ? 'on' : ''} ${m.missing ? 'missing' : ''}`}
               data-testid="media-item">
             <span className="lc-idx">{i + 1}.</span>
@@ -240,7 +263,7 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
             )}
             <button className="lc-place" title={`đặt tại frame ${frame}`}
                     data-testid={`place-${m.name}`}
-                    onClick={() => onPlace(m.id, Math.round(m.duration_secs * fps))}>+A1</button>
+                    onClick={() => onPlace(m.id)}>+A1</button>
           </li>
         ))}
         {visible.length === 0 && (

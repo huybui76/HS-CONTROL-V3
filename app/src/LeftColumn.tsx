@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { api, type Cue, type Snapshot } from './api';
 import MediaLibrary from './MediaLibrary';
 import { SONG_COLORS } from './uiFormat';
+import { beginDrag, endDrag, finishDrag, DRAG_THRESHOLD_PX } from './dragPayload';
 
 // The left column, modelled on the user's own design: a branding block, a compact
 // transport, a gold tab bar, then either the "Bài" (song) view or the "Nhạc" view.
@@ -38,7 +39,7 @@ interface Props {
   onCut: () => void;
   onPaste: () => void;
   onDelete: () => void;
-  onPlaceAudio: (mediaId: string, durationFrames: number) => void;
+  onPlaceAudio: (mediaId: string, atFrame?: number) => void;
   /** Choose the song being edited. Never starts or stops playback. */
   onSelectSong: (id: string) => void;
   onSetSongColor: (id: string, color: string) => void;
@@ -255,13 +256,33 @@ export default function LeftColumn({
                             <li key={c.id}
                                 className={selected.has(c.id) ? 'sel' : ''}
                                 data-testid={`cue-row-${c.id}`}
-                                draggable
-                                onDragStart={(e) => {
-                                  setDragCue(c.id);
-                                  e.dataTransfer.setData('text/cue-id', c.id);
-                                  e.dataTransfer.effectAllowed = 'copy';
+                                onPointerDown={(e) => {
+                                  // Arm a pointer drag. A plain click still selects,
+                                  // because the timeline only acts once the pointer
+                                  // has actually moved.
+                                  const x0 = e.clientX, y0 = e.clientY;
+                                  const id = c.id;
+                                  setDragCue(id);
+                                  let armed = false;
+                                  const start = (ev: PointerEvent) => {
+                                    if (Math.abs(ev.clientX - x0) > DRAG_THRESHOLD_PX
+                                     || Math.abs(ev.clientY - y0) > DRAG_THRESHOLD_PX) {
+                                      armed = true;
+                                      beginDrag({ kind: 'cue', id, label: c.name }, x0, y0);
+                                      window.removeEventListener('pointermove', start);
+                                    }
+                                  };
+                                  window.addEventListener('pointermove', start);
+                                  window.addEventListener('pointerup', (ev) => {
+                                    window.removeEventListener('pointermove', start);
+                                    // A real drag announces itself so the timeline
+                                    // can accept it; a plain click stays a click.
+                                    if (armed) finishDrag(ev.clientX, ev.clientY);
+                                    else endDrag();
+                                    setDragCue(null);
+                                    setDropSong(null);
+                                  }, { once: true });
                                 }}
-                                onDragEnd={() => { setDragCue(null); setDropSong(null); }}
                                 onClick={(e) => { e.stopPropagation(); onSelectSong(f.id); onSelect(new Set([c.id])); }}
                                 onDoubleClick={() => onPlaceCue(c.id, snap.frame)}>
                               <i className="lc-bar" style={{ background: c.color || cueColor(i) }} />

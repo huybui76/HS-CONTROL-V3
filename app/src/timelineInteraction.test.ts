@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   AUDIO_LANE, HEADER_W, ROW_H, RULER_H, TRIM_PX,
   audioRect, dragFrame, hitAudio, onPointerDown, trimFrame, xOf,
+  dropTarget, acceptsDrop,
 } from './timelineInteraction.ts';
 
 const V = { pxPerFrame: 4, scrollFrames: 0 };
@@ -133,4 +134,62 @@ test('a cue on another lane is not hit', () => {
   const otherLaneY = RULER_H + 3 * 25 + 12;   // lane 3, not lane 0
   const act = onPointerDown(HEADER_W + 60, otherLaneY, [], [cue], v, false, () => 0);
   assert.deepEqual(act, { kind: 'clear' });
+});
+
+// ---- drop target resolution ------------------------------------------------
+
+test('a drop position resolves to the exact frame and lane', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
+  // 5 seconds in at 4 px/frame is HEADER_W + 5*30*4.
+  const x = HEADER_W + 5 * 30 * 4;
+  const y = RULER_H + 1 * 25 + 10;           // lane 1 = v2
+  const t = dropTarget(x, y, v, ids);
+  assert.equal(t.frame, 150, 'the frame must be the drop time, not zero');
+  assert.equal(t.lane, 1);
+  assert.equal(t.track, 'v2');
+});
+
+test('every lane resolves to itself, with no offset drift', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
+  ids.forEach((want, i) => {
+    const y = RULER_H + i * 25 + 12;
+    const t = dropTarget(HEADER_W + 40, y, v, ids);
+    assert.equal(t.track, want, `y for lane ${i} must resolve to ${want}`);
+  });
+});
+
+test('a drop above the lanes or in the label column has no lane', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
+  assert.equal(dropTarget(HEADER_W + 40, 5, v, ids).track, null, 'the ruler is not a lane');
+  assert.equal(dropTarget(10, RULER_H + 10, v, ids).track, null, 'the header column is not a lane');
+  assert.equal(dropTarget(HEADER_W + 40, RULER_H + 5 * 25 + 1, v, ids).track, null,
+               'below the last lane there is no track');
+});
+
+test('scrolling shifts the resolved time, not the lane', () => {
+  const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
+  const v = { pxPerFrame: 4, scrollFrames: 300 };
+  const y = RULER_H + 2 * 25 + 12;
+  const t = dropTarget(HEADER_W + 100, y, v, ids);
+  assert.equal(t.frame, 300 + 25);
+  assert.equal(t.track, 'v1');
+});
+
+test('cue drops are accepted on V and R lanes but never on A1', () => {
+  for (const t of ['v1', 'v2', 'v3', 'r1']) {
+    assert.equal(acceptsDrop('cue', t), true, `cue must be accepted on ${t}`);
+  }
+  assert.equal(acceptsDrop('cue', 'a1'), false, 'a cue must never land on the audio lane');
+});
+
+test('audio drops are accepted only on A1', () => {
+  assert.equal(acceptsDrop('audio', 'a1'), true);
+  for (const t of ['v1', 'v2', 'v3', 'r1']) {
+    assert.equal(acceptsDrop('audio', t), false, `audio must be rejected on ${t}`);
+  }
+  assert.equal(acceptsDrop('audio', null), false);
+  assert.equal(acceptsDrop('cue', null), false);
 });

@@ -124,3 +124,50 @@ export function dragFrame(startFrame: number, deltaPx: number, v: View): number 
 export function trimFrame(x: number, v: View): number {
   return Math.max(0, Math.round(fOf(x, v)));
 }
+
+// ---- drop / context-menu target resolution --------------------------------
+//
+// Both gestures must answer the same two questions from a pointer position: which
+// *time* and which *lane*. They are computed here, once, so the context menu and
+// the drop handler cannot disagree — an earlier build resolved the lane with a
+// slightly different offset for each, which put cues on the wrong lane.
+
+export interface DropTarget {
+  /** Timeline frame under the pointer. */
+  frame: number;
+  /** Lane index, or -1 when the pointer is outside any lane. */
+  lane: number;
+  /** Lane id (`v1`, `a1`, …), or null when outside any lane. */
+  track: string | null;
+}
+
+/** Resolve the (time, lane) a pointer position refers to inside the canvas. */
+export function dropTarget(
+  x: number,
+  y: number,
+  v: View,
+  trackIds: readonly string[],
+  rowH: number = ROW_H,
+  rulerH: number = RULER_H,
+): DropTarget {
+  const frame = Math.max(0, Math.round(fOf(x, v)));
+  const lane = Math.floor((y - rulerH) / rowH);
+  const inside = lane >= 0 && lane < trackIds.length && x >= HEADER_W;
+  return { frame, lane: inside ? lane : -1, track: inside ? trackIds[lane] : null };
+}
+
+/** What is being dragged onto the timeline. */
+export type DropKind = 'cue' | 'audio';
+
+/**
+ * Whether a lane accepts this kind of drop.
+ *
+ * A cue may live on V1/V2/V3/R1; audio only on A1. Keeping this in one predicate
+ * means the drag highlight, the drop handler and the context menu all agree.
+ */
+export function acceptsDrop(kind: DropKind, track: string | null): boolean {
+  if (!track) return false;
+  const t = track.toLowerCase();
+  if (kind === 'audio') return t === 'a1';
+  return t === 'v1' || t === 'v2' || t === 'v3' || t === 'r1';
+}

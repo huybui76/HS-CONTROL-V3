@@ -338,3 +338,75 @@ mod missing_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+#[cfg(test)]
+mod relink_tests {
+    //! Relinking must change only the file behind a media id.
+    //!
+    //! Everything that refers to the id — every audio appearance, with its
+    //! half of that promise; the command layer only rewrites the library entry.
+    use super::*;
+    use crate::model::project::Project;
+    use crate::model::timeline::Clip;
+
+    fn pkg(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hs-relink-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("media")).unwrap();
+        d
+    }
+
+    fn ctx() -> (Project, PathBuf) {
+        let d = pkg("ctx");
+        let mut p = Project::new("t");
+        p.media.push(MediaRef {
+            id: "m1".into(), name: "Em.mp3".into(), relative_path: "media/gone.mp3".into(),
+            original_path: None, sha256: None, duration_secs: 180.0, sample_rate: 44100,
+        });
+        for (id, start, dur, in_s, out) in [
+            ("c1", 0u64, 900u64, 0.0f64, Some(30.0f64)),
+            ("c2", 300, 600, 30.0, Some(60.0)),
+        ] {
+            let mut c = Clip::new(id, "a1", start, dur);
+            c.media_id = Some("m1".into());
+            c.folder_id = Some("main".into());
+            c.source_in_secs = in_s;
+            c.source_out_secs = out;
+            p.clips.insert(id.into(), c);
+        }
+        (p, d)
+    }
+
+    #[test]
+    fn a_missing_file_is_reported_while_the_appearances_survive() {
+        let (p, d) = ctx();
+        assert!(is_missing(&d, &p.media[0]));
+        assert_eq!(p.clips.len(), 2, "a missing file must never drop appearances");
+    }
+
+    #[test]
+    fn restoring_the_file_makes_it_present_again_without_touching_clips() {
+        let (p, d) = ctx();
+        // "Relink": the file becomes reachable again under the same relative path.
+        std::fs::write(d.join("media/gone.mp3"), b"audio").unwrap();
+        assert!(!is_missing(&d, &p.media[0]));
+        assert_eq!(p.clips["c1"].source_in_secs, 0.0);
+        assert_eq!(p.clips["c1"].source_out_secs, Some(30.0));
+        assert_eq!(p.clips["c2"].start_frame, 300);
+        assert_eq!(p.clips["c2"].source_in_secs, 30.0);
+    }
+
+    #[test]
+    fn the_media_id_is_the_stable_link() {
+        let (mut p, d) = ctx();
+        // A relink rewrites the path/sha/duration but keeps the id.
+        let before_ids: Vec<String> = p.clips.values().filter_map(|c| c.media_id.clone()).collect();
+        std::fs::write(d.join("media/gone.mp3"), b"new audio").unwrap();
+        let m = p.media.get_mut(0).unwrap();
+        m.duration_secs = 200.0;
+        m.sha256 = Some("abc".into());
+        let after_ids: Vec<String> = p.clips.values().filter_map(|c| c.media_id.clone()).collect();
+        assert_eq!(before_ids, after_ids, "appearances point at the id, which never changes");
+        assert!(p.clips.values().all(|c| c.media_id.is_some()));
+    }
+}

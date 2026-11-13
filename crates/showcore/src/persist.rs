@@ -782,3 +782,156 @@ mod instance_persistence_tests {
         assert!(clip.source_out_secs.is_some());
     }
 }
+
+#[cfg(test)]
+mod acceptance_migration_tests {
+    //! §14: the v1 → v2 → v3 chain must not lose a cue, duplicate an appearance,
+    //! shift a position, misplace a folder or corrupt an audio range.
+    use super::*;
+
+    fn v1_doc(placed: bool, trigger: u64) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "name": "legacy",
+            "rate": {"num": 30, "den": 1},
+            "drop_frame": false,
+            "offset_frames": 0,
+            "active_folder_id": "main",
+            "folders": [{ "id": "main", "name": "Chính", "color": "",
+                          "offset_frames": 0, "children": [], "tracks": [] }],
+            "cues": {
+                "cue-1": {
+                    "id": "cue-1", "name": "Legacy", "protocol": "osc",
+                    "mode": "trigger", "osc_address": "/legacy",
+                    "args": [{"type": "int", "value": 5}],
+                    "enabled": true, "duration_frames": 60,
+                    "trigger_frame": trigger, "color": "#112233", "placed": placed
+                }
+            },
+            "clips": {},
+            "media": []
+        })
+    }
+
+    #[test]
+    fn a_placed_v1_cue_becomes_one_appearance_at_its_original_frame() {
+        let p = migrate(v1_doc(true, 450)).unwrap().project;
+        assert_eq!(p.cues.len(), 1, "no cue may be lost in migration");
+        let insts = p.instances_of_cue("cue-1");
+        assert_eq!(insts.len(), 1, "exactly one appearance, never duplicated");
+        assert_eq!(insts[0].start_frame, 450, "the position must not shift");
+        assert_eq!(insts[0].duration_frames, 60, "the length carries over");
+        assert_eq!(insts[0].args, vec![crate::model::cue::OscArg::Int(5)],
+                   "the payload carries over to the appearance");
+    }
+
+    #[test]
+    fn an_unplaced_v1_cue_stays_off_the_timeline() {
+        let p = migrate(v1_doc(false, 0)).unwrap().project;
+        assert_eq!(p.cues.len(), 1);
+        assert!(p.instances.is_empty(), "a cue that was never placed must not appear");
+    }
+
+    #[test]
+    fn a_v1_cue_without_a_folder_is_adopted_by_the_first_song() {
+        let p = migrate(v1_doc(true, 10)).unwrap().project;
+        let cue = &p.cues["cue-1"];
+        assert!(cue.folder_id.is_some(), "an orphaned cue must be adopted, not dropped");
+        let owner = cue.folder_id.clone().unwrap();
+        assert!(p.folders.iter().any(|f| f.id == owner));
+        assert_eq!(p.instances.values().next().unwrap().folder_id, owner,
+                   "the appearance must live in the same song as its cue");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn an_audio_clip_keeps_its_range_and_gains_a_song() {
+        let doc = serde_json::json!({
+            "schema_version": 2,
+            "name": "audio",
+            "active_folder_id": "main",
+            "rate": {"num": 30, "den": 1},
+            "folders": [{"id":"main","name":"Chính","children":[],"tracks":[
+                {"id":"v1","name":"V1","kind":"video"},
+                {"id":"a1","name":"A1","kind":"audio"}]}],
+            "cues": {},
+            "clips": {
+                "a1c": {"id":"a1c","track":"a1","start_frame":240,"duration_frames":900,
+                        "media_id":"m1","audio_offset_secs":12.5}
+            },
+            "media": [{"id":"m1","name":"Em.mp3","relative_path":"media/em.mp3",
+                       "duration_secs":180.0,"sample_rate":44100}]
+        });
+        let p = migrate(doc).unwrap().project;
+        let c = p.clips.get("a1c").expect("the audio appearance must survive");
+        assert_eq!(c.start_frame, 240, "timeline position must not shift");
+        assert_eq!(c.source_in_secs, 12.5, "source in must be preserved");
+        assert!((c.source_out_secs.unwrap() - (12.5 + 30.0)).abs() < 1e-6,
+                "source out is derived from the old duration");
+        assert_eq!(c.folder_id.as_deref(), Some("main"), "audio joins a song");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn a_duplicated_cue_clip_does_not_mint_a_second_appearance() {
+        let doc = serde_json::json!({
+            "schema_version": 2,
+            "name": "dupe",
+            "active_folder_id": "main",
+            "rate": {"num": 30, "den": 1},
+            "folders": [{"id":"main","name":"Chính","children":["c1"],"tracks":[
+                {"id":"v1","name":"V1","kind":"video"}]}],
+            "cues": {
+                "c1": {"id":"c1","name":"X","protocol":"osc","mode":"trigger",
+                       "osc_address":"/x","args":[],"enabled":true,
+                       "duration_frames":30,"trigger_frame":100,"color":"",
+                       "placed":true,"folder_id":"main"}
+            },
+            "clips": {
+                "dup": {"id":"dup","track":"v1","start_frame":100,"duration_frames":30,
+                        "cue_id":"c1"}
+            },
+            "media": []
+        });
+        let p = migrate(doc).unwrap().project;
+        assert_eq!(p.instances_of_cue("c1").len(), 1,
+                   "the same (cue, start) stated twice must merge into one appearance");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn a_clip_at_another_start_stays_a_separate_appearance() {
+        let doc = serde_json::json!({
+            "schema_version": 2,
+            "name": "two",
+            "active_folder_id": "main",
+            "rate": {"num": 30, "den": 1},
+            "folders": [{"id":"main","name":"Chính","children":["c1"],"tracks":[
+                {"id":"v1","name":"V1","kind":"video"}]}],
+            "cues": {
+                "c1": {"id":"c1","name":"X","protocol":"osc","mode":"trigger",
+                       "osc_address":"/x","args":[],"enabled":true,
+                       "duration_frames":30,"trigger_frame":100,"color":"",
+                       "placed":true,"folder_id":"main"}
+            },
+            "clips": {
+                "c2": {"id":"c2","track":"v2","start_frame":700,"duration_frames":60,
+                       "cue_id":"c1"}
+            },
+            "media": []
+        });
+        let p = migrate(doc).unwrap().project;
+        let insts = p.instances_of_cue("c1");
+        assert_eq!(insts.len(), 2, "a different start is a genuinely different appearance");
+        assert_eq!(insts[0].start_frame, 100);
+        assert_eq!(insts[1].start_frame, 700);
+        assert_eq!(insts[1].duration_frames, 60);
+    }
+
+    #[test]
+    fn the_whole_v1_to_v3_chain_reports_where_it_came_from() {
+        let loaded = migrate(v1_doc(true, 0)).unwrap();
+        assert_eq!(loaded.migrated_from, Some(1));
+        assert_eq!(loaded.project.schema_version, SCHEMA_VERSION);
+    }
+}
