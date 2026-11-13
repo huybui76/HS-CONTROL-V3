@@ -27,28 +27,34 @@ export interface CueLike {
 export interface View {
   pxPerFrame: number;
   scrollFrames: number;
+  /** Lane height in px. Absent means the reference height; the UI can stretch it. */
+  rowH?: number;
 }
 
 export interface Rect { x0: number; x1: number; y0: number; y1: number }
 
+/** Lane height for this view, falling back to the reference constant. */
+export const rowHOf = (v?: View) => (v?.rowH && v.rowH > 0 ? v.rowH : ROW_H);
+
 export const xOf = (f: number, v: View) => HEADER_W + (f - v.scrollFrames) * v.pxPerFrame;
 export const fOf = (x: number, v: View) => (x - HEADER_W) / v.pxPerFrame + v.scrollFrames;
-export const laneOf = (y: number) => Math.floor((y - RULER_H) / ROW_H);
+export const laneOf = (y: number, v?: View) => Math.floor((y - RULER_H) / rowHOf(v));
 
 export function audioRect(a: AudioClipGeom, v: View): Rect {
   const x0 = xOf(a.startFrame, v);
+  const rh = rowHOf(v);
   return {
     x0,
     x1: x0 + a.durationFrames * v.pxPerFrame,
-    y0: RULER_H + AUDIO_LANE * ROW_H,
-    y1: RULER_H + (AUDIO_LANE + 1) * ROW_H,
+    y0: RULER_H + AUDIO_LANE * rh,
+    y1: RULER_H + (AUDIO_LANE + 1) * rh,
   };
 }
 
 /** Which audio clip covers this point, if any. */
 export function hitAudio(x: number, y: number, clips: AudioClipGeom[], v: View): AudioClipGeom | null {
   if (x < HEADER_W) return null;
-  if (laneOf(y) !== AUDIO_LANE) return null;
+  if (laneOf(y, v) !== AUDIO_LANE) return null;
   for (const a of clips) {
     const r = audioRect(a, v);
     if (x >= r.x0 && x <= r.x1) return a;
@@ -61,7 +67,7 @@ export function hitCue(
   x: number, y: number, cues: CueLike[], v: View, laneOfCue: (c: CueLike) => number,
 ): CueLike | null {
   if (x < HEADER_W) return null;
-  const lane = laneOf(y);
+  const lane = laneOf(y, v);
   for (const c of cues) {
     if (laneOfCue(c) !== lane) continue;
     // The hit box is the rectangle that was DRAWN: the appearance spans its whole

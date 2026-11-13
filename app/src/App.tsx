@@ -7,9 +7,9 @@ import MediaLibraryUnused from './MediaLibrary';
 import OscPanel from './OscPanel';
 import LtcPanel from './LtcPanel';
 import LeftColumn, { type LeftView } from './LeftColumn';
-import ProjectBar from './ProjectBar';
 import Inspector from './Inspector';
 import CueListDrawer from './CueListDrawer';
+import MenuBar, { type ToolPanel } from './MenuBar';
 import { useSidebarWidths, SIDEBAR_DEFAULT } from './useSidebarWidths';
 
 // Fallback only: the authoritative rate comes from the core snapshot.
@@ -28,6 +28,10 @@ export default function App() {
   const [clipboardCount, setClipboardCount] = useState(0);
   const [leftView, setLeftView] = useState<LeftView>('bai');
   const [cueListsOpen, setCueListsOpen] = useState(false);
+  const [toolPanel, setToolPanel] = useState<ToolPanel>(null);
+  // Timeline view settings live here so the toolbar and the canvas agree on them.
+  const [pxPerFrame, setPxPerFrame] = useState(4);
+  const [rowHeight, setRowHeight] = useState(25);
   const { widths: sidebar, beginResize, reset: resetSidebar } = useSidebarWidths();
   const [machine] = useState(() =>
     typeof navigator !== 'undefined' ? (navigator.platform || 'macOS') : 'macOS');
@@ -475,27 +479,54 @@ export default function App() {
 
   return (
     <div className="app">
-      <div className="menubar">
-        <button onClick={() => addCue()}>Cue</button>
-        <button onClick={() => void doCopy()}>Copy</button>
-        <button onClick={() => void doPaste()}>Paste</button>
-        <button onClick={() => void doCut()}>Cut</button>
-        <button onClick={() => void doDuplicate()}>Duplicate</button>
-        <button onClick={() => void doDelete()}>Delete</button>
-        <ProjectBar onChanged={() => setStatus('project changed')} />
-        <div className="spacer" />
-        <div className="chips">
-          <span className="chip">FPS <b>{snap.rate}</b></span>
-          <span className="chip"><b data-testid="timecode">{snap.timecode}</b></span>
-          <span className="chip" data-testid="state">{snap.state}</span>
-          <span className="chip">FWD <b>{snap.forwarded}</b></span>
-          <span className="chip">HELD <b>{snap.held}</b></span>
-          <button className={`mode ${snap.transport_mode}`} onClick={setMode}
-                  title="SAFE sends nothing. LIVE sends real output.">
-            {snap.transport_mode === 'safe' ? '◼ SAFE' : '● LIVE'}
-          </button>
+      <MenuBar
+        snap={snap}
+        fps={fps}
+        pxPerFrame={pxPerFrame}
+        onPxPerFrame={setPxPerFrame}
+        rowHeight={rowHeight}
+        onRowHeight={setRowHeight}
+        onAddCue={() => addCue()}
+        onCopy={() => void doCopy()}
+        onCut={() => void doCut()}
+        onPaste={() => void doPaste()}
+        onDuplicate={() => void doDuplicate()}
+        onDelete={() => void deleteSelection()}
+        onSelectAll={() => setSelected(new Set(songInstances.map((i) => i.id)))}
+        onPlay={play}
+        onPause={pause}
+        onStop={stop}
+        onNudge={nudge}
+        onToggleMode={setMode}
+        onView={setLeftView}
+        onOpenCueLists={() => setCueListsOpen(true)}
+        onOpenPanel={setToolPanel}
+        onAfterChange={() => void refreshCues()}
+        onStatus={setStatus}
+      />
+
+      {toolPanel && (
+        <div className="toolpanel" data-testid="tool-panel">
+          <header>
+            <span className="dot-blue" />
+            <h4>{toolPanel === 'osc' ? 'GIÁM SÁT OSC' : 'CONVERT NHẠC'}</h4>
+            <div className="tp-tabs">
+              <button className={toolPanel === 'osc' ? 'on' : ''}
+                      data-testid="tp-osc" onClick={() => setToolPanel('osc')}>Giám sát OSC</button>
+              <button className={toolPanel === 'conv' ? 'on' : ''}
+                      data-testid="tp-conv" onClick={() => setToolPanel('conv')}>Convert nhạc</button>
+            </div>
+            <button className="tp-x" data-testid="tp-close"
+                    onClick={() => setToolPanel(null)}>✕</button>
+          </header>
+          <div className="tp-body">
+            <b>PANEL TRỐNG</b>
+            <span>{toolPanel === 'osc'
+              ? 'chưa có chức năng — sẽ nối vào sau'
+              : 'chưa có chức năng — chuyển định dạng file audio'}</span>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="main" style={{
         '--side-l': `${sidebar.left}px`,
@@ -503,7 +534,7 @@ export default function App() {
       } as React.CSSProperties}>
         <LeftColumn
           snap={snap} fps={fps} view={leftView} onView={setLeftView}
-          selected={selected} onSelect={setSelected} onSeek={seek}
+          selected={selected} onSelect={setSelected}
           onAddCue={(fid) => addCue(fid)} onAddFolder={addFolder}
           onCopy={() => void doCopy()} onCut={() => void doCut()}
           onPaste={() => void doPaste()} onDelete={() => void doDelete()}
@@ -557,32 +588,18 @@ export default function App() {
             </div>
           </div>
 
-          <nav className="transport">
-            <button onClick={() => nudge(-5)} title="-5 s">«</button>
-            <button onClick={() => nudge(-1)} title="-1 s">‹</button>
-            <button onClick={play} data-testid="play" title="Play bài đang chọn (Space)">▶</button>
-            <button onClick={pause} data-testid="pause" title="Pause bài đang phát">❚❚</button>
-            <button onClick={stop} data-testid="stop" title="Stop">■</button>
-            <button onClick={() => nudge(1)} title="+1 s">›</button>
-            <button onClick={() => nudge(5)} title="+5 s">»</button>
+          {/* Transport and edit tools live in the chrome (MenuBar); this line only
+              reports what the timeline is showing so the area below stays canvas. */}
+          <div className="statusline">
             <span className="who" data-testid="who">
               Xem: <b>{snap.folders.find((f) => f.id === activeSong)?.name ?? activeSong}</b>
               {playingSong && playingSong !== activeSong && (
                 <> · Đang phát: <b>{snap.folders.find((f) => f.id === playingSong)?.name ?? playingSong}</b></>
               )}
             </span>
+            <span className="hint">{songCues.length} cue · {songInstances.length} lần · {songClips.length} clip · {fps} fps</span>
             <span className="spacer" />
             <span className="hint" data-testid="status">{status}</span>
-          </nav>
-
-          <div className="tltools">
-            <button onClick={() => setSelected(new Set(songInstances.map((i) => i.id)))}>Chọn tất cả</button>
-            <button onClick={() => void doCopy()}>Sao chép</button>
-            <button onClick={() => void doCut()}>Cắt</button>
-            <button onClick={() => void doPaste()}>Dán</button>
-            <button onClick={() => void doDelete()}>Xoá</button>
-            <span className="spacer" />
-            <span className="hint">{songCues.length} cue · {songInstances.length} lần · {songClips.length} clip · {fps} fps</span>
           </div>
 
           <div className="tlwrap">
@@ -597,6 +614,9 @@ export default function App() {
               onSelect={setSelected}
               onSeek={seek}
               clipboardCount={clipboardCount}
+              pxPerFrame={pxPerFrame}
+              onPxPerFrame={setPxPerFrame}
+              rowHeight={rowHeight}
               onTrim={async (id, edge, frame) => {
                 if (!api.isTauri) return;
                 try { await api.trimClip(id, edge, frame); await refreshCues(); }

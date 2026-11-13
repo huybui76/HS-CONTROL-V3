@@ -141,10 +141,13 @@ test('a cue on another lane is not hit', () => {
 test('a drop position resolves to the exact frame and lane', () => {
   const v = { pxPerFrame: 4, scrollFrames: 0 };
   const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
+
   // 5 seconds in at 4 px/frame is HEADER_W + 5*30*4.
   const x = HEADER_W + 5 * 30 * 4;
-  const y = RULER_H + 1 * 25 + 10;           // lane 1 = v2
+  const y = RULER_H + 1 * 25 + 10; // lane 1 = v2
+
   const t = dropTarget(x, y, v, ids);
+
   assert.equal(t.frame, 150, 'the frame must be the drop time, not zero');
   assert.equal(t.lane, 1);
   assert.equal(t.track, 'v2');
@@ -153,9 +156,11 @@ test('a drop position resolves to the exact frame and lane', () => {
 test('every lane resolves to itself, with no offset drift', () => {
   const v = { pxPerFrame: 4, scrollFrames: 0 };
   const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
+
   ids.forEach((want, i) => {
     const y = RULER_H + i * 25 + 12;
     const t = dropTarget(HEADER_W + 40, y, v, ids);
+
     assert.equal(t.track, want, `y for lane ${i} must resolve to ${want}`);
   });
 });
@@ -163,33 +168,160 @@ test('every lane resolves to itself, with no offset drift', () => {
 test('a drop above the lanes or in the label column has no lane', () => {
   const v = { pxPerFrame: 4, scrollFrames: 0 };
   const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
-  assert.equal(dropTarget(HEADER_W + 40, 5, v, ids).track, null, 'the ruler is not a lane');
-  assert.equal(dropTarget(10, RULER_H + 10, v, ids).track, null, 'the header column is not a lane');
-  assert.equal(dropTarget(HEADER_W + 40, RULER_H + 5 * 25 + 1, v, ids).track, null,
-               'below the last lane there is no track');
+
+  assert.equal(
+    dropTarget(HEADER_W + 40, 5, v, ids).track,
+    null,
+    'the ruler is not a lane'
+  );
+
+  assert.equal(
+    dropTarget(10, RULER_H + 10, v, ids).track,
+    null,
+    'the header column is not a lane'
+  );
+
+  assert.equal(
+    dropTarget(HEADER_W + 40, RULER_H + 5 * 25 + 1, v, ids).track,
+    null,
+    'below the last lane there is no track'
+  );
 });
 
 test('scrolling shifts the resolved time, not the lane', () => {
   const ids = ['v3', 'v2', 'v1', 'a1', 'r1'];
   const v = { pxPerFrame: 4, scrollFrames: 300 };
   const y = RULER_H + 2 * 25 + 12;
+
   const t = dropTarget(HEADER_W + 100, y, v, ids);
+
   assert.equal(t.frame, 300 + 25);
   assert.equal(t.track, 'v1');
 });
 
 test('cue drops are accepted on V and R lanes but never on A1', () => {
   for (const t of ['v1', 'v2', 'v3', 'r1']) {
-    assert.equal(acceptsDrop('cue', t), true, `cue must be accepted on ${t}`);
+    assert.equal(
+      acceptsDrop('cue', t),
+      true,
+      `cue must be accepted on ${t}`
+    );
   }
-  assert.equal(acceptsDrop('cue', 'a1'), false, 'a cue must never land on the audio lane');
+
+  assert.equal(
+    acceptsDrop('cue', 'a1'),
+    false,
+    'a cue must never land on the audio lane'
+  );
 });
 
 test('audio drops are accepted only on A1', () => {
   assert.equal(acceptsDrop('audio', 'a1'), true);
+
   for (const t of ['v1', 'v2', 'v3', 'r1']) {
-    assert.equal(acceptsDrop('audio', t), false, `audio must be rejected on ${t}`);
+    assert.equal(
+      acceptsDrop('audio', t),
+      false,
+      `audio must be rejected on ${t}`
+    );
   }
+
   assert.equal(acceptsDrop('audio', null), false);
   assert.equal(acceptsDrop('cue', null), false);
+});
+
+// ---- lane height is a view property, not a constant -------------------------
+//
+// The toolbar can stretch the lanes. If hit-testing kept using the reference
+// ROW_H while drawing used the stretched height, clicks would land on the wrong
+// lane — invisible in a screenshot and broken in a show.
+
+test('a taller lane moves the hit band with it', () => {
+  const tall = {
+    pxPerFrame: 4,
+    scrollFrames: 0,
+    rowH: 50,
+  };
+
+  const clip = {
+    id: 'clip-a',
+    startFrame: 300,
+    durationFrames: 150,
+  };
+
+  const r = audioRect(clip, tall);
+
+  assert.equal(r.y0, RULER_H + AUDIO_LANE * 50);
+  assert.equal(r.y1, RULER_H + (AUDIO_LANE + 1) * 50);
+
+  const midY = (r.y0 + r.y1) / 2;
+
+  const act = onPointerDown(
+    (r.x0 + r.x1) / 2,
+    midY,
+    [clip],
+    [],
+    tall,
+    false,
+    () => 0
+  );
+
+  assert.deepEqual(act, {
+    kind: 'select',
+    id: 'clip-a',
+    additive: false,
+  });
+});
+
+test('the reference height still answers when no rowH is given', () => {
+  const v = {
+    pxPerFrame: 4,
+    scrollFrames: 0,
+  };
+
+  const clip = {
+    id: 'clip-a',
+    startFrame: 300,
+    durationFrames: 150,
+  };
+
+  const r = audioRect(clip, v);
+
+  assert.equal(
+    r.y0,
+    RULER_H + AUDIO_LANE * ROW_H
+  );
+});
+
+test('a click that was on the audio lane at 25px is off it at 50px', () => {
+  const clip = {
+    id: 'clip-a',
+    startFrame: 300,
+    durationFrames: 150,
+  };
+
+  const x = HEADER_W + 320 * 4;
+  const refY = RULER_H + AUDIO_LANE * 25 + 12;
+
+  const short = {
+    pxPerFrame: 4,
+    scrollFrames: 0,
+    rowH: 25,
+  };
+
+  const tall = {
+    pxPerFrame: 4,
+    scrollFrames: 0,
+    rowH: 50,
+  };
+
+  assert.equal(
+    hitAudio(x, refY, [clip], short)?.id,
+    'clip-a'
+  );
+
+  assert.equal(
+    hitAudio(x, refY, [clip], tall),
+    null
+  );
 });

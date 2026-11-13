@@ -31,11 +31,11 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
            border-bottom:1px solid var(--line)}
 .tc{font:600 22px ui-monospace;font-variant-numeric:tabular-nums;color:var(--green);letter-spacing:1px}
 .fsm{font-size:10px;text-transform:uppercase;letter-spacing:1px;color:var(--dim)}
-.transport{display:flex;align-items:center;gap:6px;padding:6px 10px;background:var(--bar2);
-           border-bottom:1px solid var(--line)}
-.transport button{min-width:34px;height:26px;border:1px solid var(--line);background:#1c2128;
-                  color:var(--fg);border-radius:4px;cursor:pointer;font-size:12px}
-.transport button:hover{border-color:var(--blue)}
+.statusline{display:flex;align-items:center;gap:6px;padding:3px 10px;background:var(--bar2);
+            border-bottom:1px solid var(--line);font-size:10px;color:var(--dim)}
+.statusline .who{color:var(--dim);font-size:10px}
+.statusline .who b{color:var(--fg);font-weight:600}
+.statusline .hint{margin-left:0}
 .hint{color:var(--dim);font-size:10px;margin-left:10px}
 .main{flex:1 1 0;display:grid;grid-template-columns:var(--side-l,210px) 7px minmax(0,1fr) 7px var(--side-r,210px);
       grid-template-rows:minmax(0,1fr);min-height:0;overflow:hidden}
@@ -54,7 +54,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .side-l{border-right:1px solid var(--line);background:var(--bg);overflow:auto;padding:5px}
 .side-r{border-left:1px solid var(--line);background:var(--bg);overflow:auto;padding:5px}
 .center{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;overflow:hidden}
-.center > .readouts,.center > .transport,.center > .tltools{flex:0 0 auto}
+.center > .readouts,.center > .statusline{flex:0 0 auto}
 .center > .tlwrap{flex:1 1 0;min-height:80px}
 .center > .inspband{flex:0 1 auto;max-height:55%;min-height:96px}
 .tlwrap{min-width:0;min-height:0;position:relative;overflow:hidden}
@@ -66,7 +66,8 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .tlhud>span{white-space:nowrap}
 .tlhud button{font-size:10px;padding:2px 7px;border:1px solid var(--line);background:#1c2128;
               color:var(--fg);border-radius:3px;cursor:pointer}
-.timeline canvas{flex:1;min-height:0}
+.tl-scroll{flex:1 1 0;min-height:0;overflow:auto;position:relative}
+.timeline canvas{display:block;flex:none}
 
 .inspector h3{margin:12px 0 5px;font-size:10px;letter-spacing:1px;color:var(--dim);font-weight:600}
 .inspector h3:first-child{margin-top:0}
@@ -200,18 +201,6 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .ctxmenu button.danger{color:var(--red)}
 .ctxmenu .sep{height:1px;background:var(--line);margin:4px 2px}
 
-/* ---- reference-style shell ---- */
-.menubar{display:flex;gap:2px;align-items:center;padding:0 8px;height:32px;
-  background:var(--bar);border-bottom:1px solid var(--line);font-size:11px}
-.menubar button{background:transparent;border:0;color:var(--fg);font-size:11px;
-  padding:3px 9px;border-radius:3px;cursor:pointer}
-.menubar button:hover{background:#21262d}
-.chips{display:flex;gap:6px;align-items:center;margin-left:auto}
-.chip{font-size:10px;padding:3px 8px;border:1px solid var(--line);border-radius:3px;
-  background:#0d1117;color:var(--dim);white-space:nowrap}
-.chip b{color:var(--fg)}
-.chip.on{border-color:var(--green);color:var(--green)}
-
 .pane{background:#11161d;border:1px solid var(--line);border-radius:5px;
   padding:6px 8px;margin-bottom:8px}
 .pane h4{margin:0 0 5px;font-size:8px;letter-spacing:1.2px;color:var(--dim);
@@ -250,10 +239,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .pane h4{color:#9aa4af;font-size:9px;letter-spacing:1.2px}
 .readout{background:var(--readout);border-radius:6px}
 .readout .val{font-size:20px}
-.menubar{background:var(--bar);border-bottom:1px solid var(--line)}
-.menubar button{color:#c9d1d9}
 .cuelist li.sel{background:#1f6feb26;border-color:#1f6feb}
-.chip{background:var(--panel2);border-color:var(--line)}
 
 .side-r .k,.side-l .k{overflow:hidden;text-overflow:ellipsis}
 .side-r input,.side-r select{max-width:100%}
@@ -273,45 +259,31 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .kv:last-child{border-bottom:0}
 .kv b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tltools{display:flex;gap:4px;align-items:center;padding:3px 7px;background:var(--bar2);
-  border-bottom:1px solid var(--line);flex:none}
-.tltools button{font-size:10px;padding:3px 8px;border:1px solid var(--line);
-  background:var(--panel2);color:var(--fg);border-radius:3px;cursor:pointer}
-.tltools button:hover{border-color:var(--blue)}
-.tltools .hint{color:var(--dim);font-size:9px}
-
 /* ============ LEFT COLUMN (user's design) ============ */
 /* colours sampled from the design screenshots, not guessed */
 .lc{background:#16151a;padding:0;display:flex;flex-direction:column;overflow:hidden}
-.lc-brand{padding:8px 9px 6px;border-bottom:1px solid #2a2930;background:#121116;flex:none}
-.lc-logo{font-size:14px;font-weight:800;letter-spacing:.4px;color:#fff;line-height:1}
-.lc-logo span{color:#f3921d}
-.lc-tag{font-size:6px;letter-spacing:2px;color:#6c6b70;margin-top:4px;font-weight:700}
-
-.lc-tp{display:flex;gap:4px;padding:6px 7px;border-bottom:1px solid #2a2930;
-  background:#121116;flex:none}
-.lc-tp button{flex:1;height:25px;border:1px solid #3a3942;background:#1b1a21;
-  color:#c9d1d9;border-radius:5px;cursor:pointer;font-size:11px;line-height:1;padding:0}
-.lc-tp button.play{background:#20202a}
-.lc-tp button.stop{background:#2a1517;border-color:#5a2a2c;color:#f24d45}
-.lc-tp button.speed{font-size:9px;font-weight:700}
-
-.lc-tabs{display:flex;gap:3px;padding:5px;flex:none;
+/* Two full-width tabs. Branding and transport live in the top chrome, so the
+   column starts here and the tabs own the whole strip. */
+.lc-tabs{display:flex;gap:5px;padding:7px 6px;flex:none;
   background:linear-gradient(180deg,#241705,#3a2408 60%,#54330b);
   border-bottom:2px solid #fe8020}
-.lc-tabs button{flex:1;height:25px;border:1px solid #6b4410;background:#2c1d09;
-  color:#e6a35a;border-radius:4px;cursor:pointer;font-size:9px;font-weight:700;
-  padding:0 1px;white-space:nowrap}
+.lc-tabs button{flex:1 1 0;display:flex;align-items:center;justify-content:center;gap:7px;
+  height:32px;border:1px solid #6b4410;background:#2c1d09;
+  color:#e6a35a;border-radius:5px;cursor:pointer;font-size:11.5px;font-weight:700;
+  letter-spacing:.3px;padding:0 10px;white-space:nowrap}
+.lc-tabs button:hover{border-color:#a86a18;color:#ffc07a}
 .lc-tabs button.on{background:linear-gradient(180deg,#ffa64d,#ff8a26);
   color:#2a1503;border-color:#ffc07a}
-.lc-tabs button:disabled{opacity:.75;cursor:default;
-  background:#241705;color:#b98a52}
+.lc-tico{font-size:12px;line-height:1}
 
-.lc-tools{display:flex;gap:3px;padding:5px 6px;border-bottom:1px solid #2a2930;
+.lc-tools{display:flex;gap:5px;padding:7px 6px;border-bottom:1px solid #2a2930;
   flex:none;flex-wrap:wrap}
-.lc-tools button{height:21px;border:1px solid #3a3942;background:#1b1a21;color:#c9d1d9;
-  border-radius:4px;cursor:pointer;font-size:8px;padding:0 5px;
+.lc-tools button{height:26px;border:1px solid #3a3942;background:#1b1a21;color:#c9d1d9;
+  border-radius:5px;cursor:pointer;font-size:10px;padding:0 9px;
   white-space:nowrap;flex:0 0 auto}
+.lc-tools button.primary{flex:1 1 auto}
+.lc-tools button[title="tìm cue trong mọi bài"],
+.lc-tools button[title="danh sách cue dùng lại được"]{width:30px;padding:0;font-size:12px}
 .lc-tools button.primary{border-color:#3a5fa8;color:#cee2ff}
 .lc-tools button:hover{border-color:#58a6ff}
 
@@ -507,3 +479,200 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .culist-msg{font-size:8px;color:#8fd0ff;padding:4px 3px 0}
 .culist-note{font-size:7px;color:var(--dim2);padding:5px 3px 0;line-height:1.35;
   border-top:1px solid #1e1d24;margin-top:4px}
+
+/* ================= two-row chrome =================
+   Row 1: brand + menus + project status.
+   Row 2: transport, tool pills, the two zoom sliders, window icons, SAFE.
+   Anything not needed while the show runs lives inside a menu, so a stray
+   click on the toolbar cannot reach it. */
+.topbars{position:relative;z-index:60;flex:0 0 auto;background:#0c0e12;
+         border-bottom:1px solid #23262d}
+.topbars .row1{display:flex;align-items:stretch;background:#14161b;height:52px}
+.topbars .logo{display:flex;align-items:center;justify-content:center;gap:7px;padding:0 18px;
+  margin:6px 10px 6px 6px;border:1px solid #3f4450;border-radius:4px;background:#16181d;
+  min-width:170px;position:relative}
+.topbars .logo::before{content:"";position:absolute;inset:2px;border:1px solid rgba(255,255,255,.045);
+  border-radius:2px;pointer-events:none}
+.topbars .logo span{font:800 15px/1 var(--font-sans,-apple-system,sans-serif);
+  letter-spacing:2.2px;white-space:nowrap}
+.topbars .logo .hs{color:#fff}
+.topbars .logo .ctl{color:#ff9330}
+.topbars .menus{display:flex;align-items:center;gap:1px;padding:0 4px}
+.mwrap{position:relative;align-self:center}
+.mtop{background:none;border:0;color:#d5dae1;font:600 13.5px var(--font-sans,sans-serif);
+  padding:9px 13px;border-radius:3px;cursor:pointer;white-space:nowrap;display:flex;align-items:center}
+.mtop:hover{background:#22252c}
+.mtop.open{background:#2c3038;color:#fff}
+.mtop.tool{color:#7ee0c0}
+.mtop.khac{color:#c9a2ff}
+.mtop .cnt{display:inline-block;margin-left:5px;font-size:9px;font-weight:800;
+  color:#0c0e12;background:#7a8290;border-radius:8px;padding:1px 4px}
+.mtop.tool .cnt{background:#2b6b57;color:#c9ffe9}
+.mtop.khac .cnt{background:#4a3a66;color:#e7d6ff}
+.topbars .grow{flex:1}
+.topbars .row1r{display:flex;align-items:center;gap:8px;padding:0 14px}
+.chip2{display:flex;align-items:center;gap:6px;background:#171a20;border:1px solid #2a2e36;
+  border-radius:3px;padding:5px 10px;font-size:11.5px;color:#c2c9d2;white-space:nowrap;height:30px}
+.chip2 .sq{width:8px;height:8px;border-radius:1px;background:#f0b32e}
+.chip2 .sq.dim{background:#5d6470}
+.chip2.mono{font-family:ui-monospace,monospace;letter-spacing:.4px}
+
+/* menus */
+.drop{position:absolute;top:calc(100% + 4px);left:0;min-width:330px;background:#1b1d23;
+  border:1px solid #3a3b43;border-radius:8px;box-shadow:0 18px 50px rgba(0,0,0,.75);
+  padding:6px;z-index:200;display:none;max-height:74vh;overflow:auto}
+.drop.show{display:block}
+.drop.right{left:auto;right:0}
+.mi{display:flex;align-items:flex-start;gap:9px;width:100%;background:none;border:0;
+  color:#c9d1d9;font:inherit;font-size:13px;text-align:left;padding:7px 10px;
+  border-radius:5px;cursor:pointer}
+.mi:hover:not(:disabled){background:#2a2d34}
+.mi:disabled{opacity:.45;cursor:default}
+.mi .lbl{flex:1;line-height:1.3}
+.mi .sub{display:block;color:#7d8590;font-size:10.5px;margin-top:2px;font-weight:400}
+.msep{height:1px;background:#2f3238;margin:5px 8px}
+.mhead{font-size:9.5px;text-transform:uppercase;letter-spacing:.9px;color:#6b7280;
+  font-weight:800;padding:6px 10px 3px}
+/* the project bar keeps its own layout, but must not repeat the row chrome */
+.drop .projbar{background:none;border:0;flex-direction:column;align-items:stretch;
+  gap:5px;overflow:visible;white-space:normal;padding:2px}
+.drop .projbar button{width:100%;text-align:left;font-size:12.5px;padding:6px 9px}
+.drop .projbar input{width:100%!important}
+.drop .projbar .sep{display:none}
+
+/* row 2 */
+.topbars .row2{display:flex;align-items:center;gap:7px;padding:9px 12px;background:#101318;height:58px}
+.transport2{display:flex;gap:4px;flex:0 0 auto}
+.tb2{width:36px;height:32px;display:flex;align-items:center;justify-content:center;
+  background:#1a1d24;border:1px solid #2c3038;border-radius:3px;color:#cfd6df;
+  font-size:12px;cursor:pointer;flex:0 0 auto;padding:0}
+.tb2:hover{background:#22262e}
+.tb2.stop{background:#e0483f;border-color:#e0483f;color:#fff}
+.tb2.blue{background:#4fb8f5;border-color:#4fb8f5;color:#0a2233}
+.tb2.dark{background:#22262e}
+.pill3{display:flex;align-items:center;gap:6px;height:32px;padding:0 11px;
+  border-radius:3px;font-size:11px;font-weight:700;white-space:nowrap;flex:0 0 auto}
+.pill3.auto{background:#46f0b0;color:#06231a}
+.pill3.off{background:#1a1d24;border:1px solid #2c3038;color:#8b949e}
+.field3{display:flex;align-items:center;gap:7px;height:32px;padding:0 10px;background:#171a20;
+  border:1px solid #2a2e36;border-radius:3px;font-size:11px;color:#9aa2ad;
+  white-space:nowrap;flex:0 0 auto}
+.field3 b{color:#d5dae1;font-family:ui-monospace,monospace;font-weight:500;font-size:11.5px}
+.field3 select{background:none;border:0;color:#d5dae1;font:500 11.5px ui-monospace,monospace;
+  cursor:pointer;outline:none;appearance:none;padding:0 12px 0 0;
+  background-image:linear-gradient(45deg,transparent 50%,#8b949e 50%),
+                   linear-gradient(135deg,#8b949e 50%,transparent 50%);
+  background-position:calc(100% - 5px) 7px,calc(100% - 1px) 7px;
+  background-size:4px 4px,4px 4px;background-repeat:no-repeat}
+.field3 select option{background:#12151b;color:#d5dae1}
+
+/* the two zoom sliders: icon - track + */
+.tvbar{flex:1 1 0;min-width:0;display:flex;align-items:center;gap:4px;height:32px;
+  padding:0 5px;background:#141820;border:1px solid #2a3038;border-radius:4px}
+.tv-ico{width:22px;height:22px;display:flex;align-items:center;justify-content:center;
+  flex:0 0 auto;font-size:13px;line-height:1;user-select:none}
+.tv-ico.h{color:#6cc8f0}
+.tv-ico.v{color:#b39ae8}
+.step2{width:20px;height:22px;display:flex;align-items:center;justify-content:center;
+  flex:0 0 auto;background:#1c2029;border:1px solid #2f3540;border-radius:3px;
+  color:#a9b1bb;font-size:13px;line-height:1;cursor:pointer;padding:0;font-family:inherit}
+.step2:hover{background:#262c36;color:#fff}
+.step2:active{background:#303844}
+.track2{position:relative;flex:1 1 0;min-width:50px;height:18px;background:#0e1116;
+  border:1px solid #2b313a;border-radius:3px;cursor:pointer;touch-action:none}
+.track2 .fill{position:absolute;left:0;top:0;bottom:0;border-radius:2px 0 0 2px;pointer-events:none}
+.track2 .fill.h{background:linear-gradient(90deg,#173a4a,#2b7d9e)}
+.track2 .fill.v{background:linear-gradient(90deg,#2e2840,#5c4a80)}
+.track2 .thumb{position:absolute;top:-2px;width:7px;height:20px;border-radius:2px;
+  transform:translateX(-3.5px);pointer-events:none}
+.track2 .thumb.h{background:#6cc8f0;box-shadow:0 0 6px rgba(108,200,240,.6)}
+.track2 .thumb.v{background:#b39ae8;box-shadow:0 0 6px rgba(179,154,232,.6)}
+.track2 .ticks{position:absolute;inset:0;pointer-events:none;border-radius:2px;
+  background-image:repeating-linear-gradient(90deg,rgba(255,255,255,.06) 0 1px,transparent 1px 10px)}
+.sep2{width:1px;height:18px;background:#2a3038;flex:0 0 auto;margin:0 2px}
+
+.row2r{display:flex;align-items:center;gap:5px;flex:0 0 auto}
+.mini2{display:flex;align-items:center;gap:6px;height:32px;padding:0 10px;background:#171a20;
+  border:1px solid #2a2e36;border-radius:3px;color:#d5dae1;
+  font:700 10px var(--font-sans,sans-serif);letter-spacing:1px;cursor:pointer;flex:0 0 auto}
+.mini2 .sqm{width:12px;height:9px;border:1.5px solid #c2c9d2;border-radius:1px;position:relative}
+.mini2 .sqm::after{content:"";position:absolute;left:2px;top:2px;width:4px;height:3px;background:#c2c9d2}
+.ic2{width:32px;height:32px;display:flex;align-items:center;justify-content:center;
+  background:#171a20;border:1px solid #2a2e36;border-radius:3px;color:#9aa2ad;
+  font-size:12.5px;cursor:pointer;flex:0 0 auto}
+.ic2:hover{background:#20242b}
+.ic2.on{border-color:#3d8fb8;color:#6cc8f0;background:#12202a}
+.mode2{font:800 12px ui-monospace,monospace;letter-spacing:.6px;padding:0 14px;height:32px;
+  border-radius:4px;cursor:pointer;flex:0 0 auto;white-space:nowrap}
+.mode2.safe{border:1px solid #5c4a16;color:#f0b32e;background:#2a2413}
+.mode2.live{border:1px solid #7a2b28;color:#ff6b62;background:#2d1213}
+
+/* the tool panel opened from Công cụ */
+.toolpanel{flex:0 0 auto;background:#0c0e12;border-bottom:1px solid #23262d}
+.toolpanel header{display:flex;align-items:center;gap:10px;padding:10px 14px;
+  background:#14161b;border-bottom:1px solid #23262d}
+.toolpanel h4{margin:0;font-size:12px;letter-spacing:1px;color:#d5dae1;text-transform:uppercase}
+.toolpanel .dot-blue{width:8px;height:8px;border-radius:50%;background:#58a6ff;
+  box-shadow:0 0 7px rgba(88,166,255,.6)}
+.toolpanel .tp-tabs{display:flex;gap:4px;margin-left:6px}
+.toolpanel .tp-tabs button{background:#171a20;border:1px solid #2a2e36;border-radius:3px;
+  color:#8b949e;font:inherit;font-size:11px;padding:5px 12px;cursor:pointer}
+.toolpanel .tp-tabs button.on{background:#1e2a33;border-color:#3d8fb8;color:#79c0ff}
+.toolpanel .tp-x{margin-left:auto;background:#1a1d24;border:1px solid #2c3038;
+  border-radius:3px;color:#8b949e;width:24px;height:22px;font-size:11px;cursor:pointer}
+.toolpanel .tp-body{height:120px;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:6px;color:#4f5663;font-size:11.5px;letter-spacing:.4px;
+  background:repeating-linear-gradient(45deg,transparent,transparent 10px,
+    rgba(255,255,255,.011) 10px,rgba(255,255,255,.011) 20px)}
+.toolpanel .tp-body b{color:#6b7280;font-size:12px;letter-spacing:1px}
+
+/* Row 2 must never let a fixed-width control bully the sliders. The pills and
+   buttons keep their size; the two tracks take every remaining pixel. */
+.topbars .row2 > .pill3,
+.topbars .row2 > .field3,
+.topbars .row2 > .tb2,
+.topbars .row2 > .mini2{flex-shrink:0}
+.topbars .row2 .tvbar{flex:1 1 auto;min-width:260px}
+.topbars .row2 .track2{min-width:70px}
+@media (max-width: 1180px){
+  .topbars .row2 > .field3{display:none}
+}
+
+/* The rate select inside a status chip: invisible box, visible value. */
+.chip2 select{background:none;border:0;color:#d5dae1;font:500 11.5px ui-monospace,monospace;
+  cursor:pointer;outline:none;padding:0 12px 0 0;appearance:none;
+  background-image:linear-gradient(45deg,transparent 50%,#8b949e 50%),
+                   linear-gradient(135deg,#8b949e 50%,transparent 50%);
+  background-position:calc(100% - 5px) 7px,calc(100% - 1px) 7px;
+  background-size:4px 4px,4px 4px;background-repeat:no-repeat}
+.chip2 select option{background:#12151b;color:#d5dae1}
+
+/* Row 1 must give way before the mode switch does: losing SAFE/LIVE off the
+   edge of the window would hide the one control that decides whether real
+   output leaves the machine. */
+.topbars .menus{min-width:0;flex-shrink:0;flex-wrap:nowrap}
+.topbars .row1r{min-width:0;overflow:hidden;flex-shrink:1;padding-right:10px}
+.topbars .row1r > *{flex-shrink:0}
+.topbars .row1r > .chip2:first-child{flex-shrink:1;min-width:0}
+.topbars .row1r > .chip2:first-child{max-width:132px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;display:block;line-height:18px}
+.topbars .row1r > .mode2{flex-shrink:0;margin-left:2px}
+
+/* Rate chip: the caret sits between the value and the unit, so give the select
+   only as much room as the number needs. */
+.chip2 .rate-sel{max-width:74px;padding-right:14px}
+.chip2 .unit{color:#8b949e;font-size:10px;letter-spacing:.5px}
+
+/* The project name is the only chip allowed to shrink; everything else is a
+   fixed readout. It never shrinks below a readable stub. */
+.topbars .row1r > .chip2:first-child{min-width:86px;max-width:190px}
+.topbars .row1r{flex-shrink:0}
+.topbars .menus{flex-wrap:nowrap}
+.topbars .mtop{padding:9px 10px}
+.topbars .mtop .cnt{margin-left:3px}
+
+/* The project chip is the document identity: it truncates, never wraps, and the
+   asterisk is the only unsaved marker on screen. */
+.topbars .row1r > .chip2.proj-chip{min-width:96px;max-width:200px;overflow:hidden}
+.chip2.proj-chip .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip2 .dirty{color:#f0b32e;font-weight:800;line-height:1}
