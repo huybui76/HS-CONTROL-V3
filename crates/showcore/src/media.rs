@@ -344,6 +344,7 @@ mod relink_tests {
     //! Relinking must change only the file behind a media id.
     //!
     //! Everything that refers to the id — every audio appearance, with its
+    //! position and trim — has to survive untouched. This is the model-level
     //! half of that promise; the command layer only rewrites the library entry.
     use super::*;
     use crate::model::project::Project;
