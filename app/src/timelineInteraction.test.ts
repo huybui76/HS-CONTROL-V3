@@ -134,3 +134,36 @@ test('a cue on another lane is not hit', () => {
   const act = onPointerDown(HEADER_W + 60, otherLaneY, [], [cue], v, false, () => 0);
   assert.deepEqual(act, { kind: 'clear' });
 });
+
+// ---- lane height is a view property, not a constant -------------------------
+//
+// The toolbar can stretch the lanes. If hit-testing kept using the reference
+// ROW_H while drawing used the stretched height, clicks would land on the wrong
+// lane — invisible in a screenshot and broken in a show.
+test('a taller lane moves the hit band with it', () => {
+  const tall = { pxPerFrame: 4, scrollFrames: 0, rowH: 50 };
+  const clip = { id: 'clip-a', startFrame: 300, durationFrames: 150 };
+  const r = audioRect(clip, tall);
+  assert.equal(r.y0, RULER_H + AUDIO_LANE * 50);
+  assert.equal(r.y1, RULER_H + (AUDIO_LANE + 1) * 50);
+  const midY = (r.y0 + r.y1) / 2;
+  const act = onPointerDown((r.x0 + r.x1) / 2, midY, [clip], [], tall, false, () => 0);
+  assert.deepEqual(act, { kind: 'select', id: 'clip-a', additive: false });
+});
+
+test('the reference height still answers when no rowH is given', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const clip = { id: 'clip-a', startFrame: 300, durationFrames: 150 };
+  const r = audioRect(clip, v);
+  assert.equal(r.y0, RULER_H + AUDIO_LANE * ROW_H);
+});
+
+test('a click that was on the audio lane at 25px is off it at 50px', () => {
+  const clip = { id: 'clip-a', startFrame: 300, durationFrames: 150 };
+  const x = HEADER_W + 320 * 4;
+  const refY = RULER_H + AUDIO_LANE * 25 + 12;
+  const short = { pxPerFrame: 4, scrollFrames: 0, rowH: 25 };
+  const tall = { pxPerFrame: 4, scrollFrames: 0, rowH: 50 };
+  assert.equal(hitAudio(x, refY, [clip], short)?.id, 'clip-a');
+  assert.equal(hitAudio(x, refY, [clip], tall), null);
+});

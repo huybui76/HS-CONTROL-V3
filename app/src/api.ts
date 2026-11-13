@@ -101,7 +101,7 @@ export interface Snapshot {
   }[];
 }
 
-const isTauri = typeof (window as any).__TAURI_INTERNALS__ !== 'undefined';
+const isTauri = typeof (globalThis as any).__TAURI_INTERNALS__ !== 'undefined';
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauri) throw new Error('not-running-in-tauri');

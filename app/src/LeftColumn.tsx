@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react';
-import { api, type Cue, type Snapshot } from './api';
+import type { Cue, Snapshot } from './api';
 import MediaLibrary from './MediaLibrary';
 import { SONG_COLORS } from './uiFormat';
 
-// The left column, modelled on the user's own design: a branding block, a compact
-// transport, a gold tab bar, then either the "Bài" (song) view or the "Nhạc" view.
+// The left column: a gold tab bar, then either the "Bài" (song) view or the
+// "Nhạc" view. Branding and transport live in the top chrome (MenuBar), so the
+// whole column below the tabs belongs to the lists.
 
 export type LeftView = 'bai' | 'nhac';
 
@@ -31,7 +32,6 @@ interface Props {
   onView: (v: LeftView) => void;
   selected: Set<string>;
   onSelect: (s: Set<string>) => void;
-  onSeek: (f: number) => void;
   onAddCue: (folderId?: string) => void;
   onAddFolder: () => void;
   onCopy: () => void;
@@ -54,7 +54,7 @@ interface Props {
 }
 
 export default function LeftColumn({
-  snap, fps, view, onView, selected, onSelect, onSeek,
+  snap, fps, view, onView, selected, onSelect,
   onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio,
   onSelectSong, onSetSongColor, onDeleteSong, onCopyCueToSong, onPlaceCue,
   onOpenCueLists, cueListsOpen = false,
@@ -101,28 +101,17 @@ export default function LeftColumn({
 
   return (
     <aside className="side-l lc">
-      <div className="lc-brand">
-        <div className="lc-logo">HS <span>TIMECODE</span></div>
-        <div className="lc-tag">HUY SHOW CONTROL</div>
-      </div>
-
-      {/* Play and Pause are separate buttons by request; Pause acts on whatever is
-          actually playing, Play on the song being edited. */}
-      <div className="lc-tp">
-        <button onClick={() => onSeek(0)} title="về đầu">⏮</button>
-        <button className="play" onClick={() => void api.play()} title="phát bài đang chọn">▶</button>
-        <button className="pause" onClick={() => void api.pause()} title="tạm dừng bài đang phát">❚❚</button>
-        <button className="stop" onClick={() => void api.stop()} title="dừng">■</button>
-        <button className="speed" data-testid="lc-rate" title="tốc độ phát">1×</button>
-      </div>
-
+      {/* Only the two real views: the column has no duplicate logo or transport
+          row any more, and no placeholder Save/Open buttons. */}
       <div className="lc-tabs" data-testid="lc-tabs">
         <button className={view === 'bai' ? 'on' : ''} data-testid="tab-bai"
-                onClick={() => onView('bai')}>Bài</button>
+                onClick={() => onView('bai')}>
+          <span className="lc-tico">🎬</span>Bài
+        </button>
         <button className={view === 'nhac' ? 'on' : ''} data-testid="tab-nhac"
-                onClick={() => onView('nhac')}>Nhạc</button>
-        <button disabled title="chưa dùng">Lưu</button>
-        <button disabled title="chưa dùng">Mở</button>
+                onClick={() => onView('nhac')}>
+          <span className="lc-tico">🎵</span>Nhạc
+        </button>
       </div>
 
       {view === 'bai' ? (

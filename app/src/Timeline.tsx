@@ -16,6 +16,7 @@ import {
 
 const HEADER_W = TW_HEADER_W;
 const RULER_H = TW_RULER_H;
+/** Default lane height. The toolbar can stretch it at runtime. */
 const ROW_H = TW_ROW_H;
 
 interface Props {
@@ -32,6 +33,11 @@ interface Props {
   onSelect: (s: Set<string>) => void;
   onSeek: (frame: number) => void;
   clipboardCount?: number;
+  /** Controlled horizontal zoom, in pixels per frame. */
+  pxPerFrame?: number;
+  onPxPerFrame?: (v: number) => void;
+  /** Controlled lane height in px. */
+  rowHeight?: number;
   onTrim?: (id: string, edge: 'left' | 'right', frame: number) => void;
   onContextAction?: (action: 'copy' | 'paste' | 'cut' | 'duplicate' | 'delete') => void;
   /** Create a cue and place it at the clicked frame and lane. */
@@ -41,11 +47,15 @@ interface Props {
 
 export default function Timeline({
   cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, selected, onSelect, onSeek,
-  clipboardCount = 0, onTrim, onContextAction, onAddCueAt, onMoveInstance,
+  clipboardCount = 0, pxPerFrame: pxProp, onPxPerFrame, rowHeight: rowProp, onTrim,
+  onContextAction, onAddCueAt, onMoveInstance,
 }: Props) {
   const cv = useRef<HTMLCanvasElement | null>(null);
-  const [pxPerFrame, setPxPerFrame] = useState(4);
+  const [pxLocal, setPxLocal] = useState(4);
   const [scrollFrames, setScrollFrames] = useState(0);
+  const pxPerFrame = pxProp ?? pxLocal;
+  const setPxPerFrame = onPxPerFrame ?? setPxLocal;
+  const rowH = rowProp && rowProp > 0 ? rowProp : ROW_H;
   const [size, setSize] = useState({ w: 800, h: 300 });
   const drag = useRef<{ id: string; startX: number; startFrame: number; track: string } | null>(null);
   const trim = useRef<{ id: string; edge: 'left' | 'right' } | null>(null);
@@ -117,11 +127,11 @@ export default function Timeline({
     ctx.stroke();
 
     TRACKS.forEach((t, i) => {
-      const y = RULER_H + i * ROW_H;
+      const y = RULER_H + i * rowH;
       ctx.fillStyle = i % 2 ? '#0f141b' : '#11161d';
-      ctx.fillRect(0, y, size.w, ROW_H);
+      ctx.fillRect(0, y, size.w, rowH);
       ctx.strokeStyle = '#21262d';
-      ctx.beginPath(); ctx.moveTo(0, Math.round(y + ROW_H) + 0.5); ctx.lineTo(size.w, Math.round(y + ROW_H) + 0.5); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, Math.round(y + rowH) + 0.5); ctx.lineTo(size.w, Math.round(y + rowH) + 0.5); ctx.stroke();
     });
 
     // cue appearances
@@ -130,7 +140,7 @@ export default function Timeline({
       const cue = cueById.get(inst.cue_id);
       if (!cue) continue;
       const lane = laneIndexOf(inst.track);
-      const y = RULER_H + lane * ROW_H;
+      const y = RULER_H + lane * rowH;
       const x = xOf(inst.start_frame);
       const w = Math.max(3, inst.duration_frames * pxPerFrame);
       if (x + w < HEADER_W || x > size.w) continue;
@@ -138,36 +148,36 @@ export default function Timeline({
       const colour = !inst.enabled ? '#3a4048' : (cue.color || '#4aa3e0');
       ctx.globalAlpha = 0.92;
       ctx.fillStyle = colour;
-      ctx.fillRect(x, y + 3, w, ROW_H - 6);
+      ctx.fillRect(x, y + 3, w, rowH - 6);
       ctx.globalAlpha = 1;
-      if (isSel) { ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.strokeRect(x + 1, y + 4, Math.max(1, w - 2), ROW_H - 8); ctx.lineWidth = 1; }
+      if (isSel) { ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.strokeRect(x + 1, y + 4, Math.max(1, w - 2), rowH - 8); ctx.lineWidth = 1; }
       ctx.save();
-      ctx.beginPath(); ctx.rect(x + 2, y + 2, Math.max(0, w - 4), ROW_H - 4); ctx.clip();
+      ctx.beginPath(); ctx.rect(x + 2, y + 2, Math.max(0, w - 4), rowH - 4); ctx.clip();
       ctx.fillStyle = '#08121c';
       ctx.font = '10px -apple-system';
-      ctx.fillText(cue.name, x + 5, y + ROW_H / 2 + 3);
+      ctx.fillText(cue.name, x + 5, y + rowH / 2 + 3);
       ctx.restore();
       if (inst.mode !== 'trigger') {
         ctx.fillStyle = inst.mode === 'hold' ? '#d29922' : '#58a6ff';
-        ctx.fillRect(x, y + 2, 3, ROW_H - 4);
+        ctx.fillRect(x, y + 2, 3, rowH - 4);
       }
     }
 
     // audio appearances
     for (const a of clips) {
       const lane = laneIndexOf('a1');
-      const y = RULER_H + lane * ROW_H;
+      const y = RULER_H + lane * rowH;
       const x0 = xOf(a.start_frame);
       const wpx = a.duration_frames * pxPerFrame;
       if (x0 + wpx < HEADER_W || x0 > size.w) continue;
-      const cy = y + ROW_H / 2;
-      const half = (ROW_H - 8) / 2;
+      const cy = y + rowH / 2;
+      const half = (rowH - 8) / 2;
       const visX = Math.max(x0, HEADER_W);
       const visW = Math.min(x0 + wpx, size.w) - visX;
       if (visW <= 0) continue;
       const isSel = selected.has(a.id);
       ctx.fillStyle = isSel ? 'rgba(88,166,255,.28)' : 'rgba(70,240,176,.14)';
-      ctx.fillRect(x0, y + 3, wpx, ROW_H - 6);
+      ctx.fillRect(x0, y + 3, wpx, rowH - 6);
       ctx.strokeStyle = 'rgba(140,220,255,.85)';
       ctx.beginPath();
       // Real reduced peaks when the file has been analysed; a symmetric envelope
@@ -190,8 +200,8 @@ export default function Timeline({
       ctx.stroke();
       if (isSel) {
         ctx.fillStyle = 'rgba(88,166,255,.95)';
-        ctx.fillRect(x0, y + 3, 2, ROW_H - 6);
-        ctx.fillRect(x0 + wpx - 2, y + 3, 2, ROW_H - 6);
+        ctx.fillRect(x0, y + 3, 2, rowH - 6);
+        ctx.fillRect(x0 + wpx - 2, y + 3, 2, rowH - 6);
       }
       ctx.fillStyle = '#8b949e';
       ctx.font = '9px -apple-system';
@@ -203,7 +213,7 @@ export default function Timeline({
     ctx.strokeStyle = '#30363d';
     ctx.beginPath(); ctx.moveTo(HEADER_W + 0.5, 0); ctx.lineTo(HEADER_W + 0.5, size.h); ctx.stroke();
     TRACKS.forEach((t, i) => {
-      const ly = RULER_H + i * ROW_H + ROW_H / 2 + 4;
+      const ly = RULER_H + i * rowH + rowH / 2 + 4;
       ctx.fillStyle = t.kind === 'audio' ? '#8b949e' : t.kind === 'record' ? '#c08bff' : '#7d8590';
       ctx.font = '10px ui-monospace';
       ctx.fillText(t.label, 18, ly);
@@ -219,7 +229,7 @@ export default function Timeline({
       ctx.beginPath(); ctx.moveTo(px - 4, 0); ctx.lineTo(px + 4, 0); ctx.lineTo(px, 6); ctx.closePath(); ctx.fill();
     }
     setDrawMs(performance.now() - t0);
-  }, [size, scrollFrames, pxPerFrame, frame, selected, fps, xOf, ordered, cueById, clips, peaks, isPlayingSong]);
+  }, [size, scrollFrames, pxPerFrame, rowH, frame, selected, fps, xOf, ordered, cueById, clips, peaks, isPlayingSong]);
 
   useEffect(() => { draw(); }, [draw]);
 
@@ -243,25 +253,33 @@ export default function Timeline({
   }, [frame, pxPerFrame, size.w, scrollFrames]);
 
   const laneOfY = (y: number) => {
-    const lane = Math.floor((y - RULER_H) / ROW_H);
+    const lane = Math.floor((y - RULER_H) / rowH);
     return lane >= 0 && lane < TRACKS.length ? lane : -1;
   };
 
   return (
     <div className="timeline">
       <div className="tlhud" data-canvas-w={size.w} data-canvas-h={size.h}
-           data-audio={clips.length} data-zoom={pxPerFrame} data-scroll={scrollFrames}>
+           data-audio={clips.length} data-zoom={pxPerFrame} data-scroll={scrollFrames}
+           data-rowh={rowH}>
         <span>{instances.length} lần · {cues.length} cue</span>
         <span data-testid="fps">{fps.toFixed(2)} fps</span>
         <span>{pxPerFrame.toFixed(2)} px/f</span>
+        <span>{rowH} px/row</span>
         <span>{selected.size} selected</span>
-        <button onClick={() => setPxPerFrame((p) => Math.min(200, p * 1.4))}>zoom +</button>
-        <button onClick={() => setPxPerFrame((p) => Math.max(0.2, p / 1.4))}>zoom −</button>
       </div>
+      <div className="tl-scroll">
       <canvas
         ref={cv}
         data-testid="timeline-canvas"
-        style={{ width: '100%', height: '100%', display: 'block', cursor: drag.current ? 'grabbing' : 'default' }}
+        /* The canvas is as tall as the lanes it draws. When the operator
+           stretches the lanes past the panel, the wrapper scrolls instead of
+           silently clipping the last track. */
+        style={{
+          width: '100%', display: 'block',
+          height: `max(100%, ${RULER_H + TRACKS.length * rowH}px)`,
+          cursor: drag.current ? 'grabbing' : 'default',
+        }}
         onWheel={(e) => {
           if (e.metaKey || e.ctrlKey) {
             const fAt = fOf(e.nativeEvent.offsetX);
@@ -293,7 +311,7 @@ export default function Timeline({
           setMenu(null);
           if (e.button !== 0) return;
           const x = e.nativeEvent.offsetX, y = e.nativeEvent.offsetY;
-          const v = { pxPerFrame, scrollFrames };
+          const v = { pxPerFrame, scrollFrames, rowH };
           const act = twPointerDown(
             x, y, audioGeoms,
             instances.map((i) => ({ id: i.id, trigger_frame: i.start_frame, duration_frames: i.duration_frames, track: i.track })),
@@ -324,7 +342,7 @@ export default function Timeline({
         }}
         onPointerMove={(e) => {
           if (e.button !== 0 && e.buttons !== 1) return;
-          const v = { pxPerFrame, scrollFrames };
+          const v = { pxPerFrame, scrollFrames, rowH };
           const t = trim.current;
           if (t && onTrim) {
             onTrim(t.id, t.edge, twTrimFrame(e.nativeEvent.offsetX, v));
@@ -345,6 +363,7 @@ export default function Timeline({
         }}
         onPointerUp={() => { drag.current = null; trim.current = null; }}
       />
+      </div>
 
       {menu && (
         <div className="ctxmenu" style={{ left: menu.x + 8, top: menu.y + 8 }}

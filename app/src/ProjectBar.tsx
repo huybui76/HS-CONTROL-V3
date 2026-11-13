@@ -10,7 +10,6 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
   const [recover, setRecover] = useState(false);
   const [rates, setRates] = useState<RateOption[]>([]);
   const [rateErr, setRateErr] = useState('');
-  const [hist, setHist] = useState({ undo: false, redo: false, depth: 0 });
   const [debugPath, setDebugPath] = useState('');
   // A promise-backed modal. window.confirm() does not block inside a Tauri
   // webview (it resolves immediately), which made the quit guard auto-confirm.
@@ -27,7 +26,6 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
       setSt(await api.projectStatus());
       setRecover(await api.recoveryAvailable());
       if (rates.length === 0) setRates(await api.availableRates());
-      setHist(await api.canUndo());
     } catch { /* core not ready */ }
   }, []);
 
@@ -125,13 +123,18 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
 
   return (
     <div className="projbar" data-testid="project-bar">
-      <button onClick={doNew} data-testid="proj-new">New</button>
-      <button onClick={doOpen} data-testid="proj-open">Open…</button>
-      <button onClick={() => doSave(false)} data-testid="proj-save">Save</button>
-      <span className="sep" />
+      <button onClick={doNew} data-testid="proj-new">File mới</button>
+      <button onClick={doOpen} data-testid="proj-open">Mở file…</button>
+      <button onClick={() => doSave(false)} data-testid="proj-save">Lưu</button>
+      <button onClick={() => doSave(true)} data-testid="proj-saveas">Lưu thành…</button>
+      {recover && (
+        <button className="recover" onClick={doRecover} data-testid="proj-recover"
+                title="bản autosave mới hơn file đã lưu">Khôi phục autosave</button>
+      )}
+      <div className="msep" />
+      <div className="mhead">Kiểm thử</div>
       <input data-testid="debug-path" placeholder="/path/to.showproj"
-             value={debugPath} onChange={(e) => setDebugPath(e.target.value)}
-             style={{ width: 210, fontSize: 11 }} />
+             value={debugPath} onChange={(e) => setDebugPath(e.target.value)} />
       <button data-testid="debug-save" title="save to the path above (test affordance)"
               onClick={async () => {
                 if (!debugPath || !api.isTauri) return;
@@ -164,31 +167,6 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
                 const p = await api.autosaveNow();
                 setMsg(p ? `autosaved ${p.split('/').pop()}` : 'save the project first');
               }}>Autosave</button>
-      <button data-testid="mini-toggle" title="open the mini show-control window"
-              onClick={async () => { if (api.isTauri) await api.miniToggle(true); }}>MINI</button>
-      <button data-testid="undo" disabled={!hist.undo}
-              title={`Undo (${hist.depth})`}
-              onClick={async () => { if (api.isTauri) { await api.undo(); onChanged(); await refresh(); } }}>↶</button>
-      <button data-testid="redo" disabled={!hist.redo}
-              title="Redo"
-              onClick={async () => { if (api.isTauri) { await api.redo(); onChanged(); await refresh(); } }}>↷</button>
-      <button onClick={() => doSave(true)} data-testid="proj-saveas">Save As…</button>
-      <span className="pname" data-testid="proj-name">
-        {st?.package ? st.package.split('/').pop() : 'Untitled'}
-      </span>
-      {st?.dirty && <span className="dirty" data-testid="proj-dirty" title="unsaved changes">●</span>}
-      {recover && (
-        <button className="recover" onClick={doRecover} data-testid="proj-recover"
-                title="an autosave is newer than the saved file">Recover</button>
-      )}
-      <span className="sep" />
-      <label className="rate">RATE</label>
-      <select data-testid="rate-select" value={st?.rate ?? ''}
-              onChange={(e) => changeRate(e.target.value)}>
-        {rates.map((r) => (
-          <option key={r.label} value={r.label}>{r.label}</option>
-        ))}
-      </select>
       {st?.drop_frame && <span className="df" data-testid="df-on" title="drop-frame">DF</span>}
       {rateErr && <span className="perr" data-testid="rate-err">{rateErr}</span>}
       {msg && <span className="pmsg" data-testid="proj-msg">{msg}</span>}
