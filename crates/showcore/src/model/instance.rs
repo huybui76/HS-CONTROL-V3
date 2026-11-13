@@ -77,14 +77,27 @@ impl CueInstance {
     }
 }
 
-/// True for the lanes that accept cue instances. A1 is audio-only.
-pub fn is_cue_lane(track: &str) -> bool {
-    matches!(track.to_ascii_lowercase().as_str(), "v1" | "v2" | "v3" | "r1")
+/// Whether a lane id is `<letter><digits>` with the given kind letter.
+///
+/// Lanes are created at runtime by the +V / +A / +R buttons, so the predicates
+/// cannot enumerate fixed ids like `v1`: they classify by kind instead.
+fn is_lane_of(track: &str, kinds: &[char]) -> bool {
+    let t = track.trim();
+    let mut chars = t.chars();
+    let Some(kind) = chars.next() else { return false };
+    if !kinds.contains(&kind.to_ascii_lowercase()) { return false; }
+    let rest: String = chars.collect();
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
 }
 
-/// True for the lane that accepts audio clips.
+/// True for the lanes that accept cue instances: V* and R*. A* is audio-only.
+pub fn is_cue_lane(track: &str) -> bool {
+    is_lane_of(track, &['v', 'r'])
+}
+
+/// True for the lanes that accept audio clips: A* only.
 pub fn is_audio_lane(track: &str) -> bool {
-    track.eq_ignore_ascii_case("a1")
+    is_lane_of(track, &['a'])
 }
 
 #[cfg(test)]
@@ -159,12 +172,22 @@ mod tests {
 
     #[test]
     fn cue_lanes_and_audio_lanes_are_disjoint() {
-        for t in ["v1", "v2", "v3", "r1", "V2", "R1"] {
+        for t in ["v1", "v2", "v3", "r1", "V2", "R1", "v4", "r2", "V12"] {
             assert!(is_cue_lane(t), "{t} accepts cues");
             assert!(!is_audio_lane(t), "{t} rejects audio");
         }
-        assert!(is_audio_lane("a1"));
-        assert!(!is_cue_lane("a1"), "A1 must never accept a cue instance");
+        for t in ["a1", "a2", "A9"] {
+            assert!(is_audio_lane(t), "{t} accepts audio");
+            assert!(!is_cue_lane(t), "{t} must never accept a cue instance");
+        }
+    }
+
+    #[test]
+    fn arbitrary_ids_are_not_lanes() {
+        for t in ["", "v", "a", "vv1", "1v", "layer-1", "v1x"] {
+            assert!(!is_cue_lane(t), "{t:?} must not be treated as a cue lane");
+            assert!(!is_audio_lane(t), "{t:?} must not be treated as an audio lane");
+        }
     }
 
     #[test]

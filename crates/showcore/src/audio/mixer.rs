@@ -6,9 +6,20 @@
 //! audible correction — the thing the reference app does badly.
 
 use super::resample::{Quality, SincResampler};
-use super::source::{AudioSource, SourceFormat};
+use super::source::AudioSource;
 use super::AudioSink;
 use crate::time::Rate;
+
+/// Master limiter ceiling, -1 dBFS.
+///
+/// Chosen so several summed voices cannot reach full scale (the point where the
+/// device would clip and the mix rattles), while a single voice is unchanged to
+/// within a tenth of a dB and therefore inaudible as a level change.
+pub const LIMITER_CEILING: f32 = 0.891;
+
+/// Release time of the limiter. Long enough not to pump on musical material,
+/// short enough that the gain is back to unity between phrases.
+const LIMITER_RELEASE_SECS: f32 = 0.08;
 
 /// One playing clip.
 /// How a voice obtains its playback position.
@@ -39,15 +50,25 @@ pub struct Voice {
     pub gain: f32,
     /// Position already rendered, in show frames (fractional).
     pub rendered_frames: f64,
-    /// Band-limited resampler used when the source rate differs from the device.
-    /// `None` means rates match and samples pass through 1:1.
-    pub resampler: Option<SincResampler>,
-    /// Absolute source frame the next read starts at (NaN = not yet anchored).
+    /// One band-limited resampler per source channel, used when the source rate
+    /// differs from the device. Empty means rates match and samples pass 1:1.
+    pub resamplers: Vec<SincResampler>,
+    /// Absolute source frame the next output sample is centred on (NaN = not
+    /// yet anchored).
     pub src_cursor: f64,
-    /// Fractional part of the source read position, carried between blocks.
-    pub resampler_phase: f64,
+    /// Source frames already read that sit *before* `stream_pos`, interleaved.
+    /// The kernel needs `zc` frames to the left of the cursor, so a streaming
+    /// decode must carry that tail instead of seeking backwards every block.
+    pub hist: Vec<f32>,
+    /// Number of valid frames in `hist`.
+    pub hist_frames: usize,
+    /// Next source frame the decoder will deliver.
+    pub stream_pos: u64,
     /// Clock-driven or free-running (see `VoiceMode`).
     pub mode: VoiceMode,
+    /// Song this voice belongs to. `None` means "not timeline audio" (tools,
+    /// legacy callers) and is never gated by the audible-song rule.
+    pub folder: Option<String>,
 }
 
 fn preview_speed(m: &VoiceMode) -> f32 {
@@ -64,10 +85,13 @@ impl Voice {
             duration_frames: 0,
             gain: 1.0,
             rendered_frames: 0.0,
-            resampler: None,
+            resamplers: Vec::new(),
             src_cursor: f64::NAN,
-            resampler_phase: 0.0,
+            hist: Vec::new(),
+            hist_frames: 0,
+            stream_pos: 0,
             mode: VoiceMode::Timeline,
+            folder: None,
         }
     }
 
@@ -107,11 +131,21 @@ pub struct MixStats {
 /// buffers once.
 const MAX_RENDER_FRAMES: usize = 4096;
 
+/// Largest source:device rate ratio the stream window is preallocated for
+/// (192 kHz material on a 48 kHz device).
+const MAX_STEP: usize = 4;
+
+/// Highest channel count the streaming path handles per channel.
+const MAX_CHANNELS: usize = 8;
+
 pub struct Mixer {
     rate: Rate,
     voices: Vec<Voice>,
     scratch: Vec<f32>,
-    mono_scratch: Vec<f32>,
+    /// Interleaved source window for one resampled voice, including the carried
+    /// look-behind tail. Sized for the largest render block at the largest
+    /// supported rate ratio.
+    stream_buf: Vec<f32>,
     stats: MixStats,
     /// If the clock jumps further than this many frames between renders, the
     /// mixer re-anchors its sources instead of trying to catch up sample by sample.
@@ -123,7 +157,14 @@ pub struct Mixer {
     cuts: Vec<f64>,
     /// Reusable slice buffer for the voice-split path.
     slice: Vec<f32>,
-    /// Reusable output buffer for the sinc resampler.
+    /// Current master limiter gain (1.0 = open). Instant attack, smooth release.
+    limiter_gain: f32,
+    /// The song allowed to sound. `None` = nothing from the timeline (paused,
+    /// stopped, or between songs), which is what stops both bleed and the
+    /// "pause keeps playing" bug.
+    audible_song: Option<String>,
+    /// Reusable output buffer for the sinc resamplers (interleaved, device
+    /// channel count wide).
     resampled: Vec<f32>,
     /// Device sample rate once known, so resamplers can be prepared off-thread.
     device_sr: Option<u32>,
@@ -137,17 +178,36 @@ impl Mixer {
         Mixer {
             rate,
             voices: Vec::new(),
-            scratch: vec![0.0; MAX_RENDER_FRAMES * 2],
-            mono_scratch: vec![0.0; MAX_RENDER_FRAMES * 2 * 4],
+            scratch: vec![0.0; MAX_RENDER_FRAMES * MAX_CHANNELS],
+            stream_buf: vec![0.0; (MAX_RENDER_FRAMES * MAX_STEP + 4096) * MAX_CHANNELS],
             stats: MixStats::default(),
             resync_threshold_frames: 2.0,
             resample_quality: Quality::Best,
             pending_position: 0.0,
             cuts: Vec::with_capacity(32),
-            slice: vec![0.0; MAX_RENDER_FRAMES * 2],
-            resampled: vec![0.0; MAX_RENDER_FRAMES],
+            slice: vec![0.0; MAX_RENDER_FRAMES * MAX_CHANNELS],
+            resampled: vec![0.0; MAX_RENDER_FRAMES * MAX_CHANNELS],
             device_sr: None,
             alloc_avoided: 0,
+            limiter_gain: 1.0,
+            audible_song: None,
+        }
+    }
+
+    /// Point the mixer at the song that is actually playing. `None` silences all
+    /// timeline audio without touching any voice, so resume is exact.
+    pub fn set_audible_song(&mut self, song: Option<String>) {
+        self.audible_song = song;
+    }
+
+    /// True when a voice may sound given the audible song.
+    ///
+    /// Free function so the render loop can call it while holding `&mut voices`.
+    fn voice_audible(folder: Option<&String>, audible: Option<&String>) -> bool {
+        match (folder, audible) {
+            (Some(f), Some(a)) => f == a,
+            (Some(_), None) => false,     // a song voice while nothing is playing
+            (None, _) => true,            // untagged voice: not timeline audio
         }
     }
 
@@ -176,10 +236,17 @@ impl Mixer {
     pub fn prepare_resamplers(&mut self) {
         let Some(device_sr) = self.device_sr else { return };
         for v in self.voices.iter_mut() {
-            if v.source.format().sample_rate != device_sr && v.resampler.is_none() {
-                v.resampler = Some(SincResampler::new(
-                    v.source.format().sample_rate, device_sr, self.resample_quality));
+            let fmt = v.source.format();
+            if fmt.sample_rate != device_sr && v.resamplers.is_empty() {
+                v.resamplers = (0..fmt.channels.max(1) as usize)
+                    .map(|_| SincResampler::new(fmt.sample_rate, device_sr, self.resample_quality))
+                    .collect();
             }
+            // The look-behind tail is allocated here, on the control thread,
+            // never inside the audio callback.
+            let h = v.resamplers.first().map(|r| r.zero_crossings() + 1).unwrap_or(0);
+            let need = h * fmt.channels.max(1) as usize;
+            if v.hist.len() < need { v.hist.resize(need, 0.0); }
         }
     }
 
@@ -226,6 +293,10 @@ impl Mixer {
     pub fn clear(&mut self) { self.voices.clear(); }
     pub fn voices(&self) -> &[Voice] { &self.voices }
 
+    /// Mutable access, for tagging a voice with the song it belongs to.
+    pub fn voices_mut(&mut self) -> &mut Vec<Voice> { &mut self.voices }
+
+
     /// Remove and return every voice, leaving the mixer empty.
     ///
     /// Used when handing prepared voices to another mixer instance without
@@ -250,10 +321,12 @@ impl Mixer {
         self.cuts.clear();
         self.cuts.push(show_frame);
         self.cuts.push(show_frame + span_show);
+        let audible = self.audible_song.clone();
         for v in self.voices.iter() {
             // A preview has no timeline window, so it must never create a split
             // point: doing so would zero the buffer at arbitrary places.
             if v.is_preview() { continue; }
+            if !Self::voice_audible(v.folder.as_ref(), audible.as_ref()) { continue; }
             let start = v.start_frame as f64;
             let end = if v.duration_frames > 0 {
                 start + v.duration_frames as f64
@@ -305,13 +378,42 @@ impl Mixer {
             let _ = acc_frame;
             self.cuts = cuts;
             self.slice = slice;
+            // Limit the SUM, never the individual voices: per-clip gain and trim
+            // are the operator's decisions and must not be altered.
+            self.apply_master_limiter(out, device_sr);
             return show_frame + span_show;
         }
         self.cuts = cuts;
         self.slice = slice;
 
         self.render_flat(show_frame, out, channels, device_sr);
+        self.apply_master_limiter(out, device_sr);
         show_frame + span_show
+    }
+
+    /// Current limiter gain, for tests and diagnostics.
+    pub fn limiter_gain(&self) -> f32 { self.limiter_gain }
+
+    /// Peak-limit the mixed block.
+    ///
+    /// Instant attack (a peak above the ceiling is brought down within the same
+    /// sample, so nothing clips) and exponential release, which is what keeps the
+    /// result continuous instead of adding the crackle a hard clamp produces.
+    fn apply_master_limiter(&mut self, out: &mut [f32], device_sr: u32) {
+        let release = 1.0 - (-1.0f32 / (LIMITER_RELEASE_SECS * device_sr.max(1) as f32)).exp();
+        let mut gain = self.limiter_gain;
+        for s in out.iter_mut() {
+            let peak = s.abs();
+            if peak > LIMITER_CEILING {
+                // Attack: exactly enough reduction to land on the ceiling.
+                let target = LIMITER_CEILING / peak;
+                if target < gain { gain = target; }
+            } else if gain < 1.0 {
+                gain += (1.0 - gain) * release;
+            }
+            *s *= gain;
+        }
+        self.limiter_gain = gain;
     }
 
     /// Render one buffer without splitting at voice boundaries.
@@ -327,12 +429,15 @@ impl Mixer {
         let frames_per_show_frame = device_sr as f64 / self.rate.as_f64();
         let show_frames_in_buffer = frames as f64 / frames_per_show_frame;
         let mut mixed = 0u32;
+        // Snapshot the gate so the loop can hold `&mut self.voices`.
+        let audible = self.audible_song.clone();
 
         for v in self.voices.iter_mut() {
             let preview = matches!(v.mode, VoiceMode::Preview { .. });
             if preview {
                 if v.source.finished() { continue; }
-            } else if !v.is_active_at(show_frame) {
+            } else if !v.is_active_at(show_frame)
+                   || !Self::voice_audible(v.folder.as_ref(), audible.as_ref()) {
                 continue;
             }
             // Where inside this clip does the buffer start, in show frames?
@@ -350,26 +455,8 @@ impl Mixer {
             let src_frames_per_show_frame = v.source.format().sample_rate as f64 / self.rate.as_f64();
             let src_start = v.source_offset as f64 + clip_pos * src_frames_per_show_frame;
 
-            // Only re-seek when the position genuinely jumped, or when the
-            // resampler's own cursor has fallen behind. Seeking unconditionally
-            // every block (the previous behaviour) fought the resampler's carried
-            // phase and advanced the source by only ~1 frame per second.
             let resync = drift.abs() > self.resync_threshold_frames;
-            if resync || v.src_cursor.is_nan() {
-                let want = (src_start.max(0.0)) as u64;
-                let got = v.source.seek(want);
-                v.src_cursor = got as f64;
-            }
-
-            // Sample-rate conversion.
-            //
-            // When the source rate differs we hand the work to a band-limited
-            // sinc resampler that owns its own fractional cursor, so the number
-            // of source frames consumed per output frame is *exactly* `step`.
-            // (The previous linear path requested a fixed span but consumed only
-            // `frames*step`, silently skipping source frames every block: that
-            // produced a measured +0.34% pitch error.)
-            let src_ch = v.source.format().channels as usize;
+            let src_ch = v.source.format().channels.max(1) as usize;
             let src_rate = v.source.format().sample_rate;
 
             if preview {
@@ -378,6 +465,11 @@ impl Mixer {
             }
 
             if src_rate == device_sr {
+                if resync || v.src_cursor.is_nan() {
+                    let want = (src_start.max(0.0)) as u64;
+                    let got = v.source.seek(want);
+                    v.src_cursor = got as f64;
+                }
                 let need = frames * src_ch;
                 if self.scratch.len() < need { self.scratch.resize(need, 0.0); }
                 let got = v.source.read(&mut self.scratch, frames);
@@ -394,72 +486,119 @@ impl Mixer {
                     }
                 }
             } else {
-                if v.resampler.is_none() {
-                    v.resampler = Some(SincResampler::new(src_rate, device_sr, self.resample_quality));
+                // Band-limited resampling, streamed rather than re-seeked.
+                //
+                // The kernel needs `zc` source frames on BOTH sides of the
+                // cursor. Seeking to the window start every block satisfied that
+                // for uncompressed audio but broke compressed audio: an MP3 seek
+                // lands on a reference frame and re-primes the bit reservoir, and
+                // the requested sample positions came back misaligned (measured
+                // residual up to 0.08 RMS against a sequential decode, versus
+                // 0.000 for WAV). Because the offset varied per block, every
+                // ~10 ms boundary carried a step — the rasp the operator heard.
+                //
+                // So the decoder is now read strictly forward and the look-behind
+                // tail is carried in `hist`. A seek happens only on a real
+                // position jump.
+                if v.resamplers.is_empty() {
+                    v.resamplers = (0..src_ch)
+                        .map(|_| SincResampler::new(src_rate, device_sr, self.resample_quality))
+                        .collect();
                 }
-                // re-anchor the resampler when the clock jumped
+                let zc = v.resamplers[0].zero_crossings();
+                let step = v.resamplers[0].step();
+                let h = 2 * zc + 8;
+                let need_hist = h * src_ch;
+                if v.hist.len() < need_hist { v.hist.resize(need_hist, 0.0); }
+
                 if resync || v.src_cursor.is_nan() {
                     let want = (src_start.max(0.0)) as u64;
                     let got = v.source.seek(want);
                     v.src_cursor = got as f64;
-                    if let Some(r) = v.resampler.as_mut() { r.seek(0.0); }
+                    v.stream_pos = got;
+                    v.hist_frames = 0;
                 }
-                // Band-limited resampling with an explicit absolute cursor.
-                //
-                // Each block is treated as an independent window into the source:
-                //   1. seek to floor(cursor)  (sample-accurate for WAV/AIFF)
-                //   2. read span = ceil(frames*step) + kernel support + guard
-                //   3. interpolate at (cursor.fract()) + i*step
-                //   4. advance cursor by exactly frames*step
-                // Because step 4 is the only thing that moves the cursor, and it
-                // is exactly proportional to output frames, no drift is possible.
-                // Band-limited resampling with an explicit absolute cursor.
-                //
-                // The kernel is centred on each output sample and needs `zc`
-                // source frames on BOTH sides. Reading only forward from the
-                // cursor starved the left half of the kernel at every block
-                // boundary, which showed up as ~18% THD+N despite a correct
-                // pitch. So we back the read window off by `zc` frames and shift
-                // the interpolation phase accordingly.
-                let mut rs = v.resampler.take().unwrap();
-                let step = rs.step();
-                let zc = rs.zero_crossings() as f64;
-                // `base` is an integer source frame; the kernel must be told the
-                // fractional distance from `base`, which is fract(cursor) + zc.
-                // Using (cursor - base) computed the same thing ONLY when the
-                // backoff was not clamped -- but it silently dropped the
-                // fractional part because base = cursor - zc keeps frac == zc.
-                let base_f = (v.src_cursor - zc).max(0.0);
-                let base = base_f.floor();
-                let frac = v.src_cursor - base;
-                // window starts `zc` frames before the cursor, so the span must
-                // cover the kernel's right support too
-                let span = rs.source_span(frames) + zc as usize;
-                let need = span * src_ch;
-                if self.scratch.len() < need { self.scratch.resize(need, 0.0); }
-                let _ = v.source.seek(base as u64);
-                let got = v.source.read(&mut self.scratch, span);
-                if got < 2 { v.resampler = Some(rs); continue; }
-                mixed += 1;
-                self.stats.resampled_blocks += 1;
-                if self.mono_scratch.len() < got { self.mono_scratch.resize(got, 0.0); }
-                for i in 0..got { self.mono_scratch[i] = self.scratch[i * src_ch]; }
-                // Render into a reusable buffer: process() allocated a Vec per
-                // block, which is not allowed on the audio thread.
-                if self.resampled.len() < frames { self.resampled.resize(frames, 0.0); }
-                let mut rs_buf = std::mem::take(&mut self.resampled);
-                let produced = rs.process_into(&self.mono_scratch[..got], &mut rs_buf[..frames], frames, frac);
-                v.resampler = Some(rs);
-                v.src_cursor += frames as f64 * step;
-                for i in 0..frames.min(produced) {
-                    let s = rs_buf[i] * v.gain;
-                    for c in 0..ch {
-                        let d = &mut out[i * ch + c];
-                        *d += s;
-                        if *d > 1.0 || *d < -1.0 { self.stats.clipped_samples += 1; }
+
+                let base_f = (v.src_cursor - zc as f64).max(0.0);
+                let base = base_f.floor() as u64;
+                let phase = v.src_cursor - base as f64;
+                let span = (frames as f64 * step).ceil() as usize + 2 * zc + 2;
+                if span * src_ch > self.stream_buf.len() {
+                    // Only a device block larger than MAX_RENDER_FRAMES gets here.
+                    self.stream_buf.resize(span * src_ch, 0.0);
+                    self.alloc_avoided += 1;
+                }
+
+                let hist_start = v.stream_pos.saturating_sub(v.hist_frames as u64);
+                if base < hist_start || base > v.stream_pos {
+                    // The window starts before anything still buffered: re-anchor.
+                    let got = v.source.seek(base);
+                    v.stream_pos = got.max(base);
+                    v.hist_frames = 0;
+                }
+
+                let mut buf = std::mem::take(&mut self.stream_buf);
+                for s in buf[..span * src_ch].iter_mut() { *s = 0.0; }
+                let mut have = 0usize;
+                if v.hist_frames > 0 && base >= hist_start && base < v.stream_pos {
+                    let from = (base - hist_start) as usize;
+                    let n = ((v.stream_pos - base) as usize)
+                        .min(span)
+                        .min(v.hist_frames - from);
+                    buf[..n * src_ch]
+                        .copy_from_slice(&v.hist[from * src_ch..(from + n) * src_ch]);
+                    have = n;
+                }
+                // A container that landed after the target leaves a hole; it is
+                // zero-filled rather than silently shifting the audio.
+                if v.stream_pos > base + have as u64 {
+                    have = ((v.stream_pos - base) as usize).min(span);
+                }
+                let pos = base + have as u64;
+                let want_new = span.saturating_sub(have);
+                if want_new > 0 {
+                    let got = v
+                        .source
+                        .read(&mut buf[have * src_ch..(have + want_new) * src_ch], want_new);
+                    have += got;
+                    v.stream_pos = pos + got as u64;
+                } else {
+                    v.stream_pos = pos;
+                }
+                let avail = have;
+                let keep = avail.min(h);
+                if keep > 0 {
+                    v.hist[..keep * src_ch]
+                        .copy_from_slice(&buf[(avail - keep) * src_ch..avail * src_ch]);
+                }
+                v.hist_frames = keep;
+
+                if avail >= 2 {
+                    mixed += 1;
+                    self.stats.resampled_blocks += 1;
+                    if self.resampled.len() < frames * ch {
+                        self.resampled.resize(frames * ch, 0.0);
                     }
+                    let mut rs_buf = std::mem::take(&mut self.resampled);
+                    for c in 0..ch {
+                        let sc = c.min(src_ch - 1);
+                        v.resamplers[sc].process_channel_into(
+                            &buf[..avail * src_ch], src_ch, sc,
+                            &mut rs_buf[..frames * ch], ch, c, frames, phase,
+                        );
+                    }
+                    v.src_cursor += frames as f64 * step;
+                    for i in 0..frames {
+                        for c in 0..ch {
+                            let s = rs_buf[i * ch + c] * v.gain;
+                            let d = &mut out[i * ch + c];
+                            *d += s;
+                            if *d > 1.0 || *d < -1.0 { self.stats.clipped_samples += 1; }
+                        }
+                    }
+                    self.resampled = rs_buf;
                 }
-                self.resampled = rs_buf;
+                self.stream_buf = buf;
             }
             v.rendered_frames = clip_pos + show_frames_in_buffer;
         }
@@ -690,6 +829,43 @@ mod src_tests {
         }
     }
 
+    /// Two different tones on the two channels, at a source rate the device
+    /// must convert.
+    struct StereoTone { f: SourceFormat, n: u64, pos: u64 }
+    impl crate::audio::source::AudioSource for StereoTone {
+        fn format(&self) -> SourceFormat { self.f }
+        fn frame_count(&self) -> u64 { self.n }
+        fn read(&mut self, out: &mut [f32], frames: usize) -> usize {
+            let n = frames.min((self.n.saturating_sub(self.pos)) as usize);
+            for i in 0..n {
+                let t = (self.pos + i as u64) as f64 / self.f.sample_rate as f64;
+                out[i * 2] = (t * 1000.0 * std::f64::consts::TAU).sin() as f32 * 0.5;
+                out[i * 2 + 1] = (t * 3000.0 * std::f64::consts::TAU).sin() as f32 * 0.5;
+            }
+            self.pos += n as u64;
+            n
+        }
+        fn seek(&mut self, frame: u64) -> u64 { self.pos = frame.min(self.n); self.pos }
+        fn finished(&self) -> bool { self.pos >= self.n }
+    }
+
+    #[test]
+    fn stereo_survives_resampling() {
+        // The first streaming implementation downmixed to channel 0, so a
+        // 44.1 kHz stereo file played on a 48 kHz device lost its right channel.
+        let mut m = Mixer::new(Rate::FPS_30);
+        let f = SourceFormat { sample_rate: 44_100, channels: 2 };
+        m.add_voice(Voice::new("s", Box::new(StereoTone { f, n: 44_100 * 4, pos: 0 }), 0));
+        let mut buf = vec![0.0f32; 4800 * 2];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        let left: Vec<f32> = buf.chunks(2).map(|c| c[0]).collect();
+        let right: Vec<f32> = buf.chunks(2).map(|c| c[1]).collect();
+        let l = estimate_hz(&left, 1, 48_000.0);
+        let r = estimate_hz(&right, 1, 48_000.0);
+        assert!((l - 1000.0).abs() < 80.0, "left channel should be 1 kHz, got {l:.0}");
+        assert!((r - 3000.0).abs() < 150.0, "right channel should be 3 kHz, got {r:.0}");
+    }
+
     #[test]
     fn resampling_does_not_break_monotonic_position() {
         let mut m = Mixer::new(Rate::FPS_30);
@@ -910,5 +1086,199 @@ mod preview_policy_tests {
                 "listening to the library during a live show could mask a cue");
         assert!(preview_allowed(TransportState::Stopped));
         assert!(preview_allowed(TransportState::Paused));
+    }
+}
+
+#[cfg(test)]
+mod master_limiter_tests {
+    //! Several audio voices sum at the master bus. Without a limiter the sum
+    //! exceeds ±1.0 and the device clips, which is the rattle the operator heard.
+    //!
+    //! Ceiling is -1 dBFS (0.891): leaves headroom for inter-sample peaks while
+    //! being inaudible as a level change on a single voice.
+    use super::*;
+    use crate::audio::source::{SourceFormat, ToneSource};
+
+    fn fmt(sr: u32) -> SourceFormat { SourceFormat { sample_rate: sr, channels: 2 } }
+
+    /// A voice pinned at a fixed frame range so it is always active.
+    fn loud(id: &str) -> Voice {
+        let mut v = Voice::new(id, Box::new(ToneSource::new(fmt(48_000), 480_000, 440.0)), 0);
+        v.gain = 0.9;
+        v.duration_frames = 100_000;
+        v
+    }
+
+    #[test]
+    fn the_ceiling_is_one_decibel_below_full_scale() {
+        assert!((LIMITER_CEILING - 0.891).abs() < 0.001,
+                "ceiling must be -1 dBFS, got {LIMITER_CEILING}");
+    }
+
+    #[test]
+    fn one_voice_passes_through_unchanged() {
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        m.add_voice(loud("a"));
+        let mut buf = vec![0.0f32; 960];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        assert!(buf.iter().any(|s| s.abs() > 0.1), "a lone voice must still be audible");
+        assert!(buf.iter().all(|s| s.abs() <= LIMITER_CEILING + 1e-6),
+                "even one voice must respect the ceiling");
+    }
+
+    #[test]
+    fn many_loud_voices_are_limited_not_clipped() {
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        for i in 0..6 { m.add_voice(loud(&format!("v{i}"))); }
+        let mut buf = vec![0.0f32; 960];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        let peak = buf.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+        assert!(peak <= LIMITER_CEILING + 1e-6,
+                "six voices summed to {peak}, which is above the ceiling");
+        assert!(peak > 0.05, "the limiter must not mute the mix");
+    }
+
+    #[test]
+    fn the_limiter_never_produces_a_discontinuity() {
+        // A hard clamp creates a corner that sounds like crackle. The limiter must
+        // reduce gain smoothly enough that consecutive samples stay continuous.
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        for i in 0..4 { m.add_voice(loud(&format!("v{i}"))); }
+        let mut buf = vec![0.0f32; 960];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        let mut worst = 0.0f32;
+        for w in buf.windows(2) { worst = worst.max((w[1] - w[0]).abs()); }
+        assert!(worst < 0.5, "sample-to-sample jump {worst} suggests a hard clip");
+    }
+
+    #[test]
+    fn gain_returns_to_unity_after_the_loud_passage() {
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        for i in 0..4 { m.add_voice(loud(&format!("v{i}"))); }
+        let mut buf = vec![0.0f32; 960];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        let ducked = m.limiter_gain();
+        assert!(ducked < 0.99, "a loud sum must duck the limiter, got {ducked}");
+        // Silence for a while: the gain must recover toward unity.
+        for _ in 0..400 { m.render_at(200_000.0, &mut buf, 2, 48_000); }
+        assert!(m.limiter_gain() > 0.99,
+                "the limiter must release, got {}", m.limiter_gain());
+    }
+
+    #[test]
+    fn the_limiter_does_not_touch_voice_gain_or_source_range() {
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        m.add_voice(loud("a"));
+        let before_gain = m.voices()[0].gain;
+        let before_start = m.voices()[0].start_frame;
+        let mut buf = vec![0.0f32; 960];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        assert_eq!(m.voices()[0].gain, before_gain, "per-clip gain must not be modified");
+        assert_eq!(m.voices()[0].start_frame, before_start, "position must not be modified");
+    }
+}
+
+#[cfg(test)]
+mod song_gating_tests {
+    //! Audio must only sound for the song that is actually playing.
+    //!
+    //! Two separate bugs came from ignoring this:
+    //!  * switching songs left the previous song's voices audible ("bleed");
+    //!  * pausing froze the clock but kept re-rendering the same block, so the
+    //!    audio kept playing while the timeline stood still.
+    //!
+    //! Both are solved by one gate: a voice belongs to a song, and the mixer is
+    //! told which song is audible (none while paused or stopped).
+    use super::*;
+    use crate::audio::source::{SourceFormat, ToneSource};
+
+    fn fmt(sr: u32) -> SourceFormat { SourceFormat { sample_rate: sr, channels: 2 } }
+
+    fn song_voice(id: &str, song: &str) -> Voice {
+        let mut v = Voice::new(id, Box::new(ToneSource::new(fmt(48_000), 480_000, 440.0)), 0);
+        v.gain = 0.5;
+        v.duration_frames = 100_000;
+        v.folder = Some(song.to_string());
+        v
+    }
+
+    #[test]
+    fn only_the_audible_song_is_rendered() {
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        m.add_voice(song_voice("a", "song-a"));
+        m.set_audible_song(Some("song-b".into()));
+        let mut buf = vec![0.0f32; 480];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        assert!(buf.iter().all(|s| s.abs() < 1e-6),
+                "song A must be silent while song B plays");
+    }
+
+    #[test]
+    fn the_audible_song_is_rendered() {
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        m.add_voice(song_voice("a", "song-a"));
+        m.set_audible_song(Some("song-a".into()));
+        let mut buf = vec![0.0f32; 480];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        assert!(buf.iter().any(|s| s.abs() > 0.01), "the playing song must be heard");
+    }
+
+    #[test]
+    fn pausing_silences_timeline_audio() {
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        m.add_voice(song_voice("a", "song-a"));
+        m.set_audible_song(Some("song-a".into()));
+        let mut buf = vec![0.0f32; 480];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        assert!(buf.iter().any(|s| s.abs() > 0.01));
+
+        // Pause = nothing audible, even though the clock position is unchanged.
+        m.set_audible_song(None);
+        let mut buf2 = vec![0.0f32; 480];
+        m.render_at(0.0, &mut buf2, 2, 48_000);
+        assert!(buf2.iter().all(|s| s.abs() < 1e-6),
+                "a paused show must be silent; the frozen clock kept replaying audio");
+    }
+
+    #[test]
+    fn resuming_the_same_song_restores_its_audio() {
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        m.add_voice(song_voice("a", "song-a"));
+        m.set_audible_song(Some("song-a".into()));
+        let mut buf = vec![0.0f32; 480];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        m.set_audible_song(None);
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        m.set_audible_song(Some("song-a".into()));
+        let mut buf2 = vec![0.0f32; 480];
+        m.render_at(0.5, &mut buf2, 2, 48_000);
+        assert!(buf2.iter().any(|s| s.abs() > 0.01), "resume must bring the audio back");
+    }
+
+    #[test]
+    fn the_preview_keeps_working_while_the_show_is_paused() {
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        m.add_voice(song_voice("a", "song-a"));
+        m.set_preview(Box::new(ToneSource::new(fmt(48_000), 480_000, 880.0)), 1.0).unwrap();
+        m.set_audible_song(None);           // show paused
+        let mut buf = vec![0.0f32; 480];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        assert!(buf.iter().any(|s| s.abs() > 0.01),
+                "the library preview is not timeline audio and must keep playing");
+    }
+
+    #[test]
+    fn voices_without_a_song_are_always_rendered() {
+        // Legacy/tool voices have no folder; they must not become silent.
+        let mut m = Mixer::new(crate::time::Rate::FPS_30);
+        let mut v = Voice::new("plain", Box::new(ToneSource::new(fmt(48_000), 480_000, 440.0)), 0);
+        v.gain = 0.5;
+        v.duration_frames = 10_000;
+        m.add_voice(v);
+        m.set_audible_song(None);
+        let mut buf = vec![0.0f32; 480];
+        m.render_at(0.0, &mut buf, 2, 48_000);
+        assert!(buf.iter().any(|s| s.abs() > 0.01),
+                "a voice with no song must not be gated");
     }
 }

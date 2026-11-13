@@ -4,15 +4,15 @@
 // The canvas draws the *song being edited*. What is playing may be a different
 // song, so the playhead is drawn red only when the two coincide.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Cue, CueInstance, AudioClipDto } from './api';
-import { TRACKS, isCueLane, laneIndexOf, rulerLabel, rulerStepFrames } from './uiFormat';
+import type { Cue, CueInstance, AudioClipDto, LaneInfo } from './api';
+import { TRACKS, CUE_DRAG_SENSITIVITY, isCueLane, laneIndexOf, rulerLabel, rulerStepFrames } from './uiFormat';
 import { currentDrag, DROP_EVENT, type DropEventDetail } from './dragPayload';
 export { TRACKS, laneIndexOf, rulerLabel };
 import {
   HEADER_W as TW_HEADER_W, RULER_H as TW_RULER_H, ROW_H as TW_ROW_H,
   audioRect as twAudioRect, dragFrame as twDragFrame,
   onPointerDown as twPointerDown, trimFrame as twTrimFrame,
-  acceptsDrop, dropTarget,
+  acceptsDrop, dropTarget, cursorFor as twCursor,
   type AudioClipGeom, type DropKind,
 } from './timelineInteraction';
 
@@ -20,6 +20,7 @@ const HEADER_W = TW_HEADER_W;
 const RULER_H = TW_RULER_H;
 /** Default lane height. The toolbar can stretch it at runtime. */
 const ROW_H = TW_ROW_H;
+export { CUE_DRAG_SENSITIVITY } from './uiFormat';
 
 interface Props {
   cues: Cue[];
@@ -49,6 +50,17 @@ interface Props {
   onDropCue?: (cueId: string, frame: number, track: string) => void;
   /** A Music-library file dropped from the library. */
   onDropAudio?: (mediaId: string, frame: number, track: string) => void;
+  /**
+   * Lanes of the song being drawn, in display order. Supplied by the project
+   * because lanes are created at runtime; the default keeps standalone use
+   * working (tests, the mini window).
+   */
+  lanes?: LaneInfo[];
+  /** Show/hide a delete + lock affordance on each lane header. */
+  onRemoveLane?: (id: string) => void;
+  onToggleLaneLock?: (id: string, locked: boolean) => void;
+  /** Move an audio clip: same lane keeps the lane, a new lane retracks it. */
+  onMoveAudio?: (id: string, frame: number, lane?: string) => void;
 }
 
 export default function Timeline({
@@ -57,16 +69,36 @@ export default function Timeline({
 
   clipboardCount = 0, pxPerFrame: pxProp, onPxPerFrame, rowHeight: rowProp, onTrim,
   onContextAction, onAddCueAt, onMoveInstance, onDropCue, onDropAudio,
-
+  lanes, onRemoveLane, onToggleLaneLock, onMoveAudio,
 }: Props) {
   const cv = useRef<HTMLCanvasElement | null>(null);
   const [pxLocal, setPxLocal] = useState(4);
   const [scrollFrames, setScrollFrames] = useState(0);
+  const [scrollY, setScrollY] = useState(0);
+  const [cursor, setCursor] = useState<'default' | 'grab' | 'ew-resize' | 'text' | 'grabbing'>('default');
+  /** Middle-button pan, in client space, with the viewport it started from. */
+  const pan = useRef<{ x: number; y: number; frames: number; sy: number } | null>(null);
+  /** A header click on a lane's delete/lock glyph. */
+  const laneHit = useRef<{ lane: number; action: 'delete' | 'lock' } | null>(null);
   const pxPerFrame = pxProp ?? pxLocal;
   const setPxPerFrame = onPxPerFrame ?? setPxLocal;
   const rowH = rowProp && rowProp > 0 ? rowProp : ROW_H;
+  // The lanes to draw. Ordered by the project (video, audio, record).
+  const tracks: LaneInfo[] = lanes && lanes.length ? lanes
+    : TRACKS.map((t) => ({ id: t.id, name: t.label, kind: t.kind, locked: false }));
+  const trackIds = useMemo(() => tracks.map((t) => t.id), [tracks]);
+  const laneOfTrack = useCallback(
+    (id: string | undefined) => {
+      const i = tracks.findIndex((t) => t.id === String(id ?? '').toLowerCase());
+      return i < 0 ? 0 : i;
+    },
+    [tracks]);
   const [size, setSize] = useState({ w: 800, h: 300 });
-  const drag = useRef<{ id: string; startX: number; startFrame: number; track: string } | null>(null);
+  const drag = useRef<{
+    id: string; startX: number; startFrame: number; track: string;
+    /** Cue moves are slowed down; audio and drops are not. */
+    kind: 'cue' | 'audio';
+  } | null>(null);
   const trim = useRef<{ id: string; edge: 'left' | 'right' } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; lane: number; frame: number; hasSel: boolean } | null>(null);
   // Where a drag would land, so the lane under the pointer can be highlighted and
@@ -88,8 +120,13 @@ export default function Timeline({
     [instances]);
 
   const audioGeoms: AudioClipGeom[] = useMemo(
-    () => clips.map((c) => ({ id: c.id, startFrame: c.start_frame, durationFrames: c.duration_frames })),
-    [clips]);
+    () => clips.map((c) => ({
+      id: c.id,
+      startFrame: c.start_frame,
+      durationFrames: c.duration_frames,
+      lane: laneOfTrack(c.track),
+    })),
+    [clips, laneOfTrack]);
 
   useEffect(() => {
     const el = cv.current;
@@ -139,8 +176,8 @@ export default function Timeline({
     }
     ctx.stroke();
 
-    TRACKS.forEach((t, i) => {
-      const y = RULER_H + i * rowH;
+    tracks.forEach((t, i) => {
+      const y = RULER_H + i * rowH - scrollY;
       ctx.fillStyle = i % 2 ? '#0f141b' : '#11161d';
       ctx.fillRect(0, y, size.w, rowH);
       ctx.strokeStyle = '#21262d';
@@ -152,8 +189,8 @@ export default function Timeline({
       if (inst.start_frame > f1) break;
       const cue = cueById.get(inst.cue_id);
       if (!cue) continue;
-      const lane = laneIndexOf(inst.track);
-      const y = RULER_H + lane * rowH;
+      const lane = laneOfTrack(inst.track);
+      const y = RULER_H + lane * rowH - scrollY;
       const x = xOf(inst.start_frame);
       const w = Math.max(3, inst.duration_frames * pxPerFrame);
       if (x + w < HEADER_W || x > size.w) continue;
@@ -178,8 +215,8 @@ export default function Timeline({
 
     // audio appearances
     for (const a of clips) {
-      const lane = laneIndexOf('a1');
-      const y = RULER_H + lane * rowH;
+      const lane = laneOfTrack(a.track);
+      const y = RULER_H + lane * rowH - scrollY;
       const x0 = xOf(a.start_frame);
       const wpx = a.duration_frames * pxPerFrame;
       if (x0 + wpx < HEADER_W || x0 > size.w) continue;
@@ -225,11 +262,12 @@ export default function Timeline({
     ctx.fillStyle = '#161b22'; ctx.fillRect(0, 0, HEADER_W, size.h);
     ctx.strokeStyle = '#30363d';
     ctx.beginPath(); ctx.moveTo(HEADER_W + 0.5, 0); ctx.lineTo(HEADER_W + 0.5, size.h); ctx.stroke();
-    TRACKS.forEach((t, i) => {
-      const ly = RULER_H + i * rowH + rowH / 2 + 4;
+    tracks.forEach((t, i) => {
+      const ly = RULER_H + i * rowH + rowH / 2 + 4 - scrollY;
       ctx.fillStyle = t.kind === 'audio' ? '#8b949e' : t.kind === 'record' ? '#c08bff' : '#7d8590';
       ctx.font = '10px ui-monospace';
-      ctx.fillText(t.label, 18, ly);
+      ctx.fillText(t.name, 18, ly);
+      if (t.locked) ctx.fillText('\u{1F512}', 46, ly);
     });
 
     // Drop hint: highlight the lane the pointer is over, and refuse visibly when
@@ -254,7 +292,7 @@ export default function Timeline({
     }
     setDrawMs(performance.now() - t0);
 
-  }, [size, scrollFrames, pxPerFrame, rowH, frame, selected, fps, xOf, ordered, cueById, clips, peaks, isPlayingSong, dropHint]);
+  }, [size, scrollFrames, scrollY, pxPerFrame, rowH, frame, selected, fps, xOf, ordered, cueById, clips, peaks, tracks, lanes, isPlayingSong, dropHint]);
 
 
   useEffect(() => { draw(); }, [draw]);
@@ -272,15 +310,15 @@ export default function Timeline({
     };
   }, [menu]);
 
-  useEffect(() => {
-    const viewFrames = (size.w - HEADER_W) / pxPerFrame;
-    if (frame > scrollFrames + viewFrames * 0.9) setScrollFrames(Math.max(0, frame - viewFrames * 0.1));
-    else if (frame < scrollFrames) setScrollFrames(Math.max(0, frame - viewFrames * 0.1));
-  }, [frame, pxPerFrame, size.w, scrollFrames]);
+  // The playhead deliberately does NOT scroll the view.
+  //
+  // Following it made the timeline jump while the operator was reading a later
+  // part of the song, and fought any pan done during playback. If the playhead
+  // leaves the viewport it simply goes off-screen until the operator pans back.
 
   const laneOfY = (y: number) => {
-    const lane = Math.floor((y - RULER_H) / rowH);
-    return lane >= 0 && lane < TRACKS.length ? lane : -1;
+    const lane = Math.floor((y - RULER_H + scrollY) / rowH);
+    return lane >= 0 && lane < tracks.length ? lane : -1;
   };
 
   /**
@@ -301,7 +339,7 @@ export default function Timeline({
       const y = e.clientY - r.top;
       const inside = x >= 0 && x <= r.width && y >= 0 && y <= r.height;
       if (!inside) { setDropHint(null); return; }
-      const t = dropTarget(x, y, { pxPerFrame, scrollFrames }, TRACKS.map((tr) => tr.id));
+      const t = dropTarget(x, y, { pxPerFrame, scrollFrames, rowH, scrollY }, trackIds);
       setDropHint({ lane: t.lane, frame: t.frame, ok: acceptsDrop(p.kind, t.track) });
     };
     // Only clear the *hint*. The payload is owned by the drag source, which
@@ -319,7 +357,7 @@ export default function Timeline({
       const y = clientY - r.top;
       // Outside the canvas: nothing to do (the source may have another target).
       if (x < 0 || y < 0 || x > r.width || y > r.height) return;
-      const t = dropTarget(x, y, { pxPerFrame, scrollFrames }, TRACKS.map((tr) => tr.id));
+      const t = dropTarget(x, y, { pxPerFrame, scrollFrames, rowH, scrollY }, trackIds);
       if (!t.track || !acceptsDrop(payload.kind, t.track)) return;
       if (payload.kind === 'cue') onDropCue?.(payload.id, t.frame, t.track);
       else onDropAudio?.(payload.id, t.frame, t.track);
@@ -370,7 +408,7 @@ export default function Timeline({
            silently clipping the last track. */
         style={{
           width: '100%', display: 'block',
-          height: `max(100%, ${RULER_H + TRACKS.length * rowH}px)`,
+          height: `max(100%, ${RULER_H + tracks.length * rowH}px)`,
           cursor: drag.current ? 'grabbing' : 'default',
         }}
         onWheel={(e) => {
@@ -381,8 +419,16 @@ export default function Timeline({
             setPxPerFrame(next);
             setScrollFrames(Math.max(0, fAt - (e.nativeEvent.offsetX - HEADER_W) / next));
           } else {
-            if (e.shiftKey) setScrollFrames((s) => Math.max(0, s + e.deltaY / pxPerFrame));
-            else setScrollFrames((s) => Math.max(0, s + e.deltaX / pxPerFrame));
+            // Trackpad/wheel pans both axes: horizontal gesture scrolls time,
+            // vertical gesture scrolls lanes. Shift keeps the old horizontal-only
+            // behaviour for a plain mouse wheel.
+            e.preventDefault();
+            if (e.shiftKey) {
+              setScrollFrames((s) => Math.max(0, s + e.deltaY / pxPerFrame));
+            } else {
+              if (e.deltaX !== 0) setScrollFrames((s) => Math.max(0, s + e.deltaX / pxPerFrame));
+              if (e.deltaY !== 0) setScrollY((s) => Math.max(0, s + e.deltaY));
+            }
           }
         }}
         onContextMenu={(e) => {
@@ -405,7 +451,7 @@ export default function Timeline({
           e.preventDefault();
           e.dataTransfer.dropEffect = 'copy';
           const { x, y } = localPoint(e);
-          const t = dropTarget(x, y, { pxPerFrame, scrollFrames }, TRACKS.map((tr) => tr.id));
+          const t = dropTarget(x, y, { pxPerFrame, scrollFrames, rowH, scrollY }, trackIds);
           setDropHint({ lane: t.lane, frame: t.frame, ok: acceptsDrop(kind, t.track) });
         }}
         onDragLeave={() => setDropHint(null)}
@@ -415,7 +461,7 @@ export default function Timeline({
           setDropHint(null);
           if (!kind) return;
           const { x, y } = localPoint(e);
-          const t = dropTarget(x, y, { pxPerFrame, scrollFrames }, TRACKS.map((tr) => tr.id));
+          const t = dropTarget(x, y, { pxPerFrame, scrollFrames, rowH, scrollY }, trackIds);
           if (!t.track || t.lane < 0) return;            // dropped outside a lane
           if (!acceptsDrop(kind, t.track)) return;       // wrong lane for this payload
           if (kind === 'cue') {
@@ -432,14 +478,38 @@ export default function Timeline({
           // left the menu on screen, so the next click could hit its items and
           // create an unintended cue.
           setMenu(null);
+          // Middle button pans the view in both axes. It must not be confused with
+          // any drag, so it is handled first and returns.
+          if (e.button === 1) {
+            e.preventDefault();
+            pan.current = { x: e.clientX, y: e.clientY, frames: scrollFrames, sy: scrollY };
+            setCursor('grabbing');
+            (e.target as HTMLElement).setPointerCapture(e.pointerId);
+            return;
+          }
           if (e.button !== 0) return;
           const x = e.nativeEvent.offsetX, y = e.nativeEvent.offsetY;
-          const v = { pxPerFrame, scrollFrames, rowH };
+          // Header glyphs: the lock sits right after the lane name, the delete
+          // after it. Clicking either acts on that lane.
+          if (x < HEADER_W) {
+            const lane = laneOfY(y);
+            if (lane >= 0) {
+              if (x >= 62 && x < 78 && onToggleLaneLock) {
+                onToggleLaneLock(tracks[lane].id, !tracks[lane].locked);
+                return;
+              }
+              if (x >= 78 && x < 94 && onRemoveLane) {
+                onRemoveLane(tracks[lane].id);
+                return;
+              }
+            }
+          }
+          const v = { pxPerFrame, scrollFrames, rowH, scrollY };
           const act = twPointerDown(
             x, y, audioGeoms,
             instances.map((i) => ({ id: i.id, trigger_frame: i.start_frame, duration_frames: i.duration_frames, track: i.track })),
             v, e.metaKey || e.shiftKey,
-            (c) => laneIndexOf((c as { track?: string }).track ?? 'v1'),
+            (c) => laneOfTrack((c as { track?: string }).track ?? 'v1'),
           );
           if (act.kind === 'seek') { onSeek(act.frame); return; }
           if (act.kind === 'clear') { onSelect(new Set()); return; }
@@ -458,14 +528,46 @@ export default function Timeline({
             drag.current = {
               id: act.id, startX: x,
               startFrame: inst?.start_frame ?? clip?.start_frame ?? 0,
-              track: inst?.track ?? 'a1',
+              track: inst?.track ?? clip?.track ?? 'a1',
+              kind: inst ? 'cue' : 'audio',
+            };
+            (e.target as HTMLElement).setPointerCapture(e.pointerId);
+          }
+          if (act.kind === 'move') {
+            // Audio body: drag the clip. Source in/out are untouched by a move.
+            const clip = clips.find((c) => c.id === act.id);
+            drag.current = {
+              id: act.id, startX: x,
+              startFrame: act.fromFrame,
+              track: clip?.track ?? 'a1',
+              kind: 'audio',
             };
             (e.target as HTMLElement).setPointerCapture(e.pointerId);
           }
         }}
         onPointerMove={(e) => {
+          // Middle-button pan: both axes, independent of any item drag.
+          const p = pan.current;
+          if (p) {
+            const dx = e.clientX - p.x;
+            const dy = e.clientY - p.y;
+            setScrollFrames(Math.max(0, p.frames - dx / pxPerFrame));
+            setScrollY(Math.max(0, p.sy - dy));
+            return;
+          }
+          // Hover feedback: the operator must see move vs trim before pressing.
+          if (e.buttons === 0) {
+            const x = e.nativeEvent.offsetX, y = e.nativeEvent.offsetY;
+            if (x < HEADER_W) { setCursor('default'); return; }
+            const v0 = { pxPerFrame, scrollFrames, rowH, scrollY };
+            setCursor(twCursor(
+              x, y, audioGeoms,
+              instances.map((i) => ({ id: i.id, trigger_frame: i.start_frame, duration_frames: i.duration_frames, track: i.track })),
+              v0, (c) => laneOfTrack((c as { track?: string }).track ?? 'v1')) as never);
+            return;
+          }
           if (e.button !== 0 && e.buttons !== 1) return;
-          const v = { pxPerFrame, scrollFrames, rowH };
+          const v = { pxPerFrame, scrollFrames, rowH, scrollY };
           const t = trim.current;
           if (t && onTrim) {
             onTrim(t.id, t.edge, twTrimFrame(e.nativeEvent.offsetX, v));
@@ -473,18 +575,30 @@ export default function Timeline({
           }
           const d = drag.current;
           if (!d) return;
-          const f = twDragFrame(d.startFrame, e.nativeEvent.offsetX - d.startX, v);
+          const rawDelta = e.nativeEvent.offsetX - d.startX;
+          // Cue instances move at 30% of the pointer travel: at the default zoom a
+          // 1:1 drag crossed the whole timeline in a few centimetres.
+          const delta = d.kind === 'cue' ? rawDelta * CUE_DRAG_SENSITIVITY : rawDelta;
+          const f = twDragFrame(d.startFrame, delta, v);
           if (f === d.startFrame) return;
+          const lane = laneOfY(e.nativeEvent.offsetY);
+          const target = lane >= 0 ? tracks[lane] : null;
+          if (d.kind === 'audio') {
+            // Audio stays on an audio lane; crossing lanes retracks it.
+            const to = target && target.kind === 'audio' ? target.id : undefined;
+            onMoveAudio?.(d.id, f, to);
+            if (to) d.track = to;
+            d.startFrame = f;
+            return;
+          }
           // Vertical movement across lanes changes the instance's track, and only
           // that instance's: siblings and the cue definition are untouched.
-          const lane = laneOfY(e.nativeEvent.offsetY);
-          const target = lane >= 0 ? TRACKS[lane] : null;
           const cueLane = target && target.kind !== 'audio' ? target.id : undefined;
           if (onMoveInstance) onMoveInstance(d.id, f, cueLane);
           if (cueLane) d.track = cueLane;
           d.startFrame = f;
         }}
-        onPointerUp={() => { drag.current = null; trim.current = null; }}
+        onPointerUp={() => { drag.current = null; trim.current = null; pan.current = null; setCursor('default'); }}
       />
       </div>
 
@@ -494,9 +608,9 @@ export default function Timeline({
              onMouseLeave={() => setMenu(null)}>
           {/* Add Cue is offered on cue lanes only. A1 is audio and R1 accepts cues
               as well, so both are tested rather than assumed. */}
-          {menu.lane >= 0 && isCueLane(TRACKS[menu.lane].id) && (
+          {menu.lane >= 0 && isCueLane(tracks[menu.lane]?.id) && (
             <button data-testid="menu-add-cue"
-                    onClick={() => { onAddCueAt?.(menu.frame, TRACKS[menu.lane].id); setMenu(null); }}>
+                    onClick={() => { onAddCueAt?.(menu.frame, tracks[menu.lane].id); setMenu(null); }}>
               Add Cue
             </button>
           )}

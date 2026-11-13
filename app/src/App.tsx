@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, makeMock, type Cue, type CueInstance, type Snapshot } from './api';
 import { formatTimecode, applyNudge } from './timecode';
 import { viewedFrame } from './uiFormat';
+import { shouldSuppressSelection } from './dragPayload';
 import Timeline from './Timeline';
 import MediaLibraryUnused from './MediaLibrary';
 import OscPanel from './OscPanel';
@@ -48,7 +49,7 @@ export default function App() {
   snapRef.current = snap;
 
   /**
-   * The frame the timeline and PLAYHEAD readout display.
+   * The frame the timeline displays.
    *
    * `snap.frame` is the show clock. When the operator views a song that is not
    * playing, that clock belongs to the other song, so using it would make the
@@ -135,6 +136,12 @@ export default function App() {
   const songInstances = useMemo(
     () => instances.filter((i) => i.folder_id === activeSong),
     [instances, activeSong]);
+  /** Lanes of the song being edited, in display order. */
+  const activeLanes = useMemo(() => {
+    const f = snap.folders.find((x) => x.id === activeSong);
+    return f?.tracks ?? [];
+  }, [snap.folders, activeSong]);
+
   const songClips = useMemo(
     () => clips.filter((c) => (c.folder_id ?? activeSong) === activeSong),
     [clips, activeSong]);
@@ -351,6 +358,30 @@ export default function App() {
     void act(async () => { await api.removeFolder(id); }, 'xoá bài');
   };
 
+  /** Rename a song. Duplicate names are allowed; the id is the identity. */
+  const renameSong = (id: string, name: string) => act(async () => {
+    if (!api.isTauri) {
+      setSnap((s2) => ({ ...s2, folders: s2.folders.map((f) => (f.id === id ? { ...f, name } : f)) }));
+      return;
+    }
+    await api.renameFolder(id, name);
+  }, 'đổi tên bài');
+
+  const addLane = (kind: 'video' | 'audio' | 'record') => act(async () => {
+    if (!api.isTauri) return;
+    await api.addLane(kind);
+  }, `thêm line ${kind}`);
+
+  const removeLane = (id: string) => act(async () => {
+    if (!api.isTauri) return;
+    await api.removeLane(id);
+  }, `xoá line ${id}`);
+
+  const toggleLaneLock = (id: string, locked: boolean) => act(async () => {
+    if (!api.isTauri) return;
+    await api.setLaneLocked(id, locked);
+  }, locked ? `khoá ${id}` : `mở khoá ${id}`);
+
   const copyCueToSong = (cueId: string, target: string) => act(async () => {
     if (!api.isTauri) return;
     await api.copyCueToFolder(cueId, target);
@@ -400,6 +431,29 @@ export default function App() {
     const r = await api.addCueAt(frame, track);
     setSelected(new Set([r.instance_id]));
   }, 'add cue tại vị trí');
+
+  // Stop the browser from highlighting the whole UI while a drag is in flight.
+  //
+  // A pointer drag is indistinguishable from "press and sweep" to the engine, so
+  // without this the readouts, tabs and cue rows get selected blue as the cursor
+  // crosses them. Selection is only blocked during a drag: ordinary clicks must
+  // still select text normally.
+  useEffect(() => {
+    const onSelectStart = (e: Event) => {
+      if (shouldSuppressSelection()) e.preventDefault();
+    };
+    const onDragStart = (e: Event) => {
+      // Native element dragging would start its own, invisible drag session.
+      if (shouldSuppressSelection()) e.preventDefault();
+    };
+    document.addEventListener('selectstart', onSelectStart);
+    document.addEventListener('dragstart', onDragStart);
+    return () => {
+      document.body.classList.remove('hs-dragging');
+      document.removeEventListener('selectstart', onSelectStart);
+      document.removeEventListener('dragstart', onDragStart);
+    };
+  }, []);
 
   // keyboard: mirrors the reference's verified shortcuts
   useEffect(() => {
@@ -542,6 +596,7 @@ export default function App() {
           onSelectSong={selectSong}
           onSetSongColor={setSongColor}
           onDeleteSong={deleteSong}
+          onRenameSong={renameSong}
           onCopyCueToSong={copyCueToSong}
           onPlaceCue={placeCue}
           onOpenCueLists={() => setCueListsOpen((v) => !v)}
@@ -564,27 +619,21 @@ export default function App() {
 
         <section className="center">
           <div className="readouts">
-            <div className="readout">
+            <div className="readout now">
               <div className="lbl">HIỆN TẠI {playingSong && playingSong !== activeSong ? '· bài đang phát' : ''}</div>
               <div className="val" data-testid="tc-big">{snap.timecode}</div>
             </div>
-            <div className="readout">
-              <div className="lbl">PLAYHEAD · {activeSong === playingSong ? 'đang phát' : 'đang sửa'}</div>
-              <div className="val" data-testid="playhead"
-                   style={{ color: activeSong === playingSong ? undefined : '#8b949e' }}>
-                {formatTimecode(viewFrame, fps)}
+            <div className={`readout cue${nextCue ? '' : ' none'}`}>
+              <div className="name" data-testid="next-cue">
+                {nextCue?.cue?.name ?? 'không có cue nào'}
+              </div>
+              <div className="val" data-testid="next-cue-time">
+                {nextCue ? formatTimecode(nextCue.instance.start_frame, fps) : '--:--:--:--'}
               </div>
             </div>
-            <div className="readout">
+            <div className="readout left">
               <div className="lbl">CÒN LẠI</div>
               <div className="val" data-testid="remaining">{formatTimecode(remaining, fps)}</div>
-            </div>
-            <div className="readout">
-              <div className="lbl">CUE TIẾP THEO</div>
-              <div className="val small" data-testid="next-cue">
-                {nextCue?.cue?.name ?? '—'}
-              </div>
-              <div className="sub">{nextCue ? formatTimecode(nextCue.instance.start_frame, fps) : 'không có cue nào'}</div>
             </div>
           </div>
 
@@ -600,6 +649,17 @@ export default function App() {
             <span className="hint">{songCues.length} cue · {songInstances.length} lần · {songClips.length} clip · {fps} fps</span>
             <span className="spacer" />
             <span className="hint" data-testid="status">{status}</span>
+          </div>
+
+          {/* Lane toolbar: create lanes, and show which song they belong to. */}
+          <div className="lanebar" data-testid="lane-toolbar">
+            <span className="lanebar-label">LINE</span>
+            <button data-testid="add-lane-v" title="thêm line video" onClick={() => addLane('video')}>+V</button>
+            <button data-testid="add-lane-a" title="thêm line audio" onClick={() => addLane('audio')}>+A</button>
+            <button data-testid="add-lane-r" title="thêm line record" onClick={() => addLane('record')}>+R</button>
+            <span className="lanebar-hint">
+              {activeLanes.map((l) => `${l.name}${l.locked ? ' 🔒' : ''}`).join(' · ')}
+            </span>
           </div>
 
           <div className="tlwrap">
@@ -636,6 +696,15 @@ export default function App() {
                 if (!api.isTauri) return;
                 void api.moveInstance(id, f, track).then(refreshCues);
               }}
+              onMoveAudio={(id, f, lane) => {
+                if (!api.isTauri) return;
+                void api.moveAudio(id, f, lane)
+                  .then(refreshCues)
+                  .catch((e2) => setStatus(`không di chuyển được: ${e2}`));
+              }}
+              lanes={activeLanes}
+              onRemoveLane={(id) => removeLane(id)}
+              onToggleLaneLock={(id, locked) => toggleLaneLock(id, locked)}
             />
           </div>
 

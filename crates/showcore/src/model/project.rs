@@ -308,6 +308,70 @@ impl Project {
         true
     }
 
+    // ---- lanes -----------------------------------------------------------
+
+    /// Remove a lane and every item that lives on it.
+    ///
+    /// Cue *definitions* stay in the sidebar (they are the operator's cue list,
+    /// not the timeline) and the shared music library is untouched, so anything
+    /// can be dragged back later.
+    pub fn remove_lane(&mut self, lane: &str) -> bool {
+        let removed = self.folders.iter_mut().any(|f| f.remove_lane(lane));
+        if !removed { return false; }
+        self.instances.retain(|_, i| !i.track.eq_ignore_ascii_case(lane));
+        self.clips.retain(|_, c| !c.track.eq_ignore_ascii_case(lane));
+        self.revision += 1;
+        true
+    }
+
+    pub fn set_lane_locked(&mut self, lane: &str, locked: bool) -> bool {
+        let ok = self.folders.iter_mut().any(|f| f.set_lane_locked(lane, locked));
+        if ok { self.revision += 1; }
+        ok
+    }
+
+    pub fn lane_locked(&self, lane: &str) -> bool {
+        self.folders.iter().any(|f| f.is_lane_locked(lane))
+    }
+
+    /// Whether this lane may receive new items.
+    pub fn lane_accepts(&self, lane: &str) -> bool {
+        self.folders.iter().any(|f| f.tracks.iter().any(|t| t.id.eq_ignore_ascii_case(lane)))
+            && !self.lane_locked(lane)
+    }
+
+    /// Whether the item on `lane` may be edited. Selection and inspection are
+    /// always allowed; only mutations are blocked.
+    pub fn can_edit_instance(&self, instance_id: &str) -> bool {
+        match self.instances.get(instance_id) {
+            Some(i) => !self.lane_locked(&i.track),
+            None => false,
+        }
+    }
+
+    pub fn can_edit_clip(&self, clip_id: &str) -> bool {
+        match self.clips.get(clip_id) {
+            Some(c) => !self.lane_locked(&c.track),
+            None => false,
+        }
+    }
+
+    /// Rename a song. The id, its cues and its timeline are untouched.
+    ///
+    /// Duplicate names are allowed on purpose: a name is a label the operator
+    /// reads, not a key the code uses. Every lookup goes through `folder_id`.
+    pub fn rename_folder(&mut self, id: &str, name: &str) -> Result<(), ProjectError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(ProjectError::Invalid("a song needs a name".into()));
+        }
+        let f = self.folders.iter_mut().find(|f| f.id == id)
+            .ok_or_else(|| ProjectError::UnknownFolder(id.to_string()))?;
+        f.name = trimmed.to_string();
+        self.revision += 1;
+        Ok(())
+    }
+
     /// Set a song card's colour. Only the card is affected.
     pub fn set_folder_color(&mut self, id: &str, color: &str) -> Result<(), ProjectError> {
         let f = self.folders.iter_mut().find(|f| f.id == id)
@@ -368,9 +432,16 @@ impl Project {
                 "audio cannot be placed on lane {track:?}"
             )));
         }
+        let duration = (media.duration_secs.max(0.0) * fps.max(1.0)).round() as u64;
+        // One lane cannot carry two sounding clips: refuse before mutating, so a
+        // rejected placement leaves the document exactly as it was.
+        if let Some(other) = self.audio_collides(track, start_frame, duration, None) {
+            return Err(ProjectError::AudioOverlap {
+                track: track.to_string(), with: other.id.clone(),
+            });
+        }
         self.next_clip_id += 1;
         let id = format!("clip-{}", self.next_clip_id);
-        let duration = (media.duration_secs.max(0.0) * fps.max(1.0)).round() as u64;
         let song = self.active_folder_id.clone();
         self.clips.insert(id.clone(), Clip {
             id: id.clone(),
@@ -389,10 +460,73 @@ impl Project {
         Ok(id)
     }
 
-    /// The default length of a freshly created cue: three seconds of real time at
+    /// Seconds a newly created cue lasts. Real time, not a frame count, so the
+    /// same show reads the same at 25 and at 60 fps.
+    pub const DEFAULT_CUE_SECONDS: f64 = 2.0;
+
+    /// True when `[start, start+dur)` on `track` collides with another clip.
+    ///
+    /// `ignore` is the clip being moved or trimmed: without it, a no-op move would
+    /// collide with its own previous position.
+    pub fn audio_collides(&self, track: &str, start: u64, duration: u64, ignore: Option<&str>) -> Option<&Clip> {
+        self.audio_collides_in(&self.active_folder_id.clone(), track, start, duration, ignore)
+    }
+
+    /// Overlap check scoped to an explicit song.
+    pub fn audio_collides_in(&self, song: &str, track: &str, start: u64, duration: u64, ignore: Option<&str>) -> Option<&Clip> {
+        let end = start.saturating_add(duration);
+        // Lanes are per song: `a1` in one song is a different lane from `a1` in
+        // another, so the comparison is scoped to the clip's own song.
+        self.clips.values().find(|c| {
+            if Some(c.id.as_str()) == ignore { return false; }
+            if !c.track.eq_ignore_ascii_case(track) { return false; }
+            if c.folder_id.as_deref().unwrap_or(song) != song { return false; }
+            if c.media_id.is_none() { return false; }           // cue clips are not audio
+            let c_end = c.end_frame();
+            // Touching edges are fine; only real overlap is a collision.
+            start < c_end && c.start_frame < end
+        })
+    }
+
+    /// Move an audio clip along its lane, refusing anything that would overlap.
+    pub fn move_audio(&mut self, id: &str, start_frame: u64) -> Result<(), ProjectError> {
+        let clip = self.clips.get(id)
+            .ok_or_else(|| ProjectError::Invalid(format!("unknown clip {id:?}")))?;
+        let (track, dur) = (clip.track.clone(), clip.duration_frames);
+        let song = clip.folder_id.clone().unwrap_or_else(|| self.active_folder_id.clone());
+        if let Some(other) = self.audio_collides_in(&song, &track, start_frame, dur, Some(id)) {
+            return Err(ProjectError::AudioOverlap {
+                track, with: other.id.clone(),
+            });
+        }
+        let c = self.clips.get_mut(id).expect("checked above");
+        c.start_frame = start_frame;
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Change a clip's timeline window (start + length), refusing overlaps.
+    ///
+    /// Trim uses this: extending either edge must not swallow a neighbour.
+    pub fn retime_audio(&mut self, id: &str, start_frame: u64, duration_frames: u64) -> Result<(), ProjectError> {
+        let clip = self.clips.get(id)
+            .ok_or_else(|| ProjectError::Invalid(format!("unknown clip {id:?}")))?;
+        let track = clip.track.clone();
+        let song = clip.folder_id.clone().unwrap_or_else(|| self.active_folder_id.clone());
+        if let Some(other) = self.audio_collides_in(&song, &track, start_frame, duration_frames, Some(id)) {
+            return Err(ProjectError::AudioOverlap { track, with: other.id.clone() });
+        }
+        let c = self.clips.get_mut(id).expect("checked above");
+        c.start_frame = start_frame;
+        c.duration_frames = duration_frames.max(1);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// The default length of a freshly created cue: two seconds of real time at
     /// the project rate, not a fixed frame count.
     pub fn default_cue_duration_frames(&self) -> u64 {
-        (3.0 * self.rate.as_f64()).round().max(1.0) as u64
+        (Self::DEFAULT_CUE_SECONDS * self.rate.as_f64()).round().max(1.0) as u64
     }
 
     /// Reorder a cue inside its folder's cue list.
@@ -494,6 +628,8 @@ pub enum ProjectError {
     InstanceWrongFolder(String),
     #[error("cue instance {0:?} is on a lane that cannot carry cues")]
     InstanceBadTrack(String),
+    #[error("audio on lane {track:?} would overlap clip {with:?}")]
+    AudioOverlap { track: String, with: String },
     #[error("duplicate folder id {0:?}")]
     DuplicateFolder(String),
     #[error("unknown folder {0:?}")]
@@ -876,10 +1012,15 @@ mod instance_tests {
 
     #[test]
     fn default_duration_is_three_seconds_at_the_project_rate() {
-        assert_eq!(Project::new("t").default_cue_duration_frames(), 90);
+        // 2 seconds of real time at the project rate.
+        assert_eq!(Project::new("t").default_cue_duration_frames(), 60);
         let mut p = Project::new("t");
         p.rate = crate::time::Rate::new(25, 1);
-        assert_eq!(p.default_cue_duration_frames(), 75);
+        assert_eq!(p.default_cue_duration_frames(), 50);
+        p.rate = crate::time::Rate::new(50, 1);
+        assert_eq!(p.default_cue_duration_frames(), 100);
+        p.rate = crate::time::Rate::new(60, 1);
+        assert_eq!(p.default_cue_duration_frames(), 120);
     }
 
     #[test]
@@ -1040,5 +1181,267 @@ mod clip_placement_tests {
         assert_eq!(p.clips.len(), 2);
         assert_eq!(p.clips[&a].start_frame, 0);
         assert_eq!(p.clips[&b].start_frame, 600);
+    }
+}
+
+#[cfg(test)]
+mod audio_overlap_tests {
+    //! Two audio clips on the SAME lane must never sound at once: summing two
+    //! uncorrelated files on one lane is what made the mix rattle. Different lanes
+    //! are allowed to overlap, because that is how a show layers music.
+    use super::*;
+
+    fn song() -> Project {
+        let mut p = Project::new("t");
+        p.rate = crate::time::Rate::FPS_30;
+        p.media.push(MediaRef {
+            id: "m1".into(), name: "a.wav".into(), relative_path: "media/a.wav".into(),
+            original_path: None, sha256: None, duration_secs: 60.0, sample_rate: 48000,
+        });
+        p
+    }
+
+    fn place(p: &mut Project, lane: &str, start: u64, fps: f64) -> String {
+        p.place_audio("m1", lane, start, fps).unwrap()
+    }
+
+    #[test]
+    fn two_clips_that_overlap_on_one_lane_are_refused() {
+        let mut p = song();
+        let fps = 30.0;
+        // 0..60s then 40s..100s on the same lane: 40..60 overlaps.
+        place(&mut p, "a1", 0, fps);
+        let err = p.place_audio("m1", "a1", 40 * 30, fps);
+        assert!(err.is_err(), "overlapping audio on one lane must be refused");
+        assert_eq!(p.clips.len(), 1, "a refused placement must not add a clip");
+    }
+
+    #[test]
+    fn clips_that_touch_but_do_not_overlap_are_allowed() {
+        let mut p = song();
+        let fps = 30.0;
+        let first = place(&mut p, "a1", 0, fps);          // 0..60s
+        let end = p.clips[&first].end_frame();
+        let second = p.place_audio("m1", "a1", end, fps);
+        assert!(second.is_ok(), "back-to-back clips are not an overlap");
+    }
+
+    #[test]
+    fn overlapping_on_different_lanes_is_allowed() {
+        let mut p = song();
+        let fps = 30.0;
+        place(&mut p, "a1", 0, fps);
+        let second = p.place_audio("m1", "a2", 10 * 30, fps);
+        assert!(second.is_ok(), "layering across lanes is the point of having lanes");
+        assert_eq!(p.clips.len(), 2);
+    }
+
+    #[test]
+    fn moving_a_clip_into_an_overlap_is_refused_and_changes_nothing() {
+        let mut p = song();
+        let fps = 30.0;
+        let a = place(&mut p, "a1", 0, fps);              // 0..60
+        let b = place(&mut p, "a1", 90 * 30, fps);        // 90..150
+        let before = p.clips[&b].clone();
+        let moved = p.move_audio(&b, 30 * 30);            // would land on top of a
+        assert!(moved.is_err(), "a move into an overlap must be refused");
+        let after = &p.clips[&b];
+        assert_eq!(after.start_frame, before.start_frame, "position must not change");
+        assert_eq!(after.source_in_secs, before.source_in_secs);
+        assert_eq!(after.source_out_secs, before.source_out_secs);
+        let _ = a;
+    }
+
+    #[test]
+    fn trimming_into_an_overlap_is_refused() {
+        let mut p = song();
+        let fps = 30.0;
+        place(&mut p, "a1", 0, fps);                      // 0..60
+        let b = place(&mut p, "a1", 70 * 30, fps);        // 70..130
+        let before = p.clips[&b].clone();
+        // Extending b leftwards would make it start before a ends.
+        assert!(p.retime_audio(&b, 50 * 30, before.duration_frames).is_err());
+        assert_eq!(p.clips[&b].start_frame, before.start_frame);
+    }
+
+    #[test]
+    fn a_clip_may_overlap_itself_only_after_it_is_removed() {
+        // Sanity: the check must ignore the clip being moved, or a no-op move would
+        // falsely collide with its own old position.
+        let mut p = song();
+        let fps = 30.0;
+        let a = place(&mut p, "a1", 0, fps);
+        assert!(p.move_audio(&a, 5 * 30).is_ok(), "moving within itself is fine");
+        assert_eq!(p.clips[&a].start_frame, 5 * 30);
+    }
+}
+
+#[cfg(test)]
+mod song_name_tests {
+    //! A song's name is a label, not an identity. Several songs may share one —
+    //! a show has many "Opening" sections — and every operation must key on
+    //! `folder_id`, so renaming one never touches another.
+    use super::*;
+
+    #[test]
+    fn a_song_can_be_renamed_without_changing_its_id() {
+        let mut p = Project::new("t");
+        let id = p.folders[0].id.clone();
+        p.rename_folder(&id, "Opening Show").unwrap();
+        assert_eq!(p.folders[0].name, "Opening Show");
+        assert_eq!(p.folders[0].id, id, "the id must never change");
+    }
+
+    #[test]
+    fn duplicate_song_names_are_allowed() {
+        let mut p = Project::new("t");
+        let id = p.folders[0].id.clone();
+        p.add_folder("f2", "Bài 2").unwrap();
+        p.rename_folder(&id, "Opening").unwrap();
+        p.rename_folder("f2", "Opening").unwrap();
+        assert_eq!(p.folders.iter().filter(|f| f.name == "Opening").count(), 2,
+                   "two songs may share a name");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn renaming_one_of_two_same_named_songs_leaves_the_other_alone() {
+        let mut p = Project::new("t");
+        let a = p.folders[0].id.clone();
+        p.add_folder("b", "Opening").unwrap();
+        p.rename_folder(&a, "Opening").unwrap();
+        p.rename_folder("b", "Finale").unwrap();
+        assert_eq!(p.folders.iter().find(|f| f.id == a).unwrap().name, "Opening");
+        assert_eq!(p.folders.iter().find(|f| f.id == "b").unwrap().name, "Finale");
+    }
+
+    #[test]
+    fn rename_keeps_cues_instances_and_timeline_intact() {
+        let mut p = Project::new("t");
+        let id = p.folders[0].id.clone();
+        let mut c = Cue::new("q1", "OPENING");
+        c.folder_id = Some(id.clone());
+        p.add_cue_to_folder(c, &id).unwrap();
+        let cue = p.cues.get("q1").unwrap().clone();
+        p.add_instance(CueInstance::from_cue("i1", &cue, 120, "v1")).unwrap();
+        p.rename_folder(&id, "Renamed").unwrap();
+        assert!(p.cues.contains_key("q1"), "cues stay with the song");
+        assert_eq!(p.instances["i1"].start_frame, 120, "timeline is untouched");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn renaming_an_unknown_song_is_an_error() {
+        let mut p = Project::new("t");
+        assert!(p.rename_folder("nope", "x").is_err());
+    }
+
+    #[test]
+    fn an_empty_name_is_refused_rather_than_creating_an_unlabelled_song() {
+        let mut p = Project::new("t");
+        let id = p.folders[0].id.clone();
+        assert!(p.rename_folder(&id, "   ").is_err());
+        assert_eq!(p.folders[0].name, "Chính");
+    }
+}
+
+#[cfg(test)]
+mod lane_ops_tests {
+    //! Deleting or locking a lane touches only that lane's items, and never the
+    //! shared music library or the cue definitions in the sidebar.
+    use super::*;
+    use crate::model::cue::Cue;
+    use crate::model::instance::CueInstance;
+
+    fn project() -> Project {
+        let mut p = Project::new("t");
+        p.rate = crate::time::Rate::FPS_30;
+        p.media.push(MediaRef {
+            id: "m1".into(), name: "a.wav".into(), relative_path: "media/a.wav".into(),
+            original_path: None, sha256: None, duration_secs: 20.0, sample_rate: 48000,
+        });
+        let mut c = Cue::new("q1", "OPENING");
+        c.osc_address = "/x".into();
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("q1").unwrap().clone();
+        p.add_instance(CueInstance::from_cue("i-v3", &cue, 0, "v3")).unwrap();
+        p.add_instance(CueInstance::from_cue("i-v2", &cue, 120, "v2")).unwrap();
+        p
+    }
+
+    #[test]
+    fn deleting_a_cue_lane_removes_only_its_instances() {
+        let mut p = project();
+        assert!(p.remove_lane("v2"));
+        assert!(p.instances.get("i-v2").is_none(), "instances on the lane go");
+        assert!(p.instances.get("i-v3").is_some(), "instances on other lanes stay");
+        assert!(p.cues.contains_key("q1"), "the cue definition is untouched");
+    }
+
+    #[test]
+    fn deleting_an_audio_lane_removes_clips_but_keeps_the_library() {
+        let mut p = project();
+        let clip = p.place_audio("m1", "a1", 0, 30.0).unwrap();
+        assert!(p.remove_lane("a1"));
+        assert!(p.clips.get(&clip).is_none(), "clips on the lane go");
+        assert_eq!(p.media.len(), 1, "the shared music library survives");
+    }
+
+    #[test]
+    fn deleting_a_lane_does_not_touch_items_on_other_audio_lanes() {
+        let mut p = project();
+        p.folders[0].add_lane(crate::model::timeline::TrackKind::Audio).unwrap();
+        let a1 = p.place_audio("m1", "a1", 0, 30.0).unwrap();
+        let a2 = p.place_audio("m1", "a2", 0, 30.0).unwrap();
+        assert!(p.remove_lane("a1"));
+        assert!(p.clips.get(&a1).is_none());
+        assert!(p.clips.get(&a2).is_some(), "another audio lane keeps its clips");
+    }
+
+    #[test]
+    fn the_last_lane_cannot_be_removed() {
+        let mut p = Project::new("t");
+        while p.folders[0].tracks.len() > 1 {
+            let id = p.folders[0].tracks[0].id.clone();
+            p.remove_lane(&id);
+        }
+        let last = p.folders[0].tracks[0].id.clone();
+        assert!(!p.remove_lane(&last), "a timeline needs at least one lane");
+        assert_eq!(p.folders[0].tracks.len(), 1);
+    }
+
+    #[test]
+    fn locking_a_lane_blocks_edits_to_its_items() {
+        let mut p = project();
+        p.set_lane_locked("v2", true);
+        assert!(p.lane_locked("v2"));
+        assert!(!p.can_edit_instance("i-v2"), "an instance on a locked lane is read-only");
+        assert!(p.can_edit_instance("i-v3"), "another lane stays editable");
+    }
+
+    #[test]
+    fn unlocking_restores_editing() {
+        let mut p = project();
+        p.set_lane_locked("v2", true);
+        p.set_lane_locked("v2", false);
+        assert!(p.can_edit_instance("i-v2"));
+    }
+
+    #[test]
+    fn a_locked_lane_is_not_a_place_to_drop() {
+        let mut p = project();
+        p.set_lane_locked("v1", true);
+        assert!(!p.lane_accepts("v1"), "a locked lane refuses drops");
+        assert!(p.lane_accepts("v3"));
+    }
+
+    #[test]
+    fn locking_does_not_stop_existing_items_from_playing() {
+        // Lock is an editing guard, not a mute control.
+        let mut p = project();
+        p.set_lane_locked("v3", true);
+        assert!(p.instances.get("i-v3").is_some());
+        assert!(p.instances["i-v3"].enabled, "playback state is unchanged by a lock");
     }
 }

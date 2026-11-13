@@ -201,6 +201,11 @@ impl AudioSource for FileSource {
             // if the container cannot report a timestamp, assume it landed on target
             .unwrap_or(frame);
 
+        // A seek moves the container, not the codec. Compressed frames carry state
+        // across packet boundaries (MP3 MDCT overlap and bit reservoir), so decoding
+        // after a seek without resetting yields garbage — measured as 55% THD+N on
+        // MP3 while the same file decoded sequentially measured 0.01%.
+        self.decoder.reset();
         self.buffer.clear();
         self.buffer_pos = 0;
         self.buffer_frame = landed;
@@ -291,6 +296,41 @@ mod tests {
         s.seek(441_000); // 10 s @44.1k
         let b = s.read(&mut buf, 1024);
         assert!(b > 0, "must decode after seek");
+    }
+
+    #[test]
+    fn compressed_audio_survives_the_resampled_mix_path() {
+        // Regression: the mixer used to seek the source at the start of every
+        // block so the resampler's kernel had look-behind. WAV tolerates that
+        // (seeks are sample-accurate) but compressed formats do not: the block
+        // came back at a slightly different offset each time, so every ~10 ms
+        // boundary carried a step. Measured 55% THD+N and a 0.13 sample step on
+        // MP3, heard as constant rasp; streaming decode measures <=0.02% and
+        // <=0.008. The step metric is the cheap, deterministic proxy.
+        let wav = tones_dir().join("tone-30s.wav");
+        let mp3 = tones_dir().join("tone-3min.mp3");
+        if !wav.exists() || !mp3.exists() { return; }
+        for p in [&wav, &mp3] {
+            let src = FileSource::open(p).expect("open");
+            let mut m = crate::audio::mixer::Mixer::new(crate::time::Rate::FPS_30);
+            m.add_voice(crate::audio::mixer::Voice::new("v", Box::new(src), 0));
+            let mut buf = vec![0.0f32; 1024 * 2];
+            let mut pos = 0.0;
+            let mut out = Vec::new();
+            while out.len() < 48_000 * 2 * 2 {
+                pos = m.render_at(pos, &mut buf, 2, 48_000);
+                out.extend_from_slice(&buf);
+            }
+            // Skip the first second, where the kernel is warming up.
+            let tail = &out[48_000 * 2..];
+            let step = tail
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(step < 0.02,
+                    "{}: max sample step {step} means a discontinuity at a block boundary",
+                    p.display());
+        }
     }
 
     #[test]

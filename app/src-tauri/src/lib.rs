@@ -146,6 +146,20 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                             }
                         }
                     }
+                    // Tell the mixer which song may sound.
+                    //
+                    // This is the single gate for two bugs: audio from the previous
+                    // song kept playing after a switch, and a paused show kept
+                    // re-rendering the frozen block (sound with a stopped clock).
+                    // Paused and stopped both mean "no timeline audio", while the
+                    // library preview keeps its own lifecycle.
+                    let audible = if g.engine.clock().state() == showcore::TransportState::Playing {
+                        g.engine.playing_song().map(|s| s.to_string())
+                    } else {
+                        None
+                    };
+                    g.mixer_handle.inner_mut().set_audible_song(audible);
+
                     if g.engine.clock().state() == showcore::TransportState::Playing {
                         let _ = g.engine.tick(&mut sink);
                     }
@@ -291,6 +305,18 @@ fn folder_dtos(g: &Inner) -> Vec<FolderDto> {
         offset_frames: f.offset_frames,
         children: f.children.clone(),
         id: f.id.clone(), name: f.name.clone(), cue_count: f.children.len(),
+        // Lanes are per song and created at runtime, so the UI must read them
+        // rather than assume the default V3/V2/V1/A1/R1 layout.
+        tracks: f.tracks.iter().map(|t| TrackDto {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            kind: match t.kind {
+                showcore::model::TrackKind::Video => "video",
+                showcore::model::TrackKind::Audio => "audio",
+                showcore::model::TrackKind::Record => "record",
+            },
+            locked: t.locked,
+        }).collect(),
     }).collect()
 }
 
@@ -358,6 +384,14 @@ struct ClipDto {
 }
 
 #[derive(serde::Serialize)]
+struct TrackDto {
+    id: String,
+    name: String,
+    kind: &'static str,
+    locked: bool,
+}
+
+#[derive(serde::Serialize)]
 struct FolderDto {
     id: String,
     name: String,
@@ -368,6 +402,8 @@ struct FolderDto {
     /// Cue ids in this folder, in order.
     children: Vec<String>,
     cue_count: usize,
+    /// Lanes of this song, in display order.
+    tracks: Vec<TrackDto>,
 }
 
 /// Lightweight transport snapshot, polled at frame rate.
@@ -538,6 +574,9 @@ fn add_cue_at(st: State<AppState>, frame: u64, track: String) -> Result<serde_js
     if !showcore::model::is_cue_lane(&track) {
         return Err(format!("lane {track:?} cannot carry cues"));
     }
+    if g.project.lane_locked(&track) {
+        return Err("lane is locked".into());
+    }
     g.next_id += 1;
     let n = g.next_id;
     let cue_id = format!("cue-{n}");
@@ -567,6 +606,9 @@ fn add_instance(st: State<AppState>, cue_id: String, frame: u64, track: String) 
     let mut g = st.lock();
     g.next_id += 1;
     let id = format!("inst-{}", g.next_id);
+    if !g.project.lane_accepts(&track) {
+        return Err("lane is locked or missing".into());
+    }
     let cue = g.project.cues.get(&cue_id).cloned().ok_or_else(|| format!("no cue {cue_id}"))?;
     let inst = showcore::model::CueInstance::from_cue(&id, &cue, frame, &track);
     edit(&mut g, |p| p.add_instance(inst).map_err(|e| e.to_string()))?;
@@ -584,6 +626,10 @@ fn remove_instance(st: State<AppState>, id: String) {
 fn move_instance(st: State<AppState>, id: String, frame: u64, track: Option<String>) -> Result<(), String> {
     let mut g = st.lock();
     edit(&mut g, |p| {
+        if !p.can_edit_instance(&id) { return Err("lane is locked".into()); }
+        if let Some(t) = &track {
+            if p.lane_locked(t) { return Err("target lane is locked".into()); }
+        }
         let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
         inst.start_frame = frame;
         if let Some(t) = track {
@@ -606,6 +652,9 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
     edit(&mut g, |p| {
         let cue_id = p.instances.get(&id).map(|i| i.cue_id.clone())
             .ok_or_else(|| format!("no instance {id}"))?;
+        if !p.can_edit_instance(&id) {
+            return Err("lane is locked".into());
+        }
         match field.as_str() {
             // shared, written through to the cue
             "name" | "osc_address" | "color" => {
@@ -735,6 +784,83 @@ fn remove_folder(st: State<AppState>, id: String) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Rename a song. Duplicate names are allowed; the id never changes.
+#[tauri::command]
+fn rename_folder(st: State<AppState>, id: String, name: String) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| p.rename_folder(&id, &name).map_err(|e| e.to_string()))
+}
+
+/// Create a lane of the given kind (`video`, `audio`, `record`).
+#[tauri::command]
+fn add_lane(st: State<AppState>, kind: String) -> Result<String, String> {
+    let mut g = st.lock();
+    let k = match kind.as_str() {
+        "video" | "v" => showcore::model::TrackKind::Video,
+        "audio" | "a" => showcore::model::TrackKind::Audio,
+        "record" | "r" => showcore::model::TrackKind::Record,
+        other => return Err(format!("unknown lane kind {other:?}")),
+    };
+    let song = g.project.active_folder_id.clone();
+    let mut out = String::new();
+    edit(&mut g, |p| {
+        let f = p.folders.iter_mut().find(|f| f.id == song)
+            .ok_or_else(|| format!("no song {song}"))?;
+        out = f.add_lane(k)?;
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Delete a lane with everything on it. Cue definitions and the music library stay.
+#[tauri::command]
+fn remove_lane(st: State<AppState>, id: String) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| {
+        if p.remove_lane(&id) { Ok(()) } else { Err("cannot delete that lane".into()) }
+    })
+}
+
+#[tauri::command]
+fn set_lane_locked(st: State<AppState>, id: String, locked: bool) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| {
+        if p.set_lane_locked(&id, locked) { Ok(()) } else { Err(format!("no lane {id}")) }
+    })
+}
+
+/// Move an audio clip along its lane, refusing overlaps.
+#[tauri::command]
+fn move_audio(st: State<AppState>, id: String, frame: u64, lane: Option<String>) -> Result<(), String> {
+    let mut g = st.lock();
+    let fps = g.project.rate.as_f64();
+    edit(&mut g, |p| {
+        let clip = p.clips.get(&id).ok_or_else(|| format!("no clip {id}"))?.clone();
+        if p.lane_locked(&clip.track) {
+            return Err("lane is locked".into());
+        }
+        if let Some(to) = lane {
+            if !showcore::model::is_audio_lane(&to) {
+                return Err(format!("{to:?} cannot carry audio"));
+            }
+            if p.lane_locked(&to) {
+                return Err("target lane is locked".into());
+            }
+            // Moving across lanes also needs its own overlap check.
+            if let Some(other) = p.audio_collides_in(
+                clip.folder_id.as_deref().unwrap_or(&p.active_folder_id),
+                &to, frame, clip.duration_frames, Some(&id)) {
+                return Err(format!("chồng lấn với clip {}", other.id));
+            }
+            let c = p.clips.get_mut(&id).expect("checked");
+            c.track = to;
+        }
+        p.move_audio(&id, frame).map_err(|e| e.to_string())?;
+        let _ = fps;
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -1003,9 +1129,20 @@ fn trim_clip(st: State<AppState>, id: String, edge: String, frame: u64) -> Resul
     let mut g = st.lock();
     let fps = g.project.rate.as_f64();
     let e = if edge == "left" { showcore::edit::Edge::Left } else { showcore::edit::Edge::Right };
+    if let Some(c) = g.project.clips.get(&id) {
+        if g.project.lane_locked(&c.track) {
+            return Err("lane is locked".into());
+        }
+    }
     let res = showcore::edit::trim_clip(&g.project, &id, e, frame, fps)
         .map_err(|e| e.to_string())?;
     edit(&mut g, |p| {
+        // Extending an edge must not swallow a neighbour on the same lane.
+        let song = res.clip.folder_id.clone().unwrap_or_else(|| p.active_folder_id.clone());
+        if let Some(other) = p.audio_collides_in(
+            &song, &res.clip.track, res.clip.start_frame, res.clip.duration_frames, Some(&id)) {
+            return Err(format!("chồng lấn với clip {}", other.id));
+        }
         p.clips.insert(id.clone(), res.clip.clone());
         Ok(())
     })?;
@@ -1324,6 +1461,15 @@ fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
     g.engine.stop();
+    // A new project must be a new world: no song, cue, audio voice or preview
+    // from the previous document may survive. Without this, a fresh project kept
+    // playing the music of the one before it.
+    g.engine.stop();
+    g.engine.play_song(None);
+    g.engine.clear_playheads();
+    g.mixer_handle.inner_mut().take_voices();
+    g.mixer_handle.inner_mut().clear_preview();
+    g.mixer_handle.inner_mut().set_audible_song(None);
     g.package = None;
     g.dirty = false;
     g.history.clear();
@@ -1539,6 +1685,9 @@ fn place_audio(st: State<AppState>, media_id: String, track: String, start_frame
         return Err("media file missing".into());
     }
     let fps = g.project.rate.as_f64();
+    if !g.project.lane_accepts(&track) {
+        return Err("lane is locked or missing".into());
+    }
     let mut id = String::new();
     // Routed through `edit` so the revision bumps (the UI refetches on revision)
     // and the engine is refreshed. Writing `clips` directly used to leave a placed
@@ -1580,6 +1729,13 @@ fn audio_start(st: State<AppState>) -> Result<bool, String> {
                 let off = (clip.source_in_secs.max(0.0) * src_rate as f64).round() as u64;
                 sm.add_source_at(clip.id.clone(), Box::new(src), clip.start_frame,
                                  clip.duration_frames, off);
+                // Tag with the owning song: the mixer then only renders the song
+                // that is actually playing.
+                let song = clip.folder_id.clone();
+                let cid = clip.id.clone();
+                if let Some(v) = sm.inner_mut().voices_mut().iter_mut().find(|v| v.id == cid) {
+                    v.folder = song;
+                }
             }
         }
     }
@@ -1607,7 +1763,11 @@ fn audio_add_clip(st: State<AppState>, clip_id: String) -> Result<(), String> {
     // shared mixer handle by rebuilding the sink is not possible, so we keep a
     // mixer handle on the state instead.
     let _ = bridge;
-    g.mixer_handle.add_source(clip_id, Box::new(src), clip.start_frame, clip.duration_frames);
+    let song = clip.folder_id.clone();
+    g.mixer_handle.add_source(clip_id.clone(), Box::new(src), clip.start_frame, clip.duration_frames);
+    if let Some(v) = g.mixer_handle.inner_mut().voices_mut().iter_mut().find(|v| v.id == clip_id) {
+        v.folder = song;
+    }
     Ok(())
 }
 
@@ -1870,7 +2030,8 @@ pub fn run() {
             full_snapshot, transport_play, transport_pause, transport_stop,
             transport_seek, transport_nudge, set_output_mode,
             add_cue, add_cue_at, add_instance, remove_instance, move_instance, set_instance_field,
-            select_folder, remove_folder, set_folder_color, copy_cue_to_folder,
+            select_folder, remove_folder, set_folder_color, copy_cue_to_folder, rename_folder,
+            add_lane, remove_lane, set_lane_locked, move_audio,
             remove_cue, set_cue_field,
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
             save_project, load_project, diagnostics,

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import type { Cue, Snapshot } from './api';
 import MediaLibrary from './MediaLibrary';
 import { SONG_COLORS } from './uiFormat';
-import { beginDrag, endDrag, finishDrag, DRAG_THRESHOLD_PX } from './dragPayload';
+import { beginDrag, beginGesture, endedGesture, endGesture, finishDrag } from './dragPayload';
 
 // The left column: a gold tab bar, then either the "Bài" (song) view or the
 // "Nhạc" view. Branding and transport live in the top chrome (MenuBar), so the
@@ -45,6 +45,8 @@ interface Props {
   onSetSongColor: (id: string, color: string) => void;
   onDeleteSong: (id: string) => void;
   /** Copy a cue into another song's list (no timeline change). */
+  /** Rename a song. Duplicate names are allowed. */
+  onRenameSong: (id: string, name: string) => void;
   onCopyCueToSong: (cueId: string, target: string) => void;
   /** Place a cue on the timeline of the song being edited. */
   onPlaceCue: (cueId: string, frame: number) => void;
@@ -57,7 +59,7 @@ interface Props {
 export default function LeftColumn({
   snap, fps, view, onView, selected, onSelect,
   onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio,
-  onSelectSong, onSetSongColor, onDeleteSong, onCopyCueToSong, onPlaceCue,
+  onSelectSong, onSetSongColor, onDeleteSong, onRenameSong, onCopyCueToSong, onPlaceCue,
   onOpenCueLists, cueListsOpen = false,
 }: Props) {
   const [filter, setFilter] = useState('');
@@ -66,6 +68,11 @@ export default function LeftColumn({
   const [palette, setPalette] = useState<string | null>(null);
   const [dragCue, setDragCue] = useState<string | null>(null);
   const [dropSong, setDropSong] = useState<string | null>(null);
+  /** Song being renamed inline, and the draft text. */
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [draft, setDraft] = useState('');
+  /** Song context menu (rename / delete). */
+  const [songMenu, setSongMenu] = useState<{ id: string; x: number; y: number } | null>(null);
 
   const active = snap.active_folder;
   const playing = snap.playing_song ?? null;
@@ -182,6 +189,11 @@ export default function LeftColumn({
                          data-testid={`folder-${f.id}`}
                          style={f.color ? { background: `${f.color}1f`, borderColor: f.color } : undefined}
                          onClick={() => onSelectSong(f.id)}
+                         onContextMenu={(e) => {
+                           e.preventDefault();
+                           e.stopPropagation();
+                           setSongMenu({ id: f.id, x: e.clientX, y: e.clientY });
+                         }}
                          onDragOver={(e) => { if (dragCue) { e.preventDefault(); setDropSong(f.id); } }}
                          onDragLeave={() => setDropSong((d) => (d === f.id ? null : d))}
                          onDrop={(e) => {
@@ -205,7 +217,42 @@ export default function LeftColumn({
                           onClick={(e) => { e.stopPropagation(); toggle(f.id); }}>
                       {collapsed.has(f.id) ? '▶' : '▼'}
                     </span>
-                    <span className="lc-fname">{f.name}</span>
+                    {renaming === f.id ? (
+                      // Inline rename: Enter commits, Escape abandons.
+                      <input
+                        className="lc-rename"
+                        data-testid={`folder-rename-${f.id}`}
+                        autoFocus
+                        value={draft}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setDraft(e.target.value)}
+                        onBlur={() => {
+                          const v = draft.trim();
+                          if (v && v !== f.name) onRenameSong(f.id, v);
+                          setRenaming(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            const v = draft.trim();
+                            if (v && v !== f.name) onRenameSong(f.id, v);
+                            setRenaming(null);
+                          } else if (e.key === 'Escape') {
+                            setRenaming(null);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <span className="lc-fname"
+                            title="nhấp đúp để đổi tên"
+                            data-testid={`folder-name-${f.id}`}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              setDraft(f.name);
+                              setRenaming(f.id);
+                            }}>
+                        {f.name}
+                      </span>
+                    )}
                     {isPlaying && <span className="lc-live" data-testid={`folder-playing-${f.id}`}>▶</span>}
                     <span className="lc-pill" title="số lần trên timeline">{count}</span>
                     <span className="lc-ico" title="màu bài"
@@ -246,16 +293,18 @@ export default function LeftColumn({
                                 className={selected.has(c.id) ? 'sel' : ''}
                                 data-testid={`cue-row-${c.id}`}
                                 onPointerDown={(e) => {
-                                  // Arm a pointer drag. A plain click still selects,
-                                  // because the timeline only acts once the pointer
-                                  // has actually moved.
+                                  // A press may become a drag; only movement past the
+                                  // threshold commits to one, so a plain click still
+                                  // selects. Suppressing text selection is handled
+                                  // globally in App while a gesture is live.
+                                  e.preventDefault();
                                   const x0 = e.clientX, y0 = e.clientY;
                                   const id = c.id;
                                   setDragCue(id);
+                                  beginGesture(x0, y0);
                                   let armed = false;
                                   const start = (ev: PointerEvent) => {
-                                    if (Math.abs(ev.clientX - x0) > DRAG_THRESHOLD_PX
-                                     || Math.abs(ev.clientY - y0) > DRAG_THRESHOLD_PX) {
+                                    if (endedGesture(ev.clientX, ev.clientY)) {
                                       armed = true;
                                       beginDrag({ kind: 'cue', id, label: c.name }, x0, y0);
                                       window.removeEventListener('pointermove', start);
@@ -267,7 +316,7 @@ export default function LeftColumn({
                                     // A real drag announces itself so the timeline
                                     // can accept it; a plain click stays a click.
                                     if (armed) finishDrag(ev.clientX, ev.clientY);
-                                    else endDrag();
+                                    else endGesture();
                                     setDragCue(null);
                                     setDropSong(null);
                                   }, { once: true });
@@ -288,6 +337,22 @@ export default function LeftColumn({
                 </section>
               );
             })}
+            {songMenu && (
+              <div className="ctxmenu lc-songmenu"
+                   style={{ left: songMenu.x, top: songMenu.y, position: 'fixed' }}
+                   data-testid="song-menu"
+                   onMouseLeave={() => setSongMenu(null)}>
+                <button data-testid="song-menu-rename"
+                        onClick={() => {
+                          const f = folders.find((x) => x.id === songMenu.id);
+                          setDraft(f?.name ?? '');
+                          setRenaming(songMenu.id);
+                          setSongMenu(null);
+                        }}>Rename</button>
+                <button className="danger" data-testid="song-menu-delete"
+                        onClick={() => { onDeleteSong(songMenu.id); setSongMenu(null); }}>Delete</button>
+              </div>
+            )}
             {folders.length === 0 && (
               <div className="lc-empty">Chưa có bài — nhấn + Bài</div>
             )}

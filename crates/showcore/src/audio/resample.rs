@@ -151,6 +151,47 @@ impl SincResampler {
         n
     }
 
+    /// Render one channel out of an interleaved block.
+    ///
+    /// Resampling each channel separately (rather than collapsing to mono) keeps
+    /// stereo material stereo, which the first version did not.
+    pub fn process_channel_into(
+        &mut self,
+        input: &[f32],
+        in_ch: usize,
+        in_channel: usize,
+        out: &mut [f32],
+        out_ch: usize,
+        out_channel: usize,
+        out_len: usize,
+        phase: f64,
+    ) -> usize {
+        if self.table.is_empty() { self.ensure_table(); }
+        let in_ch = in_ch.max(1);
+        let out_ch = out_ch.max(1);
+        if in_channel >= in_ch || out_channel >= out_ch { return 0; }
+        let n = out_len.min(out.len() / out_ch);
+        let half = self.zc as isize;
+        let taps = self.zc * 2 + 1;
+        let in_frames = input.len() / in_ch;
+        for i in 0..n {
+            let center = phase + i as f64 * self.step;
+            let base = center.floor() as isize;
+            let frac = center - base as f64;
+            let pi = ((frac * PHASES as f64) as usize).min(PHASES - 1);
+            let row = &self.table[pi * taps..(pi + 1) * taps];
+            let mut acc = 0.0f32;
+            let start = base - half;
+            for (ti, h) in row.iter().enumerate() {
+                let idx = start + ti as isize;
+                if idx < 0 || idx >= in_frames as isize { continue; }
+                acc += input[idx as usize * in_ch + in_channel] * h;
+            }
+            out[i * out_ch + out_channel] = acc;
+        }
+        n
+    }
+
     /// Allocating wrapper retained for tests and offline callers.
     pub fn process(&mut self, input: &[f32], out_len: usize, phase: f64) -> Vec<f32> {
         let mut out = vec![0.0f32; out_len];

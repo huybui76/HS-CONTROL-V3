@@ -357,8 +357,10 @@ mod relink_tests {
         d
     }
 
-    fn ctx() -> (Project, PathBuf) {
-        let d = pkg("ctx");
+    /// Each test needs its own directory: the suite runs tests in parallel and a
+    /// shared path made two of them delete each other's files.
+    fn ctx(tag: &str) -> (Project, PathBuf) {
+        let d = pkg(tag);
         let mut p = Project::new("t");
         p.media.push(MediaRef {
             id: "m1".into(), name: "Em.mp3".into(), relative_path: "media/gone.mp3".into(),
@@ -380,14 +382,14 @@ mod relink_tests {
 
     #[test]
     fn a_missing_file_is_reported_while_the_appearances_survive() {
-        let (p, d) = ctx();
+        let (p, d) = ctx("missing");
         assert!(is_missing(&d, &p.media[0]));
         assert_eq!(p.clips.len(), 2, "a missing file must never drop appearances");
     }
 
     #[test]
     fn restoring_the_file_makes_it_present_again_without_touching_clips() {
-        let (p, d) = ctx();
+        let (p, d) = ctx("restore");
         // "Relink": the file becomes reachable again under the same relative path.
         std::fs::write(d.join("media/gone.mp3"), b"audio").unwrap();
         assert!(!is_missing(&d, &p.media[0]));
@@ -399,7 +401,7 @@ mod relink_tests {
 
     #[test]
     fn the_media_id_is_the_stable_link() {
-        let (mut p, d) = ctx();
+        let (mut p, d) = ctx("stable");
         // A relink rewrites the path/sha/duration but keeps the id.
         let before_ids: Vec<String> = p.clips.values().filter_map(|c| c.media_id.clone()).collect();
         std::fs::write(d.join("media/gone.mp3"), b"new audio").unwrap();

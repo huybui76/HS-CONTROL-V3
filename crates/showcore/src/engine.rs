@@ -124,6 +124,14 @@ impl PlaybackEngine {
         self.playheads.get(song).copied().unwrap_or(0)
     }
 
+    /// Forget every remembered editing position.
+    ///
+    /// Used when opening a different document: a position from the previous
+    /// project must not be inherited by a song that happens to share its id.
+    pub fn clear_playheads(&mut self) {
+        self.playheads.clear();
+    }
+
     /// Move a song's editing playhead. This is what seeking while *looking* at a
     /// song does; it must not disturb the transport of a different song that is
     /// currently playing.

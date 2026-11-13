@@ -9,7 +9,7 @@
   --line:#2d2e35;      /* hairline rules */
   --line2:#3a3b43;     /* emphasised rule */
   --fg:#c9d1d9;--dim:#8b949e;--dim2:#6b7280;
-  --green:#46f0b0;--red:#f85149;--amber:#d29922;--blue:#58a6ff}
+  --green:#46f0b0;--red:#f85149;--amber:#d29922;--blue:#58a6ff;--orange:#ff963a}
 *{box-sizing:border-box}
 html,body,#root{height:100%;margin:0}
 body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
@@ -208,7 +208,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .pane h4 .spacer{flex:1}
 
 /* big transport readout, like the reference's HIỆN TẠI / CÒN LẠI / CUE TIẾP THEO */
-.readouts{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:5px 7px;
+.readouts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:5px 7px;
   background:var(--bg);border-bottom:1px solid var(--line);min-height:50px;flex:none}
 .readout{background:#11161d;border:1px solid var(--line);border-radius:5px;
   padding:6px 8px;text-align:center}
@@ -217,6 +217,19 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   color:var(--green);letter-spacing:1px;margin-top:2px}
 .readout .val.small{font-size:13px}
 .readout .sub{font-size:9px;color:var(--dim);margin-top:2px}
+/* The show clock is the one value the operator glances at, so it owns the accent. */
+.readout.now{border-color:#5a3a1e;background:linear-gradient(180deg,#1b120a,#0d0c11 62%)}
+.readout.now .lbl{color:#c9894f}
+.readout.now .val{color:var(--orange)}
+/* Next cue: no label, name above its time so the cue reads like a caption. */
+.readout.cue .name{font-size:14.3px;font-weight:600;color:var(--fg);line-height:1.25;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.readout.cue .val{margin-top:1px}
+.readout.cue.none .name{color:var(--dim);font-weight:400}
+.readout.cue.none .val{color:#3f4550}
+/* Remaining time is a different kind of answer from the show clock, so it gets
+   its own colour instead of a third green number. */
+.readout.left .val{color:var(--blue)}
 
 /* cue list rows */
 .cuelist{list-style:none;margin:0;padding:0;font-size:11px}
@@ -676,3 +689,36 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .topbars .row1r > .chip2.proj-chip{min-width:96px;max-width:200px;overflow:hidden}
 .chip2.proj-chip .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chip2 .dirty{color:#f0b32e;font-weight:800;line-height:1}
+
+/* ---------- drag gestures ---------- */
+/* Rows that start a drag must not look like selectable text: a press that turns
+   into a drag would otherwise highlight them. Text inside them stays selectable
+   for normal clicks because the global `selectstart` guard only fires mid-drag. */
+.lc-cues li,
+.lc-song,
+.lc-folder .lc-fhead {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+/* While a drag is live the whole page is inert to selection and shows a grab
+   cursor, which also makes it obvious that the press took. */
+body.hs-dragging,
+body.hs-dragging * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+  cursor: grabbing !important;
+}
+
+/* ---------- lane toolbar + rename ---------- */
+.lanebar{display:flex;align-items:center;gap:4px;padding:3px 7px;flex:0 0 auto;
+  border-bottom:1px solid var(--line);background:#121116}
+.lanebar-label{font-size:7px;letter-spacing:1.4px;color:var(--dim2);font-weight:800;margin-right:2px}
+.lanebar button{height:19px;min-width:26px;border:1px solid var(--line2);background:#1b1a21;
+  color:var(--fg);border-radius:4px;font-size:9px;font-weight:700;cursor:pointer;padding:0 5px}
+.lanebar button:hover{background:#21262d;border-color:#4a4a55}
+.lanebar-hint{margin-left:auto;font:600 8px ui-monospace;color:var(--dim2);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%}
+.lc-rename{flex:1;min-width:0;background:#0b0a0f;border:1px solid #4aa3e0;border-radius:3px;
+  color:var(--fg);font-size:9.5px;font-weight:700;padding:1px 4px;outline:none}
+.lc-songmenu{z-index:60}

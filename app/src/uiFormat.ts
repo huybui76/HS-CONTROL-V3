@@ -111,3 +111,12 @@ export function viewedFrame(
   if (playingSong && playingSong !== selectedSong) return Math.max(0, selectedPlayhead ?? 0);
   return Math.max(0, clockFrame);
 }
+
+/**
+ * Horizontal drag gain for cue instances.
+ *
+ * A cue bar dragged 1:1 across the canvas moved far too fast to place accurately,
+ * so the cue follows 30% of the pointer travel. Drops from the sidebar, audio
+ * moves, trims and seeks are unaffected.
+ */
+export const CUE_DRAG_SENSITIVITY = 0.3;

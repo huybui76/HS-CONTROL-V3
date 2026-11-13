@@ -77,6 +77,61 @@ impl Folder {
     }
 }
 
+impl Folder {
+    /// Create a lane of the given kind at its group's proper place.
+    ///
+    /// Video lanes go on top (the newest is the highest layer, matching how video
+    /// compositing works); audio and record lanes append at the end of their own
+    /// group so the three groups never interleave.
+    pub fn add_lane(&mut self, kind: TrackKind) -> Result<String, String> {
+        let letter = match kind {
+            TrackKind::Video => 'v',
+            TrackKind::Audio => 'a',
+            TrackKind::Record => 'r',
+        };
+        // Next number within the whole folder, so ids stay unique even if a lane
+        // was deleted earlier.
+        let mut next = 1u32;
+        while self.tracks.iter().any(|t| t.id == format!("{letter}{next}")) { next += 1; }
+        let id = format!("{letter}{next}");
+        let track = Track::new(&id, id.to_uppercase(), kind);
+        match kind {
+            TrackKind::Video => self.tracks.insert(0, track),
+            TrackKind::Audio => {
+                let at = self.tracks.iter().rposition(|t| t.kind == TrackKind::Audio)
+                    .map(|i| i + 1)
+                    .unwrap_or_else(|| self.tracks.iter().position(|t| t.kind == TrackKind::Record)
+                        .unwrap_or(self.tracks.len()));
+                self.tracks.insert(at, track);
+            }
+            TrackKind::Record => self.tracks.push(track),
+        }
+        Ok(id)
+    }
+
+    /// Remove a lane. Returns false when the lane does not exist.
+    ///
+    /// Refuses to remove the last lane: the timeline always needs somewhere to
+    /// put items.
+    pub fn remove_lane(&mut self, id: &str) -> bool {
+        if self.tracks.len() <= 1 { return false; }
+        let Some(pos) = self.tracks.iter().position(|t| t.id == id) else { return false };
+        self.tracks.remove(pos);
+        true
+    }
+
+    pub fn set_lane_locked(&mut self, id: &str, locked: bool) -> bool {
+        match self.tracks.iter_mut().find(|t| t.id == id) {
+            Some(t) => { t.locked = locked; true }
+            None => false,
+        }
+    }
+
+    pub fn is_lane_locked(&self, id: &str) -> bool {
+        self.tracks.iter().find(|t| t.id == id).map(|t| t.locked).unwrap_or(false)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: ClipId,
@@ -221,5 +276,84 @@ mod tests {
         });
         let c: Clip = serde_json::from_value(v).unwrap();
         assert_eq!(c.source_in_secs, 12.5);
+    }
+}
+
+#[cfg(test)]
+mod lane_management_tests {
+    //! Lanes are created at runtime, so their ids cannot be hardcoded. Order is
+    //! always VIDEO (newest on top) then AUDIO then RECORD, and each lane keeps a
+    //! stable id that items refer to.
+    use super::*;
+
+    #[test]
+    fn video_lanes_are_ordered_newest_on_top() {
+        let f = Folder::new("f", "S").with_default_tracks();
+        let names: Vec<&str> = f.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["V3", "V2", "V1", "A1", "R1"]);
+    }
+
+    #[test]
+    fn adding_a_video_lane_puts_it_on_top_with_the_next_number() {
+        let mut f = Folder::new("f", "S").with_default_tracks();
+        let id = f.add_lane(TrackKind::Video).unwrap();
+        assert_eq!(id, "v4");
+        let names: Vec<&str> = f.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["V4", "V3", "V2", "V1", "A1", "R1"]);
+        let id2 = f.add_lane(TrackKind::Video).unwrap();
+        assert_eq!(id2, "v5");
+        assert_eq!(f.tracks[0].name, "V5");
+    }
+
+    #[test]
+    fn adding_an_audio_lane_appends_after_the_last_audio_lane() {
+        let mut f = Folder::new("f", "S").with_default_tracks();
+        let id = f.add_lane(TrackKind::Audio).unwrap();
+        assert_eq!(id, "a2");
+        let names: Vec<&str> = f.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["V3", "V2", "V1", "A1", "A2", "R1"]);
+    }
+
+    #[test]
+    fn adding_a_record_lane_appends_at_the_bottom() {
+        let mut f = Folder::new("f", "S").with_default_tracks();
+        let id = f.add_lane(TrackKind::Record).unwrap();
+        assert_eq!(id, "r2");
+        assert_eq!(f.tracks.last().unwrap().name, "R2");
+    }
+
+    #[test]
+    fn groups_never_interleave_however_many_lanes_are_added() {
+        let mut f = Folder::new("f", "S").with_default_tracks();
+        for _ in 0..3 { f.add_lane(TrackKind::Video).ok(); }
+        for _ in 0..2 { f.add_lane(TrackKind::Audio).ok(); }
+        for _ in 0..2 { f.add_lane(TrackKind::Record).ok(); }
+        let kinds: Vec<TrackKind> = f.tracks.iter().map(|t| t.kind).collect();
+        let first_audio = kinds.iter().position(|k| *k == TrackKind::Audio).unwrap();
+        let first_record = kinds.iter().position(|k| *k == TrackKind::Record).unwrap();
+        assert!(kinds[..first_audio].iter().all(|k| *k == TrackKind::Video),
+                "everything above the audio group must be video");
+        assert!(kinds[first_audio..first_record].iter().all(|k| *k == TrackKind::Audio),
+                "the audio group must be contiguous");
+        assert!(kinds[first_record..].iter().all(|k| *k == TrackKind::Record),
+                "the record group must be contiguous");
+    }
+
+    #[test]
+    fn every_lane_gets_a_unique_id() {
+        let mut f = Folder::new("f", "S").with_default_tracks();
+        for _ in 0..5 { f.add_lane(TrackKind::Video).ok(); }
+        let mut ids: Vec<&str> = f.tracks.iter().map(|t| t.id.as_str()).collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "lane ids must be unique");
+    }
+
+    #[test]
+    fn new_lanes_start_unlocked() {
+        let mut f = Folder::new("f", "S").with_default_tracks();
+        f.add_lane(TrackKind::Video).unwrap();
+        assert!(f.tracks.iter().all(|t| !t.locked), "a new lane must be editable");
     }
 }

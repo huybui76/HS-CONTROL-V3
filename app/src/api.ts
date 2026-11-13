@@ -27,6 +27,14 @@ export interface AudioClipDto {
   source_in_secs: number; source_out_secs?: number | null; name: string;
 }
 
+/** One timeline lane. Created at runtime by +V / +A / +R. */
+export interface LaneInfo {
+  id: string;
+  name: string;
+  kind: 'video' | 'audio' | 'record';
+  locked: boolean;
+}
+
 export interface MediaItem {
   id: string; name: string; duration_secs: number; sample_rate: number;
   /** True when the file behind this library entry cannot be found on disk. */
@@ -98,6 +106,7 @@ export interface Snapshot {
   folders: {
     id: string; name: string; cue_count: number;
     color?: string; offset_frames?: number; children?: string[];
+    tracks?: LaneInfo[];
   }[];
 }
 
@@ -168,6 +177,14 @@ export const api = {
   removeFolder: (id: string) => call<void>('remove_folder', { id }),
   setFolderColor: (id: string, color: string) =>
     call<void>('set_folder_color', { id, color }),
+  renameFolder: (id: string, name: string) =>
+    call<void>('rename_folder', { id, name }),
+  addLane: (kind: 'video' | 'audio' | 'record') => call<string>('add_lane', { kind }),
+  removeLane: (id: string) => call<void>('remove_lane', { id }),
+  setLaneLocked: (id: string, locked: boolean) =>
+    call<void>('set_lane_locked', { id, locked }),
+  moveAudio: (id: string, frame: number, lane?: string) =>
+    call<void>('move_audio', { id, frame, lane: lane ?? null }),
   copyCueToFolder: (cueId: string, target: string) =>
     call<string>('copy_cue_to_folder', { cueId, target }),
   cueLists: () => call<{ name: string; count: number; created_at: string }[]>('cue_lists'),

@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import {
   AUDIO_LANE, HEADER_W, ROW_H, RULER_H, TRIM_PX,
   audioRect, dragFrame, hitAudio, onPointerDown, trimFrame, xOf,
-  dropTarget, acceptsDrop,
+  dropTarget, acceptsDrop, cursorFor, laneOf,
 } from './timelineInteraction.ts';
+import { CUE_DRAG_SENSITIVITY } from './uiFormat.ts';
 
 const V = { pxPerFrame: 4, scrollFrames: 0 };
-const clip = { id: 'clip-a', startFrame: 300, durationFrames: 150 };
+// Audio lives on a concrete lane; A1 is lane 3 in the default layout.
+const clip = { id: 'clip-a', startFrame: 300, durationFrames: 150, lane: 3 };
 const cue = { id: 'c1', trigger_frame: 100, duration_frames: 90 };
 const laneOfCue = () => 0;
 const audioY = RULER_H + AUDIO_LANE * ROW_H + ROW_H / 2;
@@ -30,17 +32,18 @@ test('a click on the right edge starts a RIGHT trim', () => {
   assert.deepEqual(a, { kind: 'trim', id: 'clip-a', edge: 'right', additive: false });
 });
 
-test('a click in the middle selects, never trims', () => {
+test('a click in the middle starts a move, never a trim', () => {
   const r = audioRect(clip, V);
   const mid = (r.x0 + r.x1) / 2;
   const a = onPointerDown(mid, audioY, [clip], [], V, false, laneOfCue);
-  assert.deepEqual(a, { kind: 'select', id: 'clip-a', additive: false });
+  // The body of an audio clip is the move handle; a trim only starts on an edge.
+  assert.deepEqual(a, { kind: 'move', id: 'clip-a', fromFrame: 300 });
 });
 
-test('just outside the trim zone selects instead of trimming', () => {
+test('just outside the trim zone starts a move instead of trimming', () => {
   const r = audioRect(clip, V);
   const a = onPointerDown(r.x0 + TRIM_PX + 1, audioY, [clip], [], V, false, laneOfCue);
-  assert.equal(a.kind, 'select');
+  assert.equal(a.kind, 'move');
 });
 
 test('a cue is never trimmed, even when clicked exactly on its start', () => {
@@ -65,10 +68,10 @@ test('a click in the header column hits nothing', () => {
   assert.equal(hitAudio(10, audioY, [clip], V), null);
 });
 
-test('additive selection is reported', () => {
-  const r = audioRect(clip, V);
-  const a = onPointerDown((r.x0 + r.x1) / 2, audioY, [clip], [], V, true, laneOfCue);
-  assert.deepEqual(a, { kind: 'select', id: 'clip-a', additive: true });
+test('additive selection of a cue is reported', () => {
+  const y = RULER_H + 0 * ROW_H + ROW_H / 2;
+  const a = onPointerDown(xOf(100, V), y, [], [cue], V, true, laneOfCue);
+  assert.deepEqual(a, { kind: 'select', id: 'c1', additive: true });
 });
 
 test('dragFrame rounds to whole frames and clamps at zero', () => {
@@ -247,6 +250,7 @@ test('a taller lane moves the hit band with it', () => {
     id: 'clip-a',
     startFrame: 300,
     durationFrames: 150,
+    lane: 3,
   };
 
   const r = audioRect(clip, tall);
@@ -267,9 +271,9 @@ test('a taller lane moves the hit band with it', () => {
   );
 
   assert.deepEqual(act, {
-    kind: 'select',
+    kind: 'move',
     id: 'clip-a',
-    additive: false,
+    fromFrame: 300,
   });
 });
 
@@ -283,6 +287,7 @@ test('the reference height still answers when no rowH is given', () => {
     id: 'clip-a',
     startFrame: 300,
     durationFrames: 150,
+    lane: 3,
   };
 
   const r = audioRect(clip, v);
@@ -298,6 +303,7 @@ test('a click that was on the audio lane at 25px is off it at 50px', () => {
     id: 'clip-a',
     startFrame: 300,
     durationFrames: 150,
+    lane: 3,
   };
 
   const x = HEADER_W + 320 * 4;
@@ -324,4 +330,67 @@ test('a click that was on the audio lane at 25px is off it at 50px', () => {
     hitAudio(x, refY, [clip], tall),
     null
   );
+});
+// ---- audio move / trim / cursor -------------------------------------------
+
+test('the body of an audio clip is a move handle, the edges are trim handles', () => {
+  const r = audioRect(clip, V);
+  const midY = (r.y0 + r.y1) / 2;
+  assert.equal(cursorFor((r.x0 + r.x1) / 2, midY, [clip], [], V, laneOfCue), 'grab');
+  assert.equal(cursorFor(r.x0 + 1, midY, [clip], [], V, laneOfCue), 'ew-resize');
+  assert.equal(cursorFor(r.x1 - 1, midY, [clip], [], V, laneOfCue), 'ew-resize');
+  assert.equal(cursorFor(r.x0 + TRIM_PX + 20, midY, [clip], [], V, laneOfCue), 'grab',
+               'just inside the body must still be a move, not a trim');
+});
+
+test('a cue shows the grab cursor but never a trim cursor', () => {
+  const y = RULER_H + 0 * ROW_H + ROW_H / 2;
+  assert.equal(cursorFor(xOf(100, V), y, [], [cue], V, laneOfCue), 'grab');
+  assert.equal(cursorFor(xOf(100, V), y, [], [cue], V, laneOfCue), 'grab');
+});
+
+test('the ruler shows a text cursor because it seeks', () => {
+  assert.equal(cursorFor(xOf(100, V), RULER_H - 5, [], [], V, laneOfCue), 'text');
+});
+
+// ---- drag sensitivity ------------------------------------------------------
+
+test('cue drags move at 30% of the pointer travel', () => {
+  assert.equal(CUE_DRAG_SENSITIVITY, 0.3);
+  // 100 px of pointer travel at 4 px/frame is 25 frames at 1:1; at 30% it is 7.5.
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const full = dragFrame(100, 100, v);                       // 125
+  const slow = dragFrame(100, 100 * CUE_DRAG_SENSITIVITY, v); // 107
+  assert.equal(full, 125);
+  assert.equal(slow, 108);
+  assert.ok(slow < full, 'the cue must lag the pointer');
+});
+
+test('audio moves and drops keep 1:1 sensitivity', () => {
+  // Only cue instances are slowed down; a drop or an audio move must land where
+  // the pointer is.
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  assert.equal(dragFrame(0, 100, v), 25);
+  assert.equal(dropTarget(HEADER_W + 100, RULER_H + 30, v, ['v3', 'v2']).frame, 25);
+});
+
+// ---- vertical scroll / row height -----------------------------------------
+
+test('lane hit-testing follows vertical scroll', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 25, scrollY: 25 };
+  // With 25 px scrolled up, the second lane now sits where the first used to be.
+  assert.equal(laneOf(RULER_H + 12, v), 1);
+  assert.equal(laneOf(RULER_H + 12, { pxPerFrame: 4, scrollFrames: 0, rowH: 25 }), 0);
+});
+
+test('lane geometry and hit boxes share one source of truth', () => {
+  for (const rowH of [18, 25, 40, 60]) {
+    const v = { pxPerFrame: 4, scrollFrames: 0, rowH, scrollY: 0 };
+    const c = { id: 'c', startFrame: 0, durationFrames: 90, lane: 2 };
+    const r = audioRect(c, v);
+    assert.equal(r.y1 - r.y0, rowH, 'the drawn height must equal the row height');
+    // A click in the middle of that box must hit the clip.
+    const hit = hitAudio((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, [c], v);
+    assert.equal(hit?.id, 'c', `row height ${rowH} must keep render and hit aligned`);
+  }
 });

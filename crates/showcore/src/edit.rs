@@ -28,6 +28,8 @@ pub enum EditError {
     CueIsAnEvent(String),
     /// A move onto a track of the wrong kind.
     IncompatibleTrack { clip: String, track: String },
+    /// A move that would put two sounding audio clips on one lane.
+    Overlap { clip: String, with: String },
     EmptySelection,
 }
 
@@ -38,6 +40,8 @@ impl std::fmt::Display for EditError {
             EditError::UnknownTrack(id) => write!(f, "unknown track {id}"),
             EditError::DanglingReference(id) => write!(f, "clip {id} references missing data"),
             EditError::EmptyResult => write!(f, "operation would leave nothing playable"),
+            EditError::Overlap { clip, with } =>
+                write!(f, "clip {clip} would overlap clip {with} on the same lane"),
             EditError::CueIsAnEvent(id) => write!(f, "cue {id} is an instant event, not a clip"),
             EditError::IncompatibleTrack { clip, track } => {
                 write!(f, "clip {clip} cannot move to track {track}")
@@ -220,6 +224,24 @@ pub fn move_clip(p: &Project, clip_id: &str, new_start: u64, track: Option<&str>
             return Err(EditError::IncompatibleTrack { clip: clip_id.into(), track: t.into() });
         }
         out.track = t.to_string();
+    }
+    // Two sounding clips on one lane is what made the mix rattle; a move into
+    // that state is refused before anything is written.
+    if out.media_id.is_some() {
+        let end = new_start.saturating_add(out.duration_frames);
+        // Scope to the same song: lane ids repeat across songs, so `a1` in one
+        // song is not the same lane as `a1` in another.
+        let song = out.folder_id.clone();
+        if let Some(other) = p.clips.values().find(|c| {
+            c.id != clip_id
+                && c.media_id.is_some()
+                && c.track.eq_ignore_ascii_case(&out.track)
+                && c.folder_id == song
+                && new_start < c.end_frame()
+                && c.start_frame < end
+        }) {
+            return Err(EditError::Overlap { clip: clip_id.into(), with: other.id.clone() });
+        }
     }
     out.start_frame = new_start;
     Ok(out)
@@ -783,5 +805,57 @@ mod acceptance_audio_tests {
         assert_eq!(audio_end, 90 * 30);
         // A 5-minute show: nothing in the model caps the timeline at the audio.
         assert!(p.clips["c1"].end_frame() < 5 * 60 * 30);
+    }
+}
+
+#[cfg(test)]
+mod move_overlap_tests {
+    //! Moving an audio clip must never create an overlap on its own lane, and a
+    //! refused move must leave the document byte-identical.
+    use super::*;
+    use crate::model::project::MediaRef;
+
+    fn project() -> Project {
+        let mut p = Project::new("t");
+        p.rate = crate::time::Rate::FPS_30;
+        p.media.push(MediaRef {
+            id: "m1".into(), name: "a.wav".into(), relative_path: "media/a.wav".into(),
+            original_path: None, sha256: None, duration_secs: 20.0, sample_rate: 48000,
+        });
+        p
+    }
+
+    #[test]
+    fn a_move_into_a_neighbour_is_refused() {
+        let mut p = project();
+        let a = p.place_audio("m1", "a1", 0, 30.0).unwrap();      // 0..20s
+        let b = p.place_audio("m1", "a1", 40 * 30, 30.0).unwrap(); // 40..60s
+        let before = p.clips[&b].clone();
+        // Moving b to 10s would overlap a (0..20).
+        let res = move_clip(&p, &b, 10 * 30, None);
+        assert!(res.is_err(), "a move that overlaps must be refused");
+        let after = &p.clips[&b];
+        assert_eq!(after.start_frame, before.start_frame);
+        let _ = a;
+    }
+
+    #[test]
+    fn a_move_to_a_free_area_succeeds() {
+        let mut p = project();
+        p.place_audio("m1", "a1", 0, 30.0).unwrap();
+        let b = p.place_audio("m1", "a1", 40 * 30, 30.0).unwrap();
+        let moved = move_clip(&p, &b, 70 * 30, None).unwrap();
+        p.clips.insert(b.clone(), moved);
+        assert_eq!(p.clips[&b].start_frame, 70 * 30);
+    }
+
+    #[test]
+    fn a_move_to_another_lane_may_overlap() {
+        let mut p = project();
+        p.folders[0].add_lane(crate::model::timeline::TrackKind::Audio).unwrap();
+        p.place_audio("m1", "a1", 0, 30.0).unwrap();
+        let b = p.place_audio("m1", "a1", 40 * 30, 30.0).unwrap();
+        let moved = move_clip(&p, &b, 5 * 30, Some("a2")).unwrap();
+        assert_eq!(moved.track, "a2");
     }
 }

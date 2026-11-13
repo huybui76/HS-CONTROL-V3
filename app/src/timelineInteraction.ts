@@ -16,6 +16,8 @@ export interface AudioClipGeom {
   id: string;
   startFrame: number;
   durationFrames: number;
+  /** Lane index this clip is drawn on. Audio is not always lane 3 any more. */
+  lane: number;
 }
 
 export interface CueLike {
@@ -29,6 +31,8 @@ export interface View {
   scrollFrames: number;
   /** Lane height in px. Absent means the reference height; the UI can stretch it. */
   rowH?: number;
+  /** Vertical scroll offset in px, so lanes can be panned out of view. */
+  scrollY?: number;
 }
 
 export interface Rect { x0: number; x1: number; y0: number; y1: number }
@@ -38,28 +42,59 @@ export const rowHOf = (v?: View) => (v?.rowH && v.rowH > 0 ? v.rowH : ROW_H);
 
 export const xOf = (f: number, v: View) => HEADER_W + (f - v.scrollFrames) * v.pxPerFrame;
 export const fOf = (x: number, v: View) => (x - HEADER_W) / v.pxPerFrame + v.scrollFrames;
-export const laneOf = (y: number, v?: View) => Math.floor((y - RULER_H) / rowHOf(v));
+export const scrollYOf = (v?: View) => v?.scrollY ?? 0;
+
+/** Lane index under a canvas y, honouring vertical scroll and row height. */
+export const laneOf = (y: number, v?: View) =>
+  Math.floor((y - RULER_H + scrollYOf(v)) / rowHOf(v));
+
+/** Top edge of a lane in canvas pixels. */
+export const laneTop = (lane: number, v?: View) =>
+  RULER_H + lane * rowHOf(v) - scrollYOf(v);
 
 export function audioRect(a: AudioClipGeom, v: View): Rect {
   const x0 = xOf(a.startFrame, v);
   const rh = rowHOf(v);
+  const top = laneTop(a.lane, v);
   return {
     x0,
     x1: x0 + a.durationFrames * v.pxPerFrame,
-    y0: RULER_H + AUDIO_LANE * rh,
-    y1: RULER_H + (AUDIO_LANE + 1) * rh,
+    y0: top,
+    y1: top + rh,
   };
 }
 
 /** Which audio clip covers this point, if any. */
 export function hitAudio(x: number, y: number, clips: AudioClipGeom[], v: View): AudioClipGeom | null {
   if (x < HEADER_W) return null;
-  if (laneOf(y, v) !== AUDIO_LANE) return null;
+  const lane = laneOf(y, v);
   for (const a of clips) {
+    if (a.lane !== lane) continue;
     const r = audioRect(a, v);
     if (x >= r.x0 && x <= r.x1) return a;
   }
   return null;
+}
+
+/**
+ * What the pointer would do here, for cursor feedback.
+ *
+ * The operator must be able to see whether the next gesture moves or trims before
+ * committing to it, so this mirrors `onPointerDown` exactly.
+ */
+export function cursorFor(
+  x: number, y: number, clips: AudioClipGeom[], cues: CueLike[], v: View,
+  laneOfCue: (c: CueLike) => number,
+): 'default' | 'grab' | 'ew-resize' | 'text' {
+  if (y < RULER_H) return 'text';
+  const a = hitAudio(x, y, clips, v);
+  if (a) {
+    const r = audioRect(a, v);
+    if (Math.abs(x - r.x0) <= TRIM_PX || Math.abs(x - r.x1) <= TRIM_PX) return 'ew-resize';
+    return 'grab';
+  }
+  if (hitCue(x, y, cues, v, laneOfCue)) return 'grab';
+  return 'default';
 }
 
 /** Which cue covers this point, using the lane the caller says it is drawn on. */
@@ -106,7 +141,9 @@ export function onPointerDown(
     const r = audioRect(a, v);
     if (Math.abs(x - r.x0) <= TRIM_PX) return { kind: 'trim', id: a.id, edge: 'left', additive };
     if (Math.abs(x - r.x1) <= TRIM_PX) return { kind: 'trim', id: a.id, edge: 'right', additive };
-    return { kind: 'select', id: a.id, additive };
+    // The body of an audio clip drags the clip; the timeline needs to know this is
+    // a move, not a plain selection, or nothing happens on drag.
+    return { kind: 'move', id: a.id, fromFrame: a.startFrame };
   }
 
   const c = hitCue(x, y, cues, v, laneOfCue);
