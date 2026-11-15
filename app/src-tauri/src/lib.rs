@@ -199,6 +199,40 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     // stopped transport must not consume scheduler passes.
                     // drain inbound OSC every tick; non-blocking
                     g.engine.pump_osc_and_apply(64);
+                    // MIDI capture. Events are drained on the tick thread (never on
+                    // the `midir` callback) so the document is only touched here,
+                    // under the one lock, and a capture lands on the timeline in the
+                    // same frame it was played.
+                    if g.engine.midi_listener_active() {
+                        let frame = g.engine.playhead(&g.project.active_folder_id);
+                        let song = g.project.active_folder_id.clone();
+                        let evs = g.engine.pump_midi_input(256);
+                        if g.engine.midi_recording() && !evs.is_empty() {
+                            let mut made: Vec<showcore::model::midi_capture::MidiCapture> = Vec::new();
+                            for ev in &evs {
+                                let mut project = g.project.clone();
+                                let caps = g.engine.record_midi_event(ev, frame, |key| {
+                                    project.midi_lane_for(&song, key).unwrap_or_default()
+                                });
+                                // The recorder resolved lane ids against a clone, so
+                                // the real document must learn about any lane it just
+                                // created before the capture referencing it is added.
+                                g.project = project;
+                                made.extend(caps);
+                            }
+                            if !made.is_empty() {
+                                for mut c in made {
+                                    if c.folder_id.is_empty() { c.folder_id = song.clone(); }
+                                    g.project.add_midi_capture(c);
+                                }
+                                g.project.revision = g.project.revision.wrapping_add(1);
+                                g.revision = g.revision.wrapping_add(1);
+                                g.dirty = true;
+                                let snap = g.project.clone();
+                                g.engine.replace_project(snap);
+                            }
+                        }
+                    }
                     if let Some(b) = &g.audio_bridge {
                         b.publish(g.engine.clock_position_for_audio());
                     }
@@ -316,6 +350,11 @@ fn snapshot_dto(g: &Inner) -> SnapshotDto {
         playing_song: g.engine.playing_song().map(|s| s.to_string()),
         playhead: g.engine.playhead(&g.project.active_folder_id),
         folders: folder_dtos(g),
+        osc_outputs: osc_out_dtos(g),
+        midi_lanes: midi_lane_dtos(g),
+        midi_captures: midi_capture_dtos(g),
+        midi_armed: g.project.midi.ports.clone(),
+        midi_recording: g.engine.midi_recording(),
     }
 }
 
@@ -403,13 +442,50 @@ fn folder_dtos(g: &Inner) -> Vec<FolderDto> {
 
 /// The OSC outputs a cue may be routed to. Read by the inspector's multi-select.
 fn osc_out_dtos(g: &Inner) -> Vec<OscOutDto> {
-    g.project.osc_outputs.iter().map(|o| OscOutDto {
-        id: o.id.clone(),
-        name: o.name.clone(),
-        host: o.host.clone(),
-        port: o.port,
-        enabled: o.enabled,
+    let stats = g.engine.osc_stats().clone();
+    g.project.osc_outputs.iter().map(|o| {
+        let s = stats.get(&o.id).cloned().unwrap_or_default();
+        OscOutDto {
+            id: o.id.clone(),
+            name: o.name.clone(),
+            host: o.host.clone(),
+            port: o.port,
+            enabled: o.enabled,
+            sent: s.sent,
+            received: s.received,
+            ping_ms: s.ping_ms,
+            answered: s.answered,
+            probed: s.probed,
+        }
     }).collect()
+}
+
+fn midi_lane_dtos(g: &Inner) -> Vec<MidiLaneDto> {
+    g.project.midi_lanes.iter().map(|l| MidiLaneDto {
+        id: l.id.clone(),
+        folder_id: l.folder_id.clone(),
+        track: l.track.clone(),
+        label: l.label(),
+        kind: l.key.kind.as_str(),
+        channel: l.key.channel,
+        number: l.key.number,
+    }).collect()
+}
+
+fn midi_capture_dtos(g: &Inner) -> Vec<MidiCaptureDto> {
+    let mut list: Vec<MidiCaptureDto> = g.project.midi_captures.iter().map(|c| MidiCaptureDto {
+        id: c.id.clone(),
+        lane_id: c.lane_id.clone(),
+        folder_id: c.folder_id.clone(),
+        start_frame: c.start_frame,
+        duration_frames: c.duration_frames,
+        value_start: c.value_start,
+        value_end: c.value_end,
+        channel: c.channel,
+        kind: c.kind.as_str(),
+    }).collect();
+    list.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
+    list
 }
 
 #[derive(serde::Serialize)]
@@ -432,6 +508,14 @@ struct SnapshotDto {
     /// Editing position of the active song.
     playhead: u64,
     folders: Vec<FolderDto>,
+    /// Destinations with their live counters. Carried by the startup snapshot so
+    /// the OSC tab is populated before the first edit; the poll only refetches on
+    /// a revision change, so a field missing here stays empty until then.
+    osc_outputs: Vec<OscOutDto>,
+    midi_lanes: Vec<MidiLaneDto>,
+    midi_captures: Vec<MidiCaptureDto>,
+    midi_armed: Vec<String>,
+    midi_recording: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -477,6 +561,43 @@ struct OscOutDto {
     host: String,
     port: u16,
     enabled: bool,
+    /// Packets sent to this destination since the app started.
+    sent: u64,
+    /// Datagrams received *from* it, which is what makes the link two-way.
+    received: u64,
+    /// Round-trip of the last answered ping, milliseconds.
+    ping_ms: Option<f64>,
+    /// True once it has answered since the last ping was issued.
+    answered: bool,
+    /// True once "Kiểm tra" has been pressed, whether or not it answered.
+    /// Distinguishes "never probed" from "probed, silent", which are different
+    /// facts: a media server that only receives will always be silent.
+    probed: bool,
+}
+
+#[derive(serde::Serialize)]
+struct MidiLaneDto {
+    id: String,
+    folder_id: String,
+    /// The `r{N}` row this lane draws on.
+    track: String,
+    label: String,
+    kind: &'static str,
+    channel: u8,
+    number: u8,
+}
+
+#[derive(serde::Serialize)]
+struct MidiCaptureDto {
+    id: String,
+    lane_id: String,
+    folder_id: String,
+    start_frame: u64,
+    duration_frames: u64,
+    value_start: u8,
+    value_end: u8,
+    channel: u8,
+    kind: &'static str,
 }
 
 #[derive(serde::Serialize)]
@@ -577,6 +698,10 @@ fn cues(st: State<AppState>) -> serde_json::Value {
         "playing_song": g.engine.playing_song().map(|s| s.to_string()),
         "playhead": g.engine.playhead(&g.project.active_folder_id),
         "osc_outputs": osc_out_dtos(&g),
+        "midi_lanes": midi_lane_dtos(&g),
+        "midi_captures": midi_capture_dtos(&g),
+        "midi_armed": g.project.midi.ports,
+        "midi_recording": g.engine.midi_recording(),
     })
 }
 
@@ -677,9 +802,18 @@ fn set_output_mode(st: State<AppState>, mode: String) {
     let mut g = st.lock();
     let m = if mode == "live" { OutputMode::Live } else { OutputMode::Safe };
     g.engine.set_mode(m);
+    // LIVE must arm *every* enabled destination, not just the first. Arming only
+    // `osc_outputs.first()` meant a second configured machine stayed silent while
+    // the panel reported it enabled — the router drops unarmed destinations.
     if m == OutputMode::Live {
-        if let Some(o) = g.project.osc_outputs.first().cloned() {
-            g.engine.enable_osc_destination(&o.host, o.port);
+        // Collected first: the router borrows the engine mutably while the project
+        // is borrowed immutably.
+        let targets: Vec<(String, u16)> = g.project.osc_outputs.iter()
+            .filter(|o| o.enabled)
+            .map(|o| (o.host.clone(), o.port))
+            .collect();
+        for (host, port) in targets {
+            g.engine.enable_osc_destination(&host, port);
         }
     }
 }
@@ -700,11 +834,12 @@ fn add_cue(st: State<AppState>, folder_id: Option<String>) -> Result<String, Str
     let id = format!("cue-{}", g.next_id);
     let default_dur = g.project.default_cue_duration_frames();
     let mut c = Cue::new(&id, format!("Cue {}", g.next_id));
-    // A new cue routes nowhere until the operator picks a machine. The core keeps
-    // `None` = "all outputs" for documents written before per-cue routing; a cue
-    // created here must not inherit that, or it would start sending to every
-    // machine the moment it got an address.
-    c.osc_out_ids = Some(Vec::new());
+    // A new cue sends to **every** connected output by default: that is how a show
+    // is wired — one operator, several machines, and a cue that silently reached
+    // only one of them would look broken. `None` means "all enabled outputs", and
+    // it keeps meaning that as outputs are added, which is what "gửi tất cả" has to
+    // do to stay true. Narrowing a cue is an explicit act (untick a machine).
+    c.osc_out_ids = None;
     c.default_duration_frames = default_dur;
     c.default_mode = CueMode::Trigger;
     c.default_args = Vec::new();
@@ -737,7 +872,8 @@ fn add_cue_at(st: State<AppState>, frame: u64, track: String) -> Result<serde_js
     let track_for_inst = track.clone();
 
     let mut c = Cue::new(&cue_id, format!("Cue {n}"));
-    c.osc_out_ids = Some(Vec::new());
+    // Same default as `add_cue`: every connected output.
+    c.osc_out_ids = None;
     c.default_duration_frames = default_dur;
     c.default_mode = CueMode::Trigger;
     c.default_args = Vec::new();
@@ -2211,6 +2347,275 @@ fn place_window_top_left(app: &tauri::AppHandle) {
     }
 }
 
+/// Add one OSC destination ("+ Thêm" in the OSC tab).
+///
+/// New destinations start *disabled*: adding a machine must not start sending to
+/// it before the operator has checked the address.
+#[tauri::command]
+fn add_osc_output(st: State<AppState>, name: String, host: String, port: u16) -> Result<String, String> {
+    let mut g = st.lock();
+    g.next_id += 1;
+    let id = format!("out-{}", g.next_id);
+    let target = showcore::model::project::OscTarget::new(&id, name, host, port);
+    edit(&mut g, |p| { p.osc_outputs.push(target); Ok(()) })?;
+    Ok(id)
+}
+
+/// Change one field of an OSC destination: `name`, `host`, `port` or `enabled`.
+#[tauri::command]
+fn set_osc_output_field(st: State<AppState>, id: String, field: String, value: serde_json::Value) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| {
+        let o = p.osc_outputs.iter_mut().find(|o| o.id == id)
+            .ok_or_else(|| format!("no osc output {id}"))?;
+        match field.as_str() {
+            "name" => o.name = value.as_str().unwrap_or_default().to_string(),
+            "host" => o.host = value.as_str().unwrap_or_default().to_string(),
+            "port" => o.port = value.as_u64().unwrap_or(7001) as u16,
+            "enabled" => o.enabled = value.as_bool().unwrap_or(false),
+            other => return Err(format!("unknown osc output field {other}")),
+        }
+        p.revision += 1;
+        Ok(())
+    })?;
+    // Enabling or moving an output changes where packets go, so the router learns
+    // about it at once rather than on the next unrelated edit. Both directions are
+    // handled: a destination the operator disconnected must stop being armed, or
+    // re-connecting later would silently double-arm it.
+    let all: Vec<(String, String, u16, bool)> = g.project.osc_outputs.iter()
+        .map(|o| (o.id.clone(), o.host.clone(), o.port, o.enabled))
+        .collect();
+    for (id, host, port, enabled) in all {
+        if enabled {
+            g.engine.enable_osc_destination(&host, port);
+        } else {
+            g.engine.disable_osc_destination(&host, port);
+            // Disconnecting also clears the probe result: "two-way" must not
+            // outlive the connection it described.
+            g.engine.clear_ping(&id);
+        }
+    }
+    Ok(())
+}
+
+/// Remove an OSC destination. Refuses the last one, so the show always has a
+/// place to send.
+#[tauri::command]
+fn remove_osc_output(st: State<AppState>, id: String) -> Result<(), String> {
+    let mut g = st.lock();
+    if g.project.osc_outputs.len() <= 1 {
+        return Err("không thể xoá OSC out cuối cùng".into());
+    }
+    edit(&mut g, |p| {
+        p.osc_outputs.retain(|o| o.id != id);
+        p.revision += 1;
+        Ok(())
+    })
+}
+
+/// Probe one destination: send `/ping`, and let the listener decide two-way.
+///
+/// The probe is a real datagram from the show's own socket, so a target that
+/// answers proves the route works in both directions, not merely that DNS
+/// resolved. A target that stays silent is reported as "chỉ gửi", which is a
+/// legitimate setup for a media server.
+#[tauri::command]
+fn ping_osc_output(st: State<AppState>, id: String) -> Result<(), String> {
+    let mut g = st.lock();
+    let (host, port) = g.project.osc_outputs.iter()
+        .find(|o| o.id == id)
+        .map(|o| (o.host.clone(), o.port))
+        .ok_or_else(|| format!("no osc output {id}"))?;
+    g.engine.clear_ping(&id);
+    let msg = rosc::OscPacket::Message(rosc::OscMessage {
+        addr: "/ping".into(),
+        args: Vec::new(),
+    });
+    let bytes = rosc::encoder::encode(&msg).map_err(|e| e.to_string())?;
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(300))).ok();
+    sock.send_to(&bytes, format!("{host}:{port}")).map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 1500];
+    // A synchronous 300 ms wait is acceptable here and nowhere else: this is an
+    // explicit button press, and the answer is the whole point of the command.
+    match sock.recv_from(&mut buf) {
+        Ok((_, from)) => {
+            g.engine.note_osc_reply(from);
+            g.engine.note_ping_reply(&id, started.elapsed().as_secs_f64() * 1000.0);
+            Ok(())
+        }
+        Err(_) => Ok(()), // silence is a result: the UI shows "chỉ gửi"
+    }
+}
+
+/// Every MIDI input port the machine exposes right now.
+#[tauri::command]
+fn midi_ports() -> Vec<String> {
+    showcore::midi_in::available_ports()
+}
+
+/// Arm MIDI input on the named ports and remember them in the document, so
+/// reopening the show restores the operator's choice of controllers.
+#[tauri::command]
+fn midi_arm(st: State<AppState>, ports: Vec<String>) -> Result<(), String> {
+    let mut g = st.lock();
+    g.engine.start_midi_listener(&ports)?;
+    edit(&mut g, |p| {
+        p.midi.ports = ports.clone();
+        p.revision += 1;
+        Ok(())
+    })
+}
+
+/// Disarm MIDI input. Closes every port.
+#[tauri::command]
+fn midi_disarm(st: State<AppState>) -> Result<(), String> {
+    let mut g = st.lock();
+    // Anything still held down must be closed *before* the port goes away, or the
+    // note would stay open in the recorder forever.
+    let frame = g.engine.clock().frame();
+    let song = g.project.active_folder_id.clone();
+    let mut p = g.project.clone();
+    let mut pending_ids: Vec<(String, String)> = Vec::new();
+    let mut next = p.midi_lanes.len();
+    let caps = g.engine.flush_midi_recording(frame, |key| {
+        if let Some(l) = p.midi_lanes.iter().find(|l| l.folder_id == song && &l.key == key) {
+            return l.id.clone();
+        }
+        next += 1;
+        pending_ids.push((format!("ml-{song}-{next}"), key.port.clone()));
+        format!("ml-{song}-{next}")
+    });
+    g.engine.stop_midi_listener();
+    edit(&mut g, |p| {
+        for c in caps { p.midi_captures.push(c); }
+        p.revision += 1;
+        Ok(())
+    })
+}
+
+/// Turn capture on or off ("● Ghi" / "■ Dừng").
+#[tauri::command]
+fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
+    let mut g = st.lock();
+    if on {
+        if !g.engine.midi_listener_active() {
+            return Err("chưa bật cổng MIDI".into());
+        }
+        g.engine.set_midi_recording(true);
+        return Ok(());
+    }
+    let frame = g.engine.clock().frame();
+    let song = g.project.active_folder_id.clone();
+    let mut project = g.project.clone();
+    let mut next = project.midi_lanes.len();
+    let caps = g.engine.flush_midi_recording(frame, |key| {
+        if let Some(l) = project.midi_lanes.iter().find(|l| l.folder_id == song && &l.key == key) {
+            return l.id.clone();
+        }
+        next += 1;
+        format!("ml-{song}-{next}")
+    });
+    g.engine.set_midi_recording(false);
+    edit(&mut g, |p| {
+        for c in caps { p.midi_captures.push(c); }
+        p.revision += 1;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn midi_status(st: State<AppState>) -> serde_json::Value {
+    let g = st.lock();
+    serde_json::json!({
+        "active": g.engine.midi_listener_active(),
+        "recording": g.engine.midi_recording(),
+        "ports": g.engine.midi_connected_ports(),
+        "armed": g.project.midi.ports,
+        "received": g.engine.midi_received(),
+        "ignored": g.engine.midi_ignored(),
+        "error": g.engine.midi_last_error(),
+        "open_controls": g.engine.recorder().open_count(),
+    })
+}
+
+/// The monitor's feed: newest first, bounded, in one list for both protocols.
+///
+/// One list rather than two because an operator diagnosing "why did nothing
+/// happen" needs the order: a MIDI note and the OSC packet it produced are one
+/// story, and splitting them into panels hides the causality.
+#[tauri::command]
+fn monitor_log(st: State<AppState>, midi: bool, osc: bool, limit: usize) -> serde_json::Value {
+    let g = st.lock();
+    let lim = limit.clamp(1, 500);
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    // Outbound packets matter as much as inbound when diagnosing "why did nothing
+    // happen": without them the monitor shows a silent feed even while the app is
+    // sending, which reads as "the app is broken" rather than "the far end is".
+    let mut outbound_total = 0usize;
+    if osc {
+        let log = st.sink_log.lock().unwrap();
+        outbound_total = log.len();
+        for (t, text) in log.iter().rev().take(lim) {
+            out.push(serde_json::json!({
+                "src": "osc",
+                "t": (t * 100.0).round() / 100.0,
+                "text": text,
+                "dir": "out",
+            }));
+        }
+    }
+    if midi {
+        for e in g.engine.midi_in_log().iter().rev().take(lim) {
+            out.push(serde_json::json!({
+                "src": "midi",
+                "t": (e.at_secs * 100.0).round() / 100.0,
+                "text": e.describe(),
+            }));
+        }
+    }
+    if osc {
+        for e in g.engine.osc_in_log().iter().rev().take(lim) {
+            let args: Vec<String> = e.args.iter().map(|a| match a {
+                showcore::osc_in::OscArgValue::Int(v) => format!("{v}"),
+                showcore::osc_in::OscArgValue::Float(v) => format!("{v:.3}"),
+                showcore::osc_in::OscArgValue::Str(v) => format!("\"{v}\""),
+                showcore::osc_in::OscArgValue::Bool(v) => format!("{v}"),
+                showcore::osc_in::OscArgValue::Nil => "nil".into(),
+            }).collect();
+            out.push(serde_json::json!({
+                "src": "osc",
+                "t": (e.at_secs * 100.0).round() / 100.0,
+                "text": format!("{} {}", e.address, args.join(" ")),
+                "dir": "in",
+            }));
+        }
+    }
+    // Two independent rings cannot be merged in true order without a shared
+    // timestamp, so sort on the timestamp both carry (seconds since their own
+    // listener started). Close enough to read as one feed, and honest about it.
+    out.sort_by(|a, b| {
+        let ta = a["t"].as_f64().unwrap_or(0.0);
+        let tb = b["t"].as_f64().unwrap_or(0.0);
+        tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out.truncate(lim);
+    serde_json::json!({
+        "lines": out,
+        "midi_total": g.engine.midi_in_log().len(),
+        "osc_total": g.engine.osc_in_log().len(),
+        "osc_out_total": outbound_total,
+    })
+}
+
+#[tauri::command]
+fn clear_monitor(st: State<AppState>) {
+    let mut g = st.lock();
+    g.engine.clear_osc_in_log();
+    g.engine.clear_midi_in_log();
+}
+
 /// Send one cue immediately, without moving the playhead.
 ///
 /// This is the operator's "Phát ngay". It deliberately bypasses the cue's own
@@ -2292,6 +2697,9 @@ pub fn run() {
             select_folder, remove_folder, set_folder_color, copy_cue_to_folder, rename_folder,
             add_lane, remove_lane, set_lane_locked, move_audio,
             remove_cue, set_cue_field, send_cue_now, set_folder_switch,
+            add_osc_output, set_osc_output_field, remove_osc_output, ping_osc_output,
+            midi_ports, midi_arm, midi_disarm, midi_record, midi_status,
+            monitor_log, clear_monitor,
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
             save_project, load_project, diagnostics,
             transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,

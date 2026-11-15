@@ -845,3 +845,152 @@ body.hs-dragging * {
 .lc-rename{flex:1;min-width:0;background:#0b0a0f;border:1px solid #4aa3e0;border-radius:3px;
   color:var(--fg);font-size:9.5px;font-weight:700;padding:1px 4px;outline:none}
 .lc-songmenu{z-index:60}
+
+/* ---------- right sidebar: tabs, OSC / MIDI / MONITOR ---------- */
+/* The sidebar answers three separate questions (where packets go, what is being
+   played in, what is happening now) and each is read at a different moment, so
+   they are tabs rather than one long column of stacked panes. */
+.side-tabs{display:flex;flex-direction:column;padding:0;overflow:hidden}
+.sidetabs{display:flex;align-items:center;gap:2px;padding:5px 5px 0;flex:none;
+  background:#121116;border-bottom:1px solid #26252c}
+.sidetab{height:25px;padding:0 8px;border:1px solid transparent;border-bottom:0;
+  border-radius:5px 5px 0 0;background:transparent;color:#8b8a94;
+  font:700 8px -apple-system,sans-serif;letter-spacing:.6px;cursor:pointer;
+  display:inline-flex;align-items:center;gap:4px;white-space:nowrap;
+  position:relative;top:1px}
+.sidetab:hover{color:#d6d3de}
+.sidetab.on{background:var(--bg);border-color:#26252c;color:#e6e3ee}
+.sidetab.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:1px;
+  background:var(--bg)}
+.sidetab .ic{width:10px;height:10px;stroke:currentColor;fill:none;stroke-width:1.3;
+  stroke-linecap:round;stroke-linejoin:round;opacity:.9;flex:none}
+.sidetab .n{display:inline-grid;place-items:center;min-width:12px;height:12px;
+  padding:0 3px;border-radius:6px;background:#23232c;color:#9d9aa7;
+  font:700 7px -apple-system,sans-serif}
+.sidetab.on .n{background:#2a3d5e;color:#9fd0f5}
+.sidetab .live{width:5px;height:5px;border-radius:50%;background:#f85149;flex:none}
+.sidetabs .spacer{flex:1}
+.setbtn{height:20px;margin-bottom:4px;padding:0 6px;border:1px solid #2d2e35;
+  background:#1b1a21;color:#c2bfcb;border-radius:4px;font:700 7.5px -apple-system,sans-serif;
+  cursor:pointer;display:inline-flex;align-items:center;gap:3px;flex:none}
+.setbtn:hover{border-color:#4a4953;color:#eceaf2}
+.setbtn svg{width:9px;height:9px;stroke:currentColor;fill:none;stroke-width:1.6}
+
+.sidebody{flex:1;min-height:0;overflow-y:auto;padding:6px;display:flex;
+  flex-direction:column;gap:6px}
+.sidecard{background:#121116;border:1px solid #26252c;border-radius:6px;padding:7px;
+  display:flex;flex-direction:column;gap:6px;flex:none;min-width:0}
+.sidecard.grow{flex:1;min-height:0}
+.sidecard.hero{border-color:#2f2e36;background:linear-gradient(180deg,#15141a,#121116)}
+.sidecard>header{display:flex;align-items:center;gap:5px;min-height:17px}
+.sidecard>header h4{margin:0;font-size:8px;letter-spacing:1.2px;color:#8b8a94;
+  font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sidecard>header .spacer{flex:1}
+.sidecard .hint{font-size:8px;line-height:1.4;color:#77747f}
+.sidecard .hint.warn{color:#e2b15a}
+.sidecard .hint.bad{color:#ff8a8a}
+.side-err{color:#ff8a8a;font-size:8.5px;line-height:1.35;word-break:break-word}
+
+.mini-btn{height:19px;padding:0 6px;border:1px solid #2d2e35;background:#1b1a21;
+  color:#c9c6d2;border-radius:4px;font:700 7.5px -apple-system,sans-serif;
+  cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;
+  justify-content:center;gap:3px;flex:none}
+.mini-btn:hover:not(:disabled){border-color:#4a4953;color:#eceaf2}
+.mini-btn.pri{border-color:#2f6bd8;background:#152036;color:#a8ccff}
+.mini-btn.pri:hover:not(:disabled){background:#1b2b47;border-color:#4a86ef}
+.mini-btn.danger:hover:not(:disabled){border-color:#f85149;background:#2d1213;color:#ff8a8a}
+.mini-btn:disabled{opacity:.4;cursor:default}
+
+.frow{display:flex;gap:5px;align-items:flex-end;min-width:0}
+.fcol{display:flex;flex-direction:column;gap:2px;min-width:0}
+.fcol>span{font-size:7px;letter-spacing:1px;color:#6b7280;font-weight:700}
+.fcol.host{flex:1 1 auto}
+.fcol.port{flex:0 0 62px}
+.fcol input{height:22px;background:#0b0a0f;border:1px solid #2a2930;border-radius:4px;
+  color:#ddd9e6;font:600 10px ui-monospace;padding:0 6px;min-width:0;width:100%}
+.fcol input:focus{outline:none;border-color:#3b6ee0;box-shadow:0 0 0 2px rgba(88,166,255,.13)}
+
+.st{display:inline-flex;align-items:center;gap:3px;height:16px;padding:0 5px;
+  border-radius:8px;font:700 6.5px -apple-system,sans-serif;letter-spacing:.3px;
+  white-space:nowrap;flex:none}
+.st i{width:4px;height:4px;border-radius:50%;flex:none}
+.st.ok{color:#7ee2a8;background:rgba(70,240,176,.07);border:1px solid rgba(70,240,176,.3)}
+.st.ok i{background:#46f0b0}
+.st.half{color:#ffd766;background:rgba(210,153,34,.08);border:1px solid rgba(210,153,34,.35)}
+.st.half i{background:#f2d06f}
+.st.bad{color:#ff8a8a;background:rgba(248,81,73,.07);border:1px solid rgba(248,81,73,.35)}
+.st.bad i{background:#f85149}
+.st.off{color:#77747f;background:#16151b;border:1px solid #2a2930}
+.st.off i{background:#4a4953}
+
+.oscout{display:flex;flex-direction:column;gap:5px;padding:5px 6px;border-radius:4px;
+  background:#0e0d13;border:1px solid #232229}
+.oscout.on{border-color:#2f7a52;background:#0f1a16}
+.oscout-head{display:flex;align-items:center;gap:5px;min-width:0}
+.oscout-name{flex:1;min-width:0;height:20px;background:transparent;border:1px solid transparent;
+  border-radius:3px;color:#e6e3ee;font:700 9.5px -apple-system,sans-serif;padding:0 4px}
+.oscout-name:hover{border-color:#2a2930}
+.oscout-name:focus{outline:none;background:#0b0a0f;border-color:#3b6ee0}
+.counters{display:flex;gap:8px;font:400 7.5px ui-monospace;color:#6b7280}
+.counters b{color:#a9a6b2;font-weight:700}
+.rowbtns{display:flex;gap:4px;align-items:center}
+
+.chk{width:12px;height:12px;border-radius:3px;background:#0b0a0f;border:1px solid #3a3942;
+  display:grid;place-items:center;flex:none;font:800 7px sans-serif;color:transparent;
+  cursor:pointer;padding:0}
+.chk.on{background:#3b6ee0;border-color:#3b6ee0;color:#fff}
+.switchrow{display:flex;align-items:center;gap:5px;font-size:8.5px;color:#c9c6d2;cursor:pointer}
+.monctl{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.monctl .spacer{flex:1}
+
+.port{display:flex;align-items:center;gap:5px;padding:4px 5px;border-radius:4px;
+  background:#0e0d13;border:1px solid #232229;cursor:pointer;width:100%;
+  text-align:left;font:inherit;color:inherit}
+.port.on{border-color:#2f7a52;background:#0f1a16}
+.port .nm{flex:1;min-width:0;font-size:9px;color:#ddd9e6;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.port .ch{font:400 7px ui-monospace;color:#6b7280;flex:none}
+
+.monlist{flex:1;min-height:120px;overflow-y:auto;background:#0b0a0f;border:1px solid #232229;
+  border-radius:4px;padding:3px;display:flex;flex-direction:column;gap:1px;
+  font:400 8px ui-monospace}
+.mline{display:flex;align-items:center;gap:5px;padding:1px 3px;border-radius:2px;
+  white-space:nowrap;min-width:0}
+.mline:hover{background:#141319}
+.mline .t{color:#5f5d68;flex:none;font-size:7.5px;width:34px}
+.mline .src{flex:none;width:28px;font-size:6.5px;font-weight:700;letter-spacing:.3px}
+.mline.m .src{color:#8f6fe0}
+.mline.o .src{color:#57b8e8}
+.mline .v{overflow:hidden;text-overflow:ellipsis}
+.mline.m .v{color:#c5b4f5}
+.mline.o .v{color:#a8d8f5}
+.mempty{padding:12px 4px;text-align:center;color:#4f4d58;font-size:8px}
+
+/* The OSC RX card hosts the existing panel. The panel already draws a card-shaped
+   background, so inside our card it is flattened: one border, one heading, and
+   nothing that looks like a page inside a page. */
+.oscrx{padding:0;background:none;border:0}
+.oscrx .oscin{background:none;border:0;padding:0}
+.oscrx .oscin header h3{font-size:8px;letter-spacing:1.2px;color:#8b8a94}
+.oscrx .oscin .bind{margin-top:5px;padding-top:5px}
+.oscrx .oscin .osclog{max-height:74px;overflow-y:auto}
+
+/* Hidden: a 32px strip, because hiding the sidebar is about giving the timeline
+   its width back, and a strip of tabs would not do that. */
+.side-mini{width:32px;flex:none;background:#0e0d13;border-left:1px solid var(--line);
+  display:flex;flex-direction:column;align-items:center;gap:6px;padding:7px 0}
+.sm-grip{width:3px;height:20px;border-radius:2px;background:#2f2e36}
+.sm-btn{width:26px;height:20px;border:1px solid #2d2e35;background:#1b1a21;color:#c2bfcb;
+  border-radius:4px;cursor:pointer;display:grid;place-items:center;padding:0;
+  font:700 6px -apple-system,sans-serif;letter-spacing:.2px}
+/* The strip is 32px wide, so its marks are letters, not icons: three 6px letters
+   read at a glance where a scaled-down glyph would be a smudge. */
+.sm-btn:hover{border-color:#4a4953;color:#eceaf2}
+.side-mini{width:32px}
+.sm-rec{width:6px;height:6px;border-radius:50%;background:#f85149;
+  box-shadow:0 0 6px #f85149}
+.sm-vert{writing-mode:vertical-rl;font:700 7px -apple-system,sans-serif;
+  letter-spacing:1.5px;color:#5f5d68;margin-top:2px}
+/* Placeholder that keeps the 5-column grid aligned when the right divider is
+   hidden along with the sidebar. */
+.side-divider-hidden{display:block}

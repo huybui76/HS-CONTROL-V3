@@ -118,6 +118,10 @@ export interface Snapshot {
   folders: FolderInfo[];
   /** Machines a cue may be routed to. */
   osc_outputs?: OscOutputInfo[];
+  midi_lanes?: MidiLaneInfo[];
+  midi_captures?: MidiCaptureInfo[];
+  midi_armed?: string[];
+  midi_recording?: boolean;
 }
 
 export interface FolderInfo {
@@ -130,9 +134,64 @@ export interface FolderInfo {
   auto_trigger?: boolean;
 }
 
-/** One configured OSC destination. */
+/** One configured OSC destination, with its live traffic counters. */
 export interface OscOutputInfo {
   id: string; name: string; host: string; port: number; enabled: boolean;
+  /** Packets sent since the app started. */
+  sent?: number;
+  /** Datagrams received back from it — proof the link works both ways. */
+  received?: number;
+  /** Round-trip of the last answered ping, milliseconds. */
+  ping_ms?: number | null;
+  /** True once it answered since the last ping was issued. */
+  answered?: boolean;
+  /** True once "Kiểm tra" was pressed, answered or not. */
+  probed?: boolean;
+}
+
+/** A record lane: one per distinct MIDI control. */
+export interface MidiLaneInfo {
+  id: string;
+  folder_id: string;
+  /** The `r{N}` row this lane draws on. */
+  track: string;
+  /** Header text, e.g. `C4 · Launchkey`. */
+  label: string;
+  kind: 'note' | 'cc' | 'pitch_bend' | 'program_change';
+  channel: number;
+  number: number;
+}
+
+/** One recorded gesture on a record lane. */
+export interface MidiCaptureInfo {
+  id: string;
+  lane_id: string;
+  folder_id: string;
+  start_frame: number;
+  duration_frames: number;
+  value_start: number;
+  value_end: number;
+  channel: number;
+  kind: 'note' | 'cc' | 'pitch_bend' | 'program_change';
+}
+
+export interface MidiStatus {
+  active: boolean;
+  recording: boolean;
+  ports: string[];
+  armed: string[];
+  received: number;
+  ignored: number;
+  error?: string | null;
+  open_controls: number;
+}
+
+/** One line in the monitor, whichever protocol produced it. */
+export interface MonitorLine {
+  src: 'midi' | 'osc';
+  t: number;
+  text: string;
+  dir?: 'in' | 'out';
 }
 
 const isTauri = typeof (globalThis as any).__TAURI_INTERNALS__ !== 'undefined';
@@ -181,6 +240,10 @@ export const api = {
     folders?: FolderInfo[]; active_folder?: string;
     playing_song?: string | null; playhead?: number;
     osc_outputs?: OscOutputInfo[];
+    midi_lanes?: MidiLaneInfo[];
+    midi_captures?: MidiCaptureInfo[];
+    midi_armed?: string[];
+    midi_recording?: boolean;
   }>('cues'),
   play: () => call<void>('transport_play'),
   pause: () => call<void>('transport_pause'),
@@ -232,6 +295,26 @@ export const api = {
   /** Send a cue immediately. Queued to the tick thread, which owns the sink. */
   sendCueNow: (cueId: string, instanceId?: string | null) =>
     call<void>('send_cue_now', { cueId, instanceId: instanceId ?? null }),
+  // ---- OSC destinations ---------------------------------------------------
+  addOscOutput: (name: string, host: string, port: number) =>
+    call<string>('add_osc_output', { name, host, port }),
+  setOscOutputField: (id: string, field: 'name' | 'host' | 'port' | 'enabled', value: unknown) =>
+    call<void>('set_osc_output_field', { id, field, value }),
+  removeOscOutput: (id: string) => call<void>('remove_osc_output', { id }),
+  /** Send `/ping` and wait up to 300 ms for an answer. Silence is a result. */
+  pingOscOutput: (id: string) => call<void>('ping_osc_output', { id }),
+
+  // ---- MIDI input and capture --------------------------------------------
+  midiPorts: () => call<string[]>('midi_ports'),
+  midiArm: (ports: string[]) => call<void>('midi_arm', { ports }),
+  midiDisarm: () => call<void>('midi_disarm'),
+  setMidiRecord: (on: boolean) => call<void>('midi_record', { on }),
+  midiStatus: () => call<MidiStatus>('midi_status'),
+
+  // ---- monitor -----------------------------------------------------------
+  monitorLog: (midi: boolean, osc: boolean, limit = 200) => call<{ lines: MonitorLine[]; midi_total: number; osc_total: number }>('monitor_log', { midi, osc, limit }),
+  clearMonitor: () => call<void>('clear_monitor'),
+
   /** Toggle a song-level switch: `osc_in_enabled` or `auto_trigger`. */
   setFolderSwitch: (id: string, field: 'osc_in_enabled' | 'auto_trigger', value: boolean) =>
     call<void>('set_folder_switch', { id, field, value }),

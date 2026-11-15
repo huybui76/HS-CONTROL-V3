@@ -108,11 +108,17 @@ export default function Inspector({
    */
   const routed = useMemo(() => cue?.osc_out_ids ?? null, [cue?.osc_out_ids]);
   const outLabel = useMemo(() => {
-    if (routed === null) return 'Tất cả OSC out (mặc định cũ)';
+    // `null` is the ordinary state, not a legacy quirk: the cue follows every
+    // connected output, including ones added later. An explicit list is the
+    // operator having narrowed it.
+    if (routed === null) {
+      const enabled = outputs.filter((o) => o.enabled).length;
+      return enabled > 0 ? `Tất cả OSC out (${enabled})` : 'Tất cả OSC out';
+    }
     if (routed.length === 0) return 'Tắt cả OSC out';
     if (outputs.length > 0 && routed.length === outputs.length) return `Tất cả OSC out (${routed.length})`;
     return `${routed.length} out`;
-  }, [routed, outputs.length]);
+  }, [routed, outputs.length, outputs]);
 
   const toggleOutput = (id: string) => {
     const cur = routed ?? outputs.filter((o) => o.enabled).map((o) => o.id);
@@ -365,6 +371,9 @@ export default function Inspector({
                     <div className="cueinsp-outempty">Chưa cấu hình OSC out</div>
                   )}
                   {outputs.map((o) => {
+                    // Following "all outputs" means every connected machine is
+                    // ticked; unticking one is what converts the cue to an explicit
+                    // list, which is the only way to narrow it.
                     const checked = routed === null ? o.enabled : routed.includes(o.id);
                     return (
                       <label key={o.id} data-testid={`cue-out-${o.id}`}>

@@ -133,6 +133,33 @@ pub struct PlaybackEngine {
     /// because both paths run where no `Sink` is available; the tick loop drains
     /// them with the real sink, so every send still passes through the router.
     pending_manual: Vec<(String, Option<String>)>,
+    /// Per-output traffic counters, keyed by the target's stable id.
+    ///
+    /// Kept beside the engine rather than inside `OscTarget` so that a counter
+    /// never dirties the document: sending a packet must not mark the show unsaved,
+    /// and the counts are meaningless after a reload anyway.
+    osc_stats: std::collections::HashMap<String, OscTargetStats>,
+    /// MIDI input, armed explicitly by the operator. `None` otherwise.
+    midi_listener: Option<crate::midi_in::MidiListener>,
+    /// Rolling log of inbound MIDI for the monitor.
+    midi_in_log: Vec<crate::midi_in::MidiInEvent>,
+    /// Whether capture is armed ("● Ghi" in the MIDI tab).
+    midi_recording: bool,
+    /// The live recorder, holding notes that are still down.
+    recorder: crate::record::MidiRecorder,
+}
+
+/// What the OSC tab shows for one destination.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct OscTargetStats {
+    pub sent: u64,
+    pub received: u64,
+    /// Round-trip time of the last successful ping, milliseconds.
+    pub ping_ms: Option<f64>,
+    /// True once the target has answered since the last ping was issued.
+    pub answered: bool,
+    /// True once a probe has been issued, answered or not.
+    pub probed: bool,
 }
 
 impl PlaybackEngine {
@@ -157,6 +184,11 @@ impl PlaybackEngine {
             playing_song: None,
             playheads: std::collections::HashMap::new(),
             pending_manual: Vec::new(),
+            osc_stats: std::collections::HashMap::new(),
+            midi_listener: None,
+            midi_in_log: Vec::new(),
+            midi_recording: false,
+            recorder: crate::record::MidiRecorder::new(),
         }
     }
 
@@ -396,6 +428,7 @@ impl PlaybackEngine {
         }
     }
     pub fn clear_osc_in_log(&mut self) { self.osc_in_log.clear(); }
+    pub fn clear_midi_in_log(&mut self) { self.midi_in_log.clear(); }
 
     // ---- audio -------------------------------------------------------------
 
@@ -469,6 +502,14 @@ impl PlaybackEngine {
     /// Enable one OSC destination on the router (host-side wiring).
     pub fn enable_osc_destination(&mut self, host: &str, port: u16) {
         self.router.enable_destination(OutputRouter::destination_key(&Destination::Osc {
+            host: host.to_string(),
+            port,
+        }));
+    }
+
+    /// Stop routing to one destination, and forget it as armed.
+    pub fn disable_osc_destination(&mut self, host: &str, port: u16) {
+        self.router.disable_destination(&OutputRouter::destination_key(&Destination::Osc {
             host: host.to_string(),
             port,
         }));
@@ -633,20 +674,20 @@ impl PlaybackEngine {
     /// per-cue routing (`osc_out_ids == None`) keeps the historical behaviour of
     /// going to every enabled output.
     fn emit_resolved<S: Sink>(&mut self, r: Resolved, sink: &mut S, sent: &mut Vec<Emission>) {
-        let targets: Vec<(String, u16)> = r
+        let targets: Vec<(String, String, u16)> = r
             .outputs
             .iter()
             .filter(|(id, _, _)| match &r.routed {
                 Some(ids) => ids.iter().any(|x| x == id),
                 None => true,
             })
-            .map(|(_, host, port)| (host.clone(), *port))
+            .cloned()
             .collect();
         if targets.is_empty() {
             self.stats.lock().unwrap().1 += 1;
             return;
         }
-        for (host, port) in targets {
+        for (id, host, port) in targets {
             let dest = Destination::Osc { host: host.clone(), port };
             match self.router.route(&dest) {
                 RouteDecision::Forward => {
@@ -658,6 +699,10 @@ impl PlaybackEngine {
                         epoch: r.epoch,
                     };
                     sink.send(&e);
+                    // One packet out, counted against this destination. The count
+                    // lives here because this is the only place a packet is known
+                    // to have been handed to the transport.
+                    self.osc_stats.entry(id).or_default().sent += 1;
                     sent.push(e);
                 }
                 _ => {
@@ -665,6 +710,123 @@ impl PlaybackEngine {
                 }
             }
         }
+    }
+
+    // ---- destination counters and two-way check ----------------------------
+
+    pub fn osc_stats(&self) -> &std::collections::HashMap<String, OscTargetStats> { &self.osc_stats }
+
+    /// Note that a datagram arrived *from* a destination, which is what makes the
+    /// connection "two-way". Matched on the source socket, because a reply comes
+    /// from the port that sent it.
+    pub fn note_osc_reply(&mut self, from: std::net::SocketAddr) {
+        let sender = format!("{}:{}", from.ip(), from.port());
+        let project = self.project.lock().unwrap();
+        let id = project.osc_outputs.iter()
+            .find(|o| format!("{}:{}", o.host, o.port) == sender)
+            .map(|o| o.id.clone());
+        drop(project);
+        if let Some(id) = id {
+            let st = self.osc_stats.entry(id).or_default();
+            st.received += 1;
+            st.answered = true;
+        }
+    }
+
+    /// Record the round-trip of an answered ping.
+    pub fn note_ping_reply(&mut self, id: &str, ms: f64) {
+        let st = self.osc_stats.entry(id.to_string()).or_default();
+        st.ping_ms = Some(ms);
+        st.answered = true;
+    }
+
+    /// Forget that a destination had answered, so the UI shows "checking…".
+    /// Begin a probe: the previous answer no longer describes the link, but the
+    /// fact that a probe happened is kept so the UI can say "silent" instead of
+    /// "not checked".
+    pub fn clear_ping(&mut self, id: &str) {
+        let st = self.osc_stats.entry(id.to_string()).or_default();
+        st.answered = false;
+        st.ping_ms = None;
+        st.probed = true;
+    }
+
+    // ---- MIDI input and capture -------------------------------------------
+
+    /// Arm MIDI input on the given port names. Replaces any previous set.
+    pub fn start_midi_listener(&mut self, ports: &[String]) -> Result<(), String> {
+        self.stop_midi_listener();
+        let l = crate::midi_in::MidiListener::open(ports, 4096)?;
+        self.midi_listener = Some(l);
+        Ok(())
+    }
+
+    pub fn stop_midi_listener(&mut self) {
+        // Dropping the listener closes every `midir` connection.
+        self.midi_listener = None;
+    }
+
+    pub fn midi_listener_active(&self) -> bool { self.midi_listener.is_some() }
+    pub fn midi_connected_ports(&self) -> Vec<String> {
+        self.midi_listener.as_ref().map(|l| l.connected_ports()).unwrap_or_default()
+    }
+    pub fn midi_last_error(&self) -> Option<String> {
+        self.midi_listener.as_ref().and_then(|l| l.last_error())
+    }
+    pub fn midi_received(&self) -> u64 {
+        self.midi_listener.as_ref().map(|l| l.received()).unwrap_or(0)
+    }
+    pub fn midi_ignored(&self) -> u64 {
+        self.midi_listener.as_ref().map(|l| l.ignored()).unwrap_or(0)
+    }
+    pub fn midi_in_log(&self) -> &[crate::midi_in::MidiInEvent] { &self.midi_in_log }
+
+    pub fn set_midi_recording(&mut self, on: bool) { self.midi_recording = on; }
+    pub fn midi_recording(&self) -> bool { self.midi_recording }
+    pub fn recorder(&self) -> &crate::record::MidiRecorder { &self.recorder }
+
+    /// Drain inbound MIDI into the bounded monitor log. Returns the new events so
+    /// the caller can decide whether to record them.
+    pub fn pump_midi_input(&mut self, max: usize) -> Vec<crate::midi_in::MidiInEvent> {
+        let Some(l) = self.midi_listener.as_mut() else { return Vec::new() };
+        let evs = l.drain(max);
+        self.midi_in_log.extend(evs.iter().cloned());
+        if self.midi_in_log.len() > 1000 {
+            let drop_n = self.midi_in_log.len() - 1000;
+            self.midi_in_log.drain(0..drop_n);
+        }
+        evs
+    }
+
+    /// Feed one inbound event to the recorder and return the captures it completed.
+    ///
+    /// `lane_for` is supplied by the host because resolving (and creating) a lane
+    /// needs the document lock, which this method must not hold while the caller
+    /// also locks it.
+    pub fn record_midi_event<F>(
+        &mut self,
+        ev: &crate::midi_in::MidiInEvent,
+        frame: u64,
+        lane_for: F,
+    ) -> Vec<crate::model::midi_capture::MidiCapture>
+    where
+        F: FnMut(&crate::model::midi_capture::MidiControlKey) -> String,
+    {
+        if !self.midi_recording { return Vec::new(); }
+        let out = self.recorder.feed(ev, frame, lane_for);
+        out.completed
+    }
+
+    /// Close every open capture. Called when recording stops.
+    pub fn flush_midi_recording<F>(&mut self, frame: u64, lane_for: F) -> Vec<crate::model::midi_capture::MidiCapture>
+    where
+        F: FnMut(&crate::model::midi_capture::MidiControlKey) -> String,
+    {
+        let mut out = self.recorder.flush(frame, lane_for);
+        for c in &mut out {
+            if c.folder_id.is_empty() { c.folder_id.clear(); }
+        }
+        out
     }
 
     /// Fire one cue immediately, as if the playhead had just crossed it.
@@ -927,6 +1089,36 @@ mod tests {
         e.shutdown();
         let got = col.lock().unwrap().len();
         assert!(got >= 10, "expected at least 10 emissions, got {got}");
+    }
+
+    #[test]
+    fn a_cue_following_all_outputs_reaches_one_added_after_it_was_created() {
+        // `osc_out_ids == None` must mean "every enabled output now", not the set
+        // that existed when the cue was made. Otherwise adding a machine leaves
+        // every existing cue silently unable to reach it.
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("a", "A");
+        c.osc_address = "/a".into();
+        c.folder_id = Some("main".into());
+        c.osc_out_ids = None;
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        p.add_instance(crate::model::instance::CueInstance::from_cue("i-a", &cue, 0, "v1")).unwrap();
+
+        // A second machine is configured and connected *after* the cue exists.
+        p.osc_outputs.push(crate::model::project::OscTarget::new("out2", "Out 2", "127.0.0.2", 7002));
+        p.osc_outputs[1].enabled = true;
+
+        let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
+        e.enable_osc_destination("127.0.0.1", 7001);
+        e.enable_osc_destination("127.0.0.2", 7002);
+        e.set_mode(OutputMode::Live);
+
+        let mut sink = CollectSink(Vec::new());
+        e.tick(&mut sink);
+        assert_eq!(sink.0.len(), 2, "both machines receive it");
     }
 
     #[test]
@@ -2004,4 +2196,37 @@ mod transport_audio_gate_tests {
         assert_eq!(e.audible_song(), None, "the old project must be silent");
         assert_eq!(e.clock().state(), TransportState::Stopped);
     }
-}
+    #[test]
+    fn live_mode_arms_every_enabled_output_not_just_the_first() {
+        // Two configured destinations, both enabled. LIVE must reach both; arming
+        // only the first made the second silently unreachable.
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        p.osc_outputs.push(crate::model::project::OscTarget::new("out2", "Out 2", "127.0.0.2", 7002));
+        p.osc_outputs[1].enabled = true;
+        let mut e = PlaybackEngine::new(p, 0);
+
+        for o in e.project_clone().osc_outputs.iter().filter(|o| o.enabled) {
+            e.enable_osc_destination(&o.host, o.port);
+        }
+        e.set_mode(OutputMode::Live);
+        assert_eq!(e.router_mut().route(&Destination::Osc { host: "127.0.0.1".into(), port: 7001 }),
+            RouteDecision::Forward);
+        assert_eq!(e.router_mut().route(&Destination::Osc { host: "127.0.0.2".into(), port: 7002 }),
+            RouteDecision::Forward, "the second destination must also be armed");
+    }
+
+    #[test]
+    fn disconnecting_an_output_stops_routing_to_it() {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut e = PlaybackEngine::new(p, 0);
+        e.enable_osc_destination("127.0.0.1", 7001);
+        e.set_mode(OutputMode::Live);
+        assert_eq!(e.router_mut().route(&Destination::Osc { host: "127.0.0.1".into(), port: 7001 }),
+            RouteDecision::Forward);
+
+        e.disable_osc_destination("127.0.0.1", 7001);
+        assert_eq!(e.router_mut().route(&Destination::Osc { host: "127.0.0.1".into(), port: 7001 }),
+            RouteDecision::DroppedDestinationDisabled);
+    }}

@@ -31,6 +31,11 @@ interface Props {
   cues: Cue[];
   instances: CueInstance[];
   clips: AudioClipDto[];
+  /** Recorded MIDI gestures. These are not audio clips: they live in their own
+   *  table so a record lane can be drawn without pretending to be a file. */
+  midi?: { id: string; lane_id: string; folder_id: string; start_frame: number;
+           duration_frames: number; value_start: number; value_end: number;
+           channel: number; kind: string }[];
   /** media id -> reduced peaks; absent when the decode has not finished. */
   peaks?: Record<string, [number, number][]>;
   frame: number;
@@ -61,6 +66,8 @@ interface Props {
    * working (tests, the mini window).
    */
   lanes?: LaneInfo[];
+  /** Lane id for each MIDI capture lane, so a capture finds its row. */
+  midiLaneTracks?: Record<string, string>;
   /** Show/hide a delete + lock affordance on each lane header. */
   onRemoveLane?: (id: string) => void;
   onToggleLaneLock?: (id: string, locked: boolean) => void;
@@ -69,12 +76,12 @@ interface Props {
 }
 
 export default function Timeline({
-  cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, selected, onSelect, onSeek,
+  cues, instances, clips, midi = [], peaks = {}, frame, fps, isPlayingSong = true, selected, onSelect, onSeek,
 
 
   clipboardCount = 0, pxPerFrame: pxProp, onPxPerFrame, rowHeight: rowProp, onTrim,
   onContextAction, onAddCueAt, onMoveInstance, onDropCue, onDropAudio,
-  lanes, onRemoveLane, onToggleLaneLock, onMoveAudio,
+  lanes, midiLaneTracks = {}, onRemoveLane, onToggleLaneLock, onMoveAudio,
 }: Props) {
   const cv = useRef<HTMLCanvasElement | null>(null);
   const [pxLocal, setPxLocal] = useState(4);
@@ -323,6 +330,41 @@ export default function Timeline({
       const hx = Math.round(xOf(dropHint.frame)) + 0.5;
       ctx.strokeStyle = dropHint.ok ? '#ff963a' : '#f85149';
       ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx, hy + rowH); ctx.stroke();
+    }
+
+    // MIDI captures. Draw a block per gesture on its record lane, with a small
+    // vertical stroke whose height shows the value, so a fader ramp is readable
+    // at a glance without opening the MIDI tab.
+    for (const m of midi) {
+      const track = midiLaneTracks[m.lane_id];
+      if (!track) continue;
+      const lane = laneOfTrack(track);
+      const y = RULER_H + lane * rowH - scrollY;
+      const x = xOf(m.start_frame);
+      const w = Math.max(2, m.duration_frames * pxPerFrame);
+      if (x + w < HEADER_W || x > size.w) continue;
+      const isSel = selected.has(m.id);
+      const colour = m.kind === 'cc' ? '#f2d06f'
+        : m.kind === 'pitch_bend' ? '#8f6fe0'
+        : m.kind === 'program_change' ? '#57b8e8'
+        : '#46f0b0';
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = colour;
+      ctx.fillRect(x, y + rowH * 0.28, w, rowH * 0.44);
+      ctx.globalAlpha = 1;
+      // The value at each end: a ramp is two heights, a note is on/off.
+      const vh = (v: number) => (rowH - 8) * (Math.max(0, Math.min(127, v)) / 127);
+      ctx.strokeStyle = colour;
+      ctx.beginPath();
+      ctx.moveTo(x, y + rowH - 4 - vh(m.value_start));
+      ctx.lineTo(x + w, y + rowH - 4 - vh(m.value_end));
+      ctx.stroke();
+      if (isSel) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x + 1, y + 4, Math.max(1, w - 2), rowH - 8);
+        ctx.lineWidth = 1;
+      }
     }
 
     // playhead: red when this song is the one playing, grey otherwise

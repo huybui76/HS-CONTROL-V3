@@ -200,18 +200,25 @@ test('colour comparison is case- and shorthand-insensitive', () => {
   assert.equal(normaliseHex('#12345'), null);
 });
 
-test('a cue with no routing selected sends nowhere, not everywhere', () => {
+test('a new cue follows every connected output, including ones added later', () => {
+  // `null` is the default a cue is created with: "all enabled outputs". It must stay
+  // null rather than being frozen into a snapshot list, or a machine added
+  // afterwards would be silently excluded from every existing cue.
   const c: Cue = {
     id: 'c1', name: 'Cue', mode: 'trigger', osc_address: '/a',
     args: [], enabled: true, duration_frames: 90, color: '#46f0b0',
-    cue_enabled: true, osc_out_ids: [],
+    cue_enabled: true, osc_out_ids: null,
   };
-  // Explicit empty list is an operator decision and must survive a reload.
-  assert.deepEqual(c.osc_out_ids, []);
-  // `null` is the legacy document, which keeps the historical "all outputs".
-  const legacy: Cue = { ...c, osc_out_ids: null };
-  assert.equal(legacy.osc_out_ids, null);
-  assert.notEqual(c.osc_out_ids, legacy.osc_out_ids);
+  assert.equal(c.osc_out_ids, null);
+
+  // An explicit empty list is a different, deliberate statement: "send nowhere".
+  const none: Cue = { ...c, osc_out_ids: [] };
+  assert.deepEqual(none.osc_out_ids, []);
+  assert.notEqual(none.osc_out_ids, c.osc_out_ids);
+
+  // An explicit subset is the operator narrowing the cue.
+  const some: Cue = { ...c, osc_out_ids: ['out2'] };
+  assert.deepEqual(some.osc_out_ids, ['out2']);
 });
 
 test('hiding an appearance is independent of the cue switch', () => {
@@ -225,4 +232,50 @@ test('hiding an appearance is independent of the cue switch', () => {
   assert.equal(i.enabled, true);
   const shown: CueInstance = { ...i, hidden: false };
   assert.equal(shown.hidden, false);
+});
+
+// ---- OSC input port handling --------------------------------------------
+//
+// The port is half of a route, not a preference: Resolume sends to a fixed port,
+// so a listener that binds a different one receives nothing while reporting that
+// it is running. That silent substitution is exactly what made 7000 look like it
+// had become 7002.
+
+import { portToBind, boundPort, describeBindError, portDisplayText } from './oscPort.ts';
+
+test('the port to bind is exactly the one typed', () => {
+  assert.equal(portToBind('7000'), 7000);
+  assert.equal(portToBind(' 7002 '), 7002);
+  assert.equal(portToBind(7001), 7001);
+});
+
+test('an unusable port is refused instead of being replaced by a default', () => {
+  assert.equal(portToBind(''), null);
+  assert.equal(portToBind('abc'), null);
+  assert.equal(portToBind('0'), null);
+  assert.equal(portToBind('70000'), null);
+  assert.equal(portToBind(null), null);
+});
+
+test('the bound port is read back from the socket, not from the field', () => {
+  assert.equal(boundPort('0.0.0.0:7000'), 7000);
+  assert.equal(boundPort('127.0.0.1:7002'), 7002);
+  assert.equal(boundPort(null), null);
+  assert.equal(boundPort('nonsense'), null);
+});
+
+test('a taken port says which program is in the way', () => {
+  const m = describeBindError(7000, 'Address already in use (os error 48)');
+  assert.match(m, /Cổng 7000/);
+  assert.match(m, /chương trình khác/);
+  assert.match(m, /Resolume/, 'points at the likeliest holder');
+  assert.doesNotMatch(m, /os error/, 'raw errno is not operator language');
+});
+
+test('the field shows the bound port while listening', () => {
+  assert.equal(portDisplayText('7000', '0.0.0.0:7000', true), '7000');
+  assert.equal(portDisplayText('7000', '0.0.0.0:7002', true), '7002',
+    'if the socket says 7002, the field must not claim 7000');
+  assert.equal(portDisplayText('7005', '0.0.0.0:7000', false), '7005',
+    'while stopped, the field is the operator\'s edit');
 });

@@ -22,6 +22,8 @@ pub mod osc_map;
 pub mod history;
 pub mod integrity;
 pub mod midi;
+pub mod midi_in;
+pub mod record;
 pub mod recovery;
 pub mod model;
 pub mod persist;

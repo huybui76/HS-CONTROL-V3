@@ -113,6 +113,33 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
         value["schema_version"] = serde_json::json!(3);
     }
 
+    // v3 -> v4: a cue written by v3 carries `osc_out_ids: []`, which reads as
+    // "send nowhere". That was the old *default*, not a decision: the v3 UI created
+    // every cue with an empty list and offered no way to choose "nowhere" other than
+    // that default, so a show wired to several machines had a board full of cues that
+    // silently sent nothing. v4 resets those cues to "follow every connected output",
+    // which is what creating a cue now does.
+    //
+    // A real schema step, not an in-place rewrite, so it runs exactly once: after
+    // this, an empty list is only ever written by an operator unticking every
+    // machine, and must survive every subsequent load.
+    if found < 4 {
+        if let Some(cues) = value.get_mut("cues").and_then(|c| c.as_object_mut()) {
+            for cue in cues.values_mut() {
+                if let Some(o) = cue.as_object_mut() {
+                    let empty = matches!(
+                        o.get("osc_out_ids"),
+                        Some(serde_json::Value::Array(a)) if a.is_empty()
+                    );
+                    if empty {
+                        o.remove("osc_out_ids");
+                    }
+                }
+            }
+        }
+        value["schema_version"] = serde_json::json!(4);
+    }
+
     // Every step above is additive, but the document must still claim the version
     // this binary writes. Stamping it here keeps `migrated_from` honest and makes
     // a second pass a no-op.
@@ -843,14 +870,64 @@ mod instance_persistence_tests {
     }
 
     #[test]
-    fn the_document_claims_schema_v3() {
+    fn the_document_claims_the_current_schema() {
         let dir = std::env::temp_dir().join(format!("hs-ver-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         save_package(&dir, &project()).unwrap();
         let raw = std::fs::read_to_string(dir.join("project.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(v["schema_version"], 3);
+        // Read the constant rather than a literal: the point of the test is that the
+        // file and the binary agree, which a hard-coded number cannot prove.
+        assert_eq!(v["schema_version"], crate::model::project::SCHEMA_VERSION);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_v3_document_that_routed_nowhere_is_given_every_output() {
+        // v3 created every cue with `osc_out_ids: []`, which meant "send nowhere".
+        // That was the old default, not a choice, so v4 resets it.
+        let mut v3 = serde_json::to_value(crate::model::Project::new("t")).unwrap();
+        v3["schema_version"] = serde_json::json!(3);
+        v3["cues"] = serde_json::json!({
+            "c1": {
+                "id": "c1", "name": "Cue", "osc_address": "/a",
+                "color": "#46f0b0", "osc_out_ids": [],
+            },
+        });
+        let loaded = migrate(v3).unwrap();
+        let c = loaded.project.cues.get("c1").unwrap();
+        assert_eq!(c.osc_out_ids, None, "None follows every connected output");
+    }
+
+    #[test]
+    fn an_explicit_narrowing_survives_the_v4_step() {
+        // The operator unticked all but one machine: that list is a decision and
+        // must not be widened by the migration.
+        let mut v3 = serde_json::to_value(crate::model::Project::new("t")).unwrap();
+        v3["schema_version"] = serde_json::json!(3);
+        v3["cues"] = serde_json::json!({
+            "c1": { "id": "c1", "name": "Cue", "osc_address": "/a", "osc_out_ids": ["out2"] },
+        });
+        let loaded = migrate(v3).unwrap();
+        assert_eq!(loaded.project.cues.get("c1").unwrap().osc_out_ids, Some(vec!["out2".into()]));
+    }
+
+    #[test]
+    fn a_deliberate_send_nowhere_survives_a_reload() {
+        // At v4 an empty list is a real choice, so loading the document again must
+        // not widen it. This is the guard against the migration re-running.
+        let mut p = crate::model::Project::new("t");
+        let mut c = crate::model::cue::Cue::new("c1", "Cue");
+        c.osc_address = "/a".into();
+        c.folder_id = Some("main".into());
+        c.osc_out_ids = Some(Vec::new());
+        p.cues.insert("c1".into(), c);
+
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved["schema_version"], crate::model::project::SCHEMA_VERSION);
+        let loaded = migrate(saved).unwrap();
+        assert_eq!(loaded.project.cues.get("c1").unwrap().osc_out_ids, Some(Vec::new()),
+            "an operator's explicit \"nowhere\" must not decay back to \"everywhere\"");
     }
 
     #[test]

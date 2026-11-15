@@ -4,10 +4,12 @@
 
 pub mod cue;
 pub mod instance;
+pub mod midi_capture;
 pub mod project;
 pub mod timeline;
 
 pub use cue::{Cue, CueArgs, CueId, CueMode, Protocol, OscArg};
 pub use instance::{is_audio_lane, is_cue_lane, CueInstance, InstanceId};
+pub use midi_capture::{MidiCapture, MidiConfig, MidiControlKey, MidiControlKind, MidiLane};
 pub use project::{MediaRef, Project, SCHEMA_VERSION};
 pub use timeline::{Clip, ClipId, Folder, FolderId, Track, TrackId, TrackKind};

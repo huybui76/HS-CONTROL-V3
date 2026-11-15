@@ -6,6 +6,7 @@ import { shouldSuppressSelection } from './dragPayload';
 import Timeline from './Timeline';
 import MediaLibraryUnused from './MediaLibrary';
 import OscPanel from './OscPanel';
+import SidePanel, { type SideTab } from './SidePanel';
 import LtcPanel from './LtcPanel';
 import LeftColumn, { type LeftView } from './LeftColumn';
 import Inspector from './Inspector';
@@ -34,6 +35,18 @@ export default function App() {
   const [pxPerFrame, setPxPerFrame] = useState(4);
   const [rowHeight, setRowHeight] = useState(25);
   const { widths: sidebar, beginResize, reset: resetSidebar } = useSidebarWidths();
+  /**
+   * Which right-side tab is showing, and whether the sidebar is hidden.
+   *
+   * Persisted because both are workspace preferences: an operator who hid the
+   * sidebar to work on the timeline should not find it back after a reload, and
+   * one who lives in the MIDI tab should not be returned to OSC every time.
+   */
+  const [sideTab, setSideTab] = useState<SideTab>(
+    () => (localStorage.getItem('side.tab') as SideTab) || 'osc');
+  const [sideHidden, setSideHidden] = useState(() => localStorage.getItem('side.hidden') === '1');
+  useEffect(() => { localStorage.setItem('side.tab', sideTab); }, [sideTab]);
+  useEffect(() => { localStorage.setItem('side.hidden', sideHidden ? '1' : '0'); }, [sideHidden]);
   const [machine] = useState(() =>
     typeof navigator !== 'undefined' ? (navigator.platform || 'macOS') : 'macOS');
   const fps = useMemo(() => {
@@ -104,6 +117,9 @@ export default function App() {
           clips: s.clips,
           playing_song: s.playing_song,
           cues: prev.cues.length ? prev.cues : s.cues,
+          osc_outputs: s.osc_outputs ?? prev.osc_outputs,
+          midi_lanes: s.midi_lanes ?? prev.midi_lanes,
+          midi_captures: s.midi_captures ?? prev.midi_captures,
         }));
       }).catch((e) => setStatus(`startup snapshot failed: ${e}`));
     }
@@ -598,7 +614,9 @@ export default function App() {
 
       <div className="main" style={{
         '--side-l': `${sidebar.left}px`,
-        '--side-r': `${sidebar.right}px`,
+        // When hidden the right column is a 32px strip: the point of hiding is to
+        // give the timeline the width back, so the saved drag width is not used.
+        '--side-r': sideHidden ? '32px' : `${sidebar.right}px`,
       } as React.CSSProperties}>
         <LeftColumn
           snap={snap} fps={fps} view={leftView} onView={setLeftView}
@@ -722,6 +740,13 @@ export default function App() {
                   .then(refreshCues)
                   .catch((e2) => setStatus(`không di chuyển được: ${e2}`));
               }}
+              midi={(snap.midi_captures ?? []).filter((m) => m.folder_id === activeSong)}
+              midiLaneTracks={(() => {
+                const ids = new Map((snap.midi_lanes ?? []).map((l) => [l.id, l.track]));
+                const out: Record<string, string> = {};
+                for (const [k, v] of ids) out[k] = v;
+                return out;
+              })()}
               lanes={activeLanes}
               onRemoveLane={(id) => removeLane(id)}
               onToggleLaneLock={(id, locked) => toggleLaneLock(id, locked)}
@@ -749,50 +774,47 @@ export default function App() {
           />
         </section>
 
-        <div className="side-divider" role="separator" aria-orientation="vertical"
-             aria-label="Đổi rộng sidebar phải"
-             onPointerDown={(e) => beginResize('right', e)}
-             onDoubleClick={() => resetSidebar('right')} />
+        {!sideHidden && (
+          <div className="side-divider" role="separator" aria-orientation="vertical"
+               aria-label="Đổi rộng sidebar phải"
+               onPointerDown={(e) => beginResize('right', e)}
+               onDoubleClick={() => resetSidebar('right')} />
+        )}
+        {sideHidden && <span className="side-divider-hidden" aria-hidden="true" />}
 
-        <aside className="side-r">
-          <div className="pane"><OscPanel /></div>
-          <div className="pane"><LtcPanel /></div>
-          <div className="pane">
-            <h4>AUDIO</h4>
-            <div className="meter" data-testid="level">
-              <div className="fill" style={{ width: `${Math.min(100, level * 100)}%` }} />
-            </div>
-            <div className="k" data-testid="audio-diag">
-              {audioDiag
-                ? `${audioDiag.device || 'no device'} · blocks ${audioDiag.blocks} · active ${audioDiag.active ?? 0} · timeline ${audioDiag.voices} · preview ${audioDiag.preview_voices ?? 0}`
-                : 'audio not started'}
-            </div>
-            <div className="btnrow">
-              <button data-testid="audio-start" onClick={() => act(async () => {
-                if (!api.isTauri) return; await api.audioStart(); setStatus('audio started');
-              }, 'audio start')}>Bật</button>
-              <button data-testid="audio-stop" onClick={() => act(async () => {
-                if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
-              }, 'audio stop')}>Tắt</button>
-            </div>
-          </div>
-          <div className="pane">
-            <h4>HỆ THỐNG</h4>
-            <div className="kv"><span>đã gửi</span><b data-testid="diag-sent">{diag ? diag.sent : '—'}</b></div>
-            <div className="kv"><span>đang giữ</span><b>{diag ? diag.held : '—'}</b></div>
-            <div className="kv"><span>epoch</span><b>{diag ? diag.epoch : '—'}</b></div>
-            <div className="kv"><span>hoạt động</span><b>{diag ? Math.round(diag.uptime_s) + 's' : '—'}</b></div>
-            <div className="kv"><span>đã chọn</span><b>{selected.size}</b></div>
-          </div>
-
-          <div className="pane">
-            <h4>VAI TRÒ</h4>
-            <div className="kv"><span>vai trò</span><b>Máy chính</b></div>
-            <div className="kv"><span>tên máy</span><b>{machine}</b></div>
-            <div className="kv"><span>nhóm</span><b>—</b></div>
-            <div className="kv"><span>ip máy khác</span><b>—</b></div>
-          </div>
-        </aside>
+        {sideHidden ? (
+          <SidePanel
+            tab={sideTab} onTab={setSideTab}
+            hidden onHide={setSideHidden}
+            outputs={snap.osc_outputs ?? []}
+            audio={{ level, diag: audioDiag }}
+            system={diag}
+            machine={machine}
+            onAudioStart={() => void act(async () => {
+              if (!api.isTauri) return; await api.audioStart(); setStatus('audio started');
+            }, 'audio start')}
+            onAudioStop={() => void act(async () => {
+              if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
+            }, 'audio stop')}
+            onChange={() => void refreshCues()} onStatus={setStatus}
+          />
+        ) : (
+          <SidePanel
+            tab={sideTab} onTab={setSideTab}
+            hidden={false} onHide={setSideHidden}
+            outputs={snap.osc_outputs ?? []}
+            audio={{ level, diag: audioDiag }}
+            system={diag}
+            machine={machine}
+            onAudioStart={() => void act(async () => {
+              if (!api.isTauri) return; await api.audioStart(); setStatus('audio started');
+            }, 'audio start')}
+            onAudioStop={() => void act(async () => {
+              if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
+            }, 'audio stop')}
+            onChange={() => void refreshCues()} onStatus={setStatus}
+          />
+        )}
       </div>
     </div>
   );

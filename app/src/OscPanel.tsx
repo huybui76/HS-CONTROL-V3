@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react';
 import { api, type OscBinding, type OscInEvent, type OscStatus, type RemoteAction } from './api';
+import { portToBind, boundPort, describeBindError, portDisplayText } from './oscPort';
 
 // OSC input panel. Deliberately manual: the listener starts only when the
 // operator presses the button. A bind failure is shown inline, never as a modal.
 export default function OscPanel() {
   const [status, setStatus] = useState<OscStatus>({ state: 'off' });
   const [events, setEvents] = useState<OscInEvent[]>([]);
-  const [port, setPort] = useState(7000);
+  // The port is kept as text, not a number: a half-typed value must not become 7000
+  // under the cursor, and the operator must be able to see what they typed.
+  const [portText, setPortText] = useState('7000');
   const [err, setErr] = useState('');
   const [bindings, setBindings] = useState<OscBinding[]>([]);
   const [remotes, setRemotes] = useState<RemoteAction[]>([]);
@@ -30,30 +33,26 @@ export default function OscPanel() {
     return () => clearInterval(id);
   }, []);
 
+  /**
+   * Start listening on exactly the port in the field.
+   *
+   * There is no "next free port" fallback. The port is half of a route — Resolume
+   * sends to a fixed port — so binding a different one produces a listener that
+   * reports success and receives nothing. When the port is taken, that is the
+   * answer, and the operator is told which program is in the way.
+   */
   const startAt = async (p: number) => {
     setErr('');
     setStatus((s) => ({ ...s, last_error: null }));
-    if (!api.isTauri) { setStatus((s) => ({ ...s, state: 'listening', bind: 'mock' })); return; }
-    // Probe upward for a free port. In a real rig the operator's chosen port is
-    // often taken by another show app, and hunting for a free one manually is
-    // exactly the friction the reference has.
-    let firstError = '';
-    for (let candidate = p; candidate <= p + 32; candidate++) {
-      try {
-        await api.oscStart('0.0.0.0', candidate);
-        setPort(candidate);
-        setErr('');
-        setStatus((s) => ({ ...s, last_error: null }));
-        await refresh();
-        return;
-      } catch (e) {
-        const msg = String(e);
-        if (!firstError) firstError = msg;
-        if (!msg.includes('Address already in use')) { setErr(msg); await refresh(); return; }
-      }
+    if (!api.isTauri) { setStatus((s) => ({ ...s, state: 'listening', bind: `0.0.0.0:${p}` })); return; }
+    try {
+      await api.oscStart('0.0.0.0', p);
+      setPortText(String(p));
+      await refresh();
+    } catch (e) {
+      setErr(describeBindError(p, String(e)));
+      await refresh();
     }
-    setErr(`${firstError} — no free port in ${p}..${p + 32}`);
-    await refresh();
   };
 
   const toggle = async () => {
@@ -63,7 +62,9 @@ export default function OscPanel() {
       return;
     }
     if (status.state === 'listening') { await api.oscStop(); await refresh(); return; }
-    await startAt(port);
+    const p = portToBind(portText);
+    if (p === null) { setErr('Cổng phải là số từ 1 đến 65535.'); return; }
+    await startAt(p);
   };
 
   const on = status.state === 'listening';
@@ -91,20 +92,35 @@ export default function OscPanel() {
 
       <div className="row">
         <label htmlFor="osc-port">port</label>
-        <input id="osc-port" type="number" value={port}
-               onChange={(e) => setPort(Number(e.target.value) || 7000)}
+        <input id="osc-port" type="text" inputMode="numeric"
+               value={portDisplayText(portText, status.bind, listening)}
+               onChange={(e) => setPortText(e.target.value.replace(/\D/g, ''))}
+               disabled={listening}
+               title={listening
+                 ? `Đang nghe trên cổng ${boundPort(status.bind) ?? '?'}`
+                 : 'Cổng nhận OSC. Phải khớp cổng Resolume gửi tới.'}
                data-testid="osc-port" />
         {!listening && (
-          <button data-testid="osc-start-port" title="start on this port"
-            onClick={() => startAt(port)}>▶</button>
+          <button data-testid="osc-start-port" title="Mở cổng này"
+            onClick={() => {
+              const p = portToBind(portText);
+              if (p === null) { setErr('Cổng phải là số từ 1 đến 65535.'); return; }
+              void startAt(p);
+            }}>▶</button>
         )}
       </div>
 
+      {/* Bindings are the *only* way an inbound address is allowed to move the
+          show. Receiving a message is not acting on it: without a binding it is
+          logged and dropped, which is why an empty BINDINGS list looks like "OSC
+          is not working" when in fact it is working exactly as designed. */}
       <div className="bind">
-        <h4>BINDINGS <span className="dim">({bindings.length})</span></h4>
+        <h4 title="Mỗi dòng nối một địa chỉ OSC với một hành động của show">BINDINGS <span className="dim">({bindings.length})</span></h4>
         {bindings.length === 0 && (
           <div className="k dim" data-testid="no-bindings">
-            none — inbound OSC cannot move the show
+            Chưa có liên kết nào — tin OSC đến vẫn được nhận và ghi vào MONITOR,
+            nhưng không điều khiển được show. Thêm một địa chỉ ở dưới để nối nó
+            với một hành động.
           </div>
         )}
         <ul className="bindlist" data-testid="osc-bindings">
@@ -129,7 +145,7 @@ export default function OscPanel() {
             <option value="stop">stop</option>
             <option value="toggle">toggle</option>
           </select>
-          <button data-testid="bind-add" onClick={async () => {
+          <button data-testid="bind-add" title="Nối địa chỉ này với hành động đã chọn" onClick={async () => {
             if (api.isTauri) {
               try { await api.oscBind(newAddr, newAction); setErr(''); }
               catch (e) { setErr(String(e)); }

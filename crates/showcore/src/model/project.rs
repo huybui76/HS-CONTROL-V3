@@ -7,7 +7,7 @@ use super::timeline::{Clip, Folder};
 use crate::time::Rate;
 
 /// Current schema version. Bump on any breaking model change and add a migration.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// A media reference. Media bytes never live in this document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +142,15 @@ pub struct Project {
     pub osc_outputs: Vec<OscTarget>,
     #[serde(default)]
     pub osc_inputs: Vec<OscInput>,
+    /// MIDI input ports the operator armed, plus the record lanes they produced.
+    /// Both are empty by default: a show never starts listening to a keyboard on
+    /// its own, and a lane only exists once a control has actually been played.
+    #[serde(default)]
+    pub midi: crate::model::midi_capture::MidiConfig,
+    #[serde(default)]
+    pub midi_lanes: Vec<crate::model::midi_capture::MidiLane>,
+    #[serde(default)]
+    pub midi_captures: Vec<crate::model::midi_capture::MidiCapture>,
     /// Timecode input configuration. Present in the file but never auto-started:
     /// opening a show must not begin listening to an audio device.
     #[serde(default)]
@@ -172,6 +181,9 @@ impl Project {
             osc_outputs: vec![OscTarget::new("out1", "OSC Out 1", "127.0.0.1", 7001)],
             ltc: LtcConfig::default(),
             osc_inputs: vec![OscInput::new("in1", "OSC In 1", 7000)],
+            midi: crate::model::midi_capture::MidiConfig::default(),
+            midi_lanes: Vec::new(),
+            midi_captures: Vec::new(),
             unknown: BTreeMap::new(),
         }
     }
@@ -442,6 +454,58 @@ impl Project {
     /// Lock state of a lane in the active song.
     pub fn lane_locked(&self, lane: &str) -> bool {
         self.lane_locked_in(&self.active_folder_id, lane)
+    }
+
+    // ---- MIDI capture ------------------------------------------------------
+
+    /// Find the record lane for a control, creating it the first time it is seen.
+    ///
+    /// One lane per distinct control, which is the operator's rule: a key, fader
+    /// or knob gets a lane of its own, and pressing the same key again reuses it.
+    /// The lane is appended to the song's lane list as a real `r{N}` track so the
+    /// timeline draws it like any other lane and the operator can lock it.
+    pub fn midi_lane_for(
+        &mut self,
+        song: &str,
+        key: &crate::model::midi_capture::MidiControlKey,
+    ) -> Result<String, ProjectError> {
+        if let Some(l) = self.midi_lanes.iter().find(|l| l.folder_id == song && &l.key == key) {
+            return Ok(l.id.clone());
+        }
+        let next = self.midi_lanes.iter().filter(|l| l.folder_id == song).count() + 1;
+        let id = format!("ml-{song}-{next}");
+        let lane_id = {
+            let folder = self.folders.iter_mut().find(|f| f.id == song)
+                .ok_or_else(|| ProjectError::UnknownFolder(song.to_string()))?;
+            folder.add_lane(crate::model::TrackKind::Record)
+                .map_err(|e| ProjectError::Invalid(e))?
+        };
+        let mut lane = crate::model::midi_capture::MidiLane {
+            id: id.clone(),
+            folder_id: song.to_string(),
+            track: lane_id.clone(),
+            key: key.clone(),
+        };
+        // The lane header is the control, not "R4": an operator looking at the
+        // timeline needs to know which key a block belongs to.
+        if let Some(f) = self.folders.iter_mut().find(|f| f.id == song) {
+            if let Some(t) = f.tracks.iter_mut().find(|t| t.id == lane_id) {
+                t.name = format!("{} {}", lane_id.to_uppercase(), key.short());
+            }
+        }
+        lane.id = id.clone();
+        self.midi_lanes.push(lane);
+        Ok(id)
+    }
+
+    /// Append one recorded gesture. The caller has already resolved the lane.
+    pub fn add_midi_capture(&mut self, cap: crate::model::midi_capture::MidiCapture) {
+        self.midi_captures.push(cap);
+    }
+
+    /// The capture lane ids of a song, in creation order.
+    pub fn midi_lane_ids(&self, song: &str) -> Vec<String> {
+        self.midi_lanes.iter().filter(|l| l.folder_id == song).map(|l| l.id.clone()).collect()
     }
 
     /// Whether this lane of `song` may receive new items.
@@ -1820,5 +1884,46 @@ mod song_identity_tests {
         assert!(p.ensure_default_lanes());
         assert_eq!(p.folders[0].tracks.len(), 5);
         assert!(!p.ensure_default_lanes(), "a second pass is a no-op");
+    }
+    #[test]
+    fn each_distinct_control_gets_its_own_record_lane() {
+        use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
+        let mut p = Project::new("t");
+        let c4 = MidiControlKey::new("Launchkey", 1, MidiControlKind::Note, 60);
+        let d4 = MidiControlKey::new("Launchkey", 1, MidiControlKind::Note, 62);
+
+        let a = p.midi_lane_for("main", &c4).unwrap();
+        let b = p.midi_lane_for("main", &d4).unwrap();
+        assert_ne!(a, b, "two keys are two lanes");
+
+        // Pressing the same key again must reuse its lane, not make a third.
+        let again = p.midi_lane_for("main", &c4).unwrap();
+        assert_eq!(a, again);
+        assert_eq!(p.midi_lanes.iter().filter(|l| l.folder_id == "main").count(), 2);
+    }
+
+    #[test]
+    fn the_same_key_on_two_ports_gets_two_lanes() {
+        use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
+        let mut p = Project::new("t");
+        let k1 = MidiControlKey::new("Launchkey", 1, MidiControlKind::Note, 60);
+        let k2 = MidiControlKey::new("APC40", 1, MidiControlKind::Note, 60);
+        assert_ne!(p.midi_lane_for("main", &k1).unwrap(), p.midi_lane_for("main", &k2).unwrap());
+    }
+
+    #[test]
+    fn a_midi_lane_is_a_real_record_track_named_after_its_control() {
+        use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
+        let mut p = Project::new("t");
+        let before = p.folders[0].tracks.len();
+        let lane_id = p.midi_lane_for(
+            "main",
+            &MidiControlKey::new("Launchkey", 1, MidiControlKind::Note, 60),
+        ).unwrap();
+        assert_eq!(p.folders[0].tracks.len(), before + 1, "a row is added");
+        let lane = p.midi_lanes.iter().find(|l| l.id == lane_id).unwrap();
+        let track = p.folders[0].tracks.iter().find(|t| t.id == lane.track).unwrap();
+        assert_eq!(track.kind, crate::model::TrackKind::Record);
+        assert!(track.name.contains("C4"), "header names the control: {}", track.name);
     }
 }

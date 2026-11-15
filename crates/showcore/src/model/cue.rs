@@ -124,11 +124,10 @@ pub struct Cue {
     pub smpte_frame: Option<u64>,
     /// OSC outputs this cue may be sent to, by `OscTarget::id`.
     ///
-    /// `None` means the document predates per-cue routing: the cue goes to every
-    /// enabled output, which is the historical behaviour and keeps old shows
-    /// firing exactly as they did. `Some(vec![])` is the *operator* saying "send
-    /// nowhere", which is what a newly created cue starts with — a cue must never
-    /// silently pick up every output just because it was added.
+    /// `None` means "every enabled output", and that is the normal state: a cue
+    /// created in the app starts here, so it reaches all connected machines and
+    /// keeps reaching any machine added later. `Some(ids)` is an explicit
+    /// narrowing; `Some(vec![])` is the operator saying "send nowhere".
     #[serde(default)]
     pub osc_out_ids: Option<Vec<String>>,
 }
