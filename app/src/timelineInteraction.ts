@@ -11,6 +11,10 @@ export const ROW_H = 25;      // reference lane height
 export const AUDIO_LANE = 3;   // A1 is the fourth lane in the reference order
 export const TRIM_PX = 6;
 export const MIN_CLIP_FRAMES = 1;
+/** Audio lanes are 60% taller than cue/record lanes, so the waveform reads. */
+export const AUDIO_LANE_FACTOR = 1.6;
+/** Half-width of the strip that grabs the playhead. */
+export const PLAYHEAD_GRAB_PX = 8;
 
 export interface AudioClipGeom {
   id: string;
