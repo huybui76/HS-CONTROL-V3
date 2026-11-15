@@ -56,7 +56,9 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .center{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;overflow:hidden}
 .center > .readouts,.center > .statusline{flex:0 0 auto}
 .center > .tlwrap{flex:1 1 0;min-height:80px}
-.center > .inspband{flex:0 1 auto;max-height:55%;min-height:96px}
+.center > .cueinsp{flex:none;max-height:60%;overflow-y:auto}
+/* Nothing selected: the band is a single title line, so the timeline keeps its height. */
+.center > .cueinsp-lite{min-height:0;overflow:hidden}
 .tlwrap{min-width:0;min-height:0;position:relative;overflow:hidden}
 .timeline{position:absolute;inset:0;display:flex;flex-direction:column}
 .tlhud{display:flex;gap:10px;align-items:center;padding:2px 8px;background:var(--bar2);
@@ -371,58 +373,179 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .lc-none{font-size:8px;color:#6c6b70;padding:6px 2px}
 
 /* ---------- inspector band (under the timeline) ---------- */
-/* The inspector is a horizontal band, not a sidebar column: the cue definition
-   and the selected appearance both need several fields side by side. */
-.inspband {
-  position: relative;
-  flex: none;
-  border-top: 2px solid #2f2e36;
-  background: #121116;
-  padding: 8px 10px 10px;
-  min-height: 96px;
+/* A compact horizontal band, not a sidebar column: the cue definition and the
+   selected appearance both need several fields side by side, and the timeline
+   above it should keep as much height as possible. */
+.cueinsp{
+  position:relative;flex:none;background:#121116;
+  border-top:2px solid #2f2e36;padding:9px 12px 10px;
 }
-.inspband .insp-head{display:flex;align-items:center;gap:8px;margin-bottom:6px}
-.inspband .insp-head h3{margin:0;font-size:10px;letter-spacing:1.6px;color:var(--dim)}
-.inspband .spacer{flex:1}
-.inspband .insp-head button{font-size:9px;padding:2px 7px;border:1px solid var(--line);
-  background:#1c2128;color:var(--fg);border-radius:4px;cursor:pointer}
-.inspband .mode-badge{background:#1d2a3d;color:#9fd0f5;border-radius:3px;
-  padding:1px 5px;font-size:8px;letter-spacing:.6px;margin-left:4px}
-.inspband .warn{color:#ffb066;font-size:9px;letter-spacing:0}
-.inspband .insp-body{display:flex;flex-direction:column;gap:5px}
-.inspband .insp-row{display:flex;gap:8px;align-items:flex-end}
-.inspband .insp-row label{display:flex;flex-direction:column;gap:2px;font-size:8px;
-  letter-spacing:1px;color:var(--dim2);font-weight:700;flex:1;min-width:0;margin:0}
-.inspband .insp-row label.chk{flex-direction:row;align-items:center;flex:none}
-.inspband .insp-row input[type=text],
-.inspband .insp-row input:not([type]),
-.inspband .insp-row input[type=number]{width:100%;background:#0b0a0f;border:1px solid #2a2930;
-  border-radius:4px;color:var(--orange);font:700 11px ui-monospace;padding:4px 6px}
-.inspband .insp-row input:disabled{opacity:.35}
-.inspband .insp-row input[type=color]{width:28px;height:24px;padding:0;border:1px solid #2a2930;
-  background:#0b0a0f;border-radius:4px}
-.inspband .seg{gap:3px;flex:none}
-.inspband .seg button{font-size:9px;padding:4px 8px;border-radius:4px;border:1px solid var(--line);
-  background:#1b1a21;color:var(--fg);cursor:pointer;flex:none}
-.inspband .seg button.on{border-color:#7a6a1f;background:#2a2410;color:#ffd766}
-.inspband .seg button:disabled{opacity:.4}
-.inspband .swatches{display:flex;gap:2px;align-items:center}
-.inspband .swatches i{width:13px;height:13px;border-radius:2px;cursor:pointer;
-  border:1px solid rgba(255,255,255,.14);display:block}
-.inspband .swatches i.on{border:2px solid #fff}
-.inspband .args{display:flex;flex-wrap:wrap;gap:4px;list-style:none;margin:0;padding:0}
-.inspband .args li{display:flex;gap:3px;align-items:center;margin:0}
-.inspband .args select{width:64px;background:#0b0a0f;border:1px solid #2a2930;color:var(--fg);
-  border-radius:4px;font-size:9px;padding:3px}
-.inspband .args input{width:62px;background:#0b0a0f;border:1px solid #2a2930;color:var(--orange);
-  border-radius:4px;font:700 10px ui-monospace;padding:3px 5px}
-.inspband .args button{width:18px;height:20px;padding:0;border:1px solid var(--line);
-  background:#1c2128;color:var(--fg);border-radius:4px;cursor:pointer;font-size:10px}
-.inspband button[data-testid=arg-add],
-.inspband button[data-testid=cue-send-now]{font-size:9px;padding:4px 9px;border-radius:4px;
-  border:1px solid #2f6bd8;background:#152036;color:#a8ccff;cursor:pointer;flex:none}
-.inspband .msg{margin-top:5px}
-.inspband .insp-grab:hover{background:#5a5968}
+/* Nothing selected: only the title line survives, ~30px tall. */
+.cueinsp-lite{padding:7px 12px}
+.cueinsp-compact{padding:9px 12px 10px}
+
+.cueinsp-head{display:flex;align-items:center;gap:7px;min-height:18px}
+.cueinsp-head h3{margin:0;font-size:10px;letter-spacing:1.5px;color:#a9a6b2;font-weight:700;
+  white-space:nowrap}
+.cueinsp-vbar{width:3px;height:12px;border-radius:2px;background:#4a7bf0;flex:none}
+.cueinsp .spacer{flex:1}
+.mode-badge{background:#1d2a3d;color:#9fd0f5;border-radius:3px;padding:1px 5px;
+  font-size:8px;letter-spacing:.6px;margin-left:3px;vertical-align:1px}
+.cueinsp-ctx{color:#77747f;font-size:9px;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;min-width:0}
+.cueinsp-state{height:17px;padding:0 5px;border:1px solid rgba(248,81,73,.4);
+  background:rgba(248,81,73,.06);color:#ff8a8a;border-radius:3px;
+  font-size:7.5px;font-weight:700;letter-spacing:.4px;display:inline-flex;align-items:center}
+.cueinsp-ghost{height:20px;padding:0 7px;border:1px solid #2d2e35;background:#1c2128;
+  color:#c9c1c4;border-radius:4px;font-size:8.5px;font-weight:700;cursor:pointer;flex:none}
+.cueinsp-ghost:hover{border-color:#4a4953;background:#23232c}
+
+/* Four rows, each one line. Rows 1 and 2 never wrap: the operator asked for
+   name/start/length on one line and address/modes on the next. */
+.cueinsp-rows{display:flex;flex-direction:column;gap:6px;margin-top:7px}
+.cueinsp-row{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.cueinsp-nowrap{flex-wrap:nowrap}
+.cueinsp-field{display:flex;align-items:center;gap:5px;min-width:0}
+.cueinsp-lbl{font-size:8px;letter-spacing:1.05px;color:#6b7280;font-weight:700;
+  text-transform:uppercase;white-space:nowrap;flex:none;display:inline-flex;align-items:center;gap:3px}
+.cueinsp-q{display:inline-grid;place-items:center;width:10px;height:10px;border-radius:50%;
+  border:1px solid #3a3942;color:#77747f;font:700 7px ui-monospace;font-style:normal;cursor:help}
+
+/* Name takes 36% of the row; start and length share the rest evenly, which is
+   what makes them long enough to read a full timecode. */
+.cueinsp-grow-name{flex:0 1 36%;min-width:0}
+.cueinsp-grow-name input{width:100%}
+.cueinsp-grow-time{flex:1 1 0;min-width:88px}
+.cueinsp-grow-time input{width:100%}
+.cueinsp-grow-osc{flex:1 1 auto;min-width:0}
+.cueinsp-grow-osc input{width:100%}
+
+.cueinsp input[type=text],
+.cueinsp input:not([type]),
+.cueinsp input[type=number]{
+  height:24px;background:#0b0a0f;border:1px solid #2a2930;border-radius:4px;
+  color:#ddd9e6;font:600 10.5px ui-monospace;padding:0 7px;min-width:0;
+}
+.cueinsp input:focus,.cueinsp select:focus{outline:none;border-color:#3b6ee0;
+  box-shadow:0 0 0 2px rgba(88,166,255,.13)}
+.cueinsp input:disabled{opacity:.35;cursor:default}
+.cueinsp-tc{color:#ff963a !important;font-weight:700 !important;letter-spacing:.45px;
+  font-variant-numeric:tabular-nums}
+.cueinsp-smpte{width:84px;flex:none}
+
+/* Trigger / Piano / Float: small and quiet, so they do not compete with the
+   address they sit next to. */
+.cueinsp-seg{display:flex;height:22px;border:1px solid #2a2930;border-radius:4px;
+  overflow:hidden;background:#0e0d13;flex:none}
+.cueinsp-seg button{height:22px;border:0;border-left:1px solid #2a2930;background:transparent;
+  color:#9d9aa7;font:700 7.5px -apple-system,sans-serif;cursor:pointer;padding:0 7px;white-space:nowrap}
+.cueinsp-seg button:first-child{border-left:0}
+.cueinsp-seg button:hover{color:#e6e3ee;background:rgba(255,255,255,.03)}
+.cueinsp-seg button.on{background:#f2d06f;color:#241a05}
+.cueinsp-seg button.on + button{border-left-color:#f2d06f}
+
+/* The 28-swatch palette is one row and shrinks with the window rather than
+   wrapping onto a second line. */
+.cueinsp-swatches{display:flex;align-items:center;gap:1px;flex:none;--sw:9px}
+.cueinsp-swatches button{width:var(--sw);height:var(--sw);padding:0;flex:none;
+  border:1px solid rgba(255,255,255,.16);border-radius:3px;cursor:pointer;position:relative;
+  transition:transform .1s ease,box-shadow .1s ease}
+.cueinsp-swatches button:hover{transform:translateY(-1px);box-shadow:0 2px 6px rgba(0,0,0,.5)}
+.cueinsp-swatches button.on{box-shadow:0 0 0 1.5px #fff,0 0 0 3px rgba(0,0,0,.6)}
+.cueinsp-swatches button.on::after{content:"\2713";position:absolute;inset:0;display:grid;
+  place-items:center;color:#fff;font:800 8px/1 -apple-system,sans-serif;
+  text-shadow:0 0 2px rgba(0,0,0,.95)}
+/* The native well cannot be sized reliably, so it is the *preview* only; the hex
+   box next to it is what the operator actually types into. */
+.cueinsp-picker{width:24px;height:22px;padding:0;border:1px solid #2a2930;border-radius:4px;
+  background:#0b0a0f;flex:none;cursor:pointer}
+.cueinsp-hex{width:72px;height:24px;flex:none;background:#0b0a0f;border:1px solid #2a2930;
+  border-radius:4px;padding:0 6px;color:#e6e6e6;font:600 9.5px ui-monospace}
+.cueinsp-actions{display:flex;align-items:center;gap:4px;margin-left:auto;flex:none}
+/* The two per-appearance toggles are icon-only so row 3 stays one line: the
+   palette must not be pushed onto a second row. */
+.cueinsp-ico{height:24px;min-width:24px;padding:0 4px;border:1px solid #2d2e35;background:#1b1a21;
+  color:#c2bfcb;border-radius:4px;cursor:pointer;display:inline-flex;align-items:center;
+  justify-content:center;gap:2px;font:700 11px -apple-system,sans-serif;flex:none;line-height:1}
+.cueinsp-ico sup{font:700 7px -apple-system,sans-serif;color:#8b949e;line-height:1;
+  vertical-align:baseline}
+.cueinsp-ico:hover:not(:disabled){border-color:#4a4953;color:#eceaf2}
+.cueinsp-ico.on{border-color:#7a6a1f;background:#2a2410;color:#ffd766}
+.cueinsp-ico:disabled{opacity:.35;cursor:default}
+.cueinsp-ico.on[data-testid=cue-hidden]{background:repeating-linear-gradient(
+  45deg,#2a2410,#2a2410 3px,#181712 3px,#181712 6px)}
+
+.cueinsp-qbtn{height:24px;border:1px solid #2d2e35;background:#1b1a21;color:#c2bfcb;
+  border-radius:4px;font:700 8px -apple-system,sans-serif;cursor:pointer;
+  display:inline-flex;align-items:center;gap:4px;white-space:nowrap;padding:0 7px}
+.cueinsp-qbtn:hover{border-color:#4a4953;color:#eceaf2}
+.cueinsp-qbtn.on{border-color:#7a6a1f;background:#2a2410;color:#ffd766}
+.cueinsp-qbtn:disabled{opacity:.35;cursor:default}
+/* "Ẩn" reads as hatched on both the button and the block it affects. */
+.cueinsp-qbtn.on[data-testid=cue-hidden]{background:repeating-linear-gradient(
+  45deg,#2a2410,#2a2410 3px,#181712 3px,#181712 6px)}
+
+.cueinsp-tag{height:20px;padding:0 6px;border-radius:4px;font:700 7.5px -apple-system,sans-serif;
+  letter-spacing:.25px;white-space:nowrap;cursor:pointer;flex:none}
+.cueinsp-tag.off{color:#ff8a8a;background:rgba(248,81,73,.07);border:1px solid rgba(248,81,73,.35)}
+.cueinsp-tag.on{color:#7ee2a8;background:rgba(70,240,176,.06);border:1px solid rgba(70,240,176,.32)}
+
+.cueinsp-outwrap{position:relative;display:flex;align-items:center;gap:5px}
+.cueinsp-outbtn{height:24px;min-width:132px;border:1px solid #2a2930;background:#0b0a0f;
+  color:#d6d3de;border-radius:4px;font:600 9.5px -apple-system,sans-serif;padding:0 8px;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer}
+.cueinsp-outbtn:hover{border-color:#4a4953}
+.cueinsp-chev{color:#8b949e;font-size:8px}
+.cueinsp-outpop{position:absolute;left:0;top:calc(100% + 6px);width:266px;background:#16151b;
+  border:1px solid #3a3942;border-radius:6px;padding:5px;display:flex;flex-direction:column;
+  gap:2px;box-shadow:0 12px 32px rgba(0,0,0,.6);z-index:40}
+.cueinsp-outpop label{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;
+  font:600 8.5px -apple-system,sans-serif;color:#c9c6d2;cursor:pointer;white-space:nowrap}
+.cueinsp-outpop label:hover{background:#23232c}
+.cueinsp-outpop input{width:12px;height:12px;accent-color:#3b6ee0;margin:0;flex:none}
+.cueinsp-addr{color:#77747f;font:400 8px ui-monospace;margin-left:auto}
+.cueinsp-outempty{margin:3px 2px 1px;padding:5px 6px 2px;border-top:1px solid #2a2930;
+  color:#ffb066;font-size:8px;line-height:1.3}
+
+.cueinsp-warnwrap{position:relative}
+.cueinsp-warnchip{height:20px;padding:0 6px;border:1px solid rgba(248,81,73,.4);
+  background:rgba(248,81,73,.06);color:#ff8a8a;border-radius:4px;
+  font:700 7.5px -apple-system,sans-serif;cursor:pointer;white-space:nowrap}
+.cueinsp-warnchip:hover{background:rgba(248,81,73,.12)}
+.cueinsp-warnpop{position:absolute;right:0;bottom:calc(100% + 6px);width:340px;max-width:60vw;
+  background:#16151b;border:1px solid #3a3942;border-radius:6px;padding:8px 9px;
+  display:flex;flex-direction:column;gap:5px;box-shadow:0 12px 32px rgba(0,0,0,.6);z-index:40}
+.cueinsp-w{display:flex;gap:5px;align-items:flex-start;font-size:8.5px;line-height:1.35;color:#e2b15a}
+.cueinsp-w .ic{flex:none;display:inline-grid;place-items:center;width:11px;height:11px;
+  border-radius:50%;background:rgba(210,153,34,.14);border:1px solid rgba(210,153,34,.5);
+  color:#e2b15a;font:800 7px ui-monospace;margin-top:1px}
+
+.cueinsp-chk{display:flex;align-items:center;gap:5px;font-size:9px;color:#c9c6d2;
+  white-space:nowrap;cursor:pointer;flex:none}
+.cueinsp-chk input{width:13px;height:13px;accent-color:#3b6ee0;margin:0}
+.cueinsp-primary{height:24px;border:1px solid #4b7fe8;background:#4b7fe8;color:#fff;
+  border-radius:4px;font:700 9px -apple-system,sans-serif;cursor:pointer;
+  display:inline-flex;align-items:center;gap:5px;padding:0 10px;white-space:nowrap;flex:none}
+.cueinsp-primary:hover{background:#5a8ef5;border-color:#5a8ef5}
+.cueinsp-trash{width:24px;height:24px;border:1px solid #2d2e35;background:#1c2128;
+  border-radius:4px;cursor:pointer;display:grid;place-items:center;flex:none}
+.cueinsp-trash:hover:not(:disabled){border-color:#f85149;background:#2d1213}
+.cueinsp-trash:hover:not(:disabled) svg{stroke:#ff8a8a}
+.cueinsp-trash:disabled{opacity:.35;cursor:default}
+.cueinsp-trash svg{width:11px;height:11px;stroke:#b9b6c3;fill:none;stroke-width:1.7;
+  stroke-linecap:round;stroke-linejoin:round}
+
+.cueinsp-args{background:#0e0d13;border:1px solid #232229;border-radius:5px;padding:5px 6px}
+.cueinsp-arg{display:inline-flex;align-items:center;gap:3px}
+.cueinsp-arg select{height:20px;width:62px;background:#0b0a0f;border:1px solid #2a2930;
+  color:#c9c6d2;border-radius:3px;font-size:8.5px;padding:0 2px}
+.cueinsp-arg input{width:62px;height:20px;font-size:9.5px}
+.cueinsp-arg button{width:18px;height:20px;padding:0;border:1px solid #2d2e35;background:#1c2128;
+  color:#c9c6d2;border-radius:3px;cursor:pointer;font-size:10px}
+
+.cueinsp-hint{margin-top:2px;padding-top:5px;border-top:1px solid #232229;
+  font-size:8.5px;line-height:1.35;color:#ffb066}
+.cueinsp-err{color:var(--red);font-size:9px;margin-top:4px;word-break:break-word}
 
 /* ---------- left column additions ---------- */
 .lc-grip{color:#5a5960;font-size:10px;cursor:grab;letter-spacing:-1px;user-select:none}

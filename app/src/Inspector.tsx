@@ -1,22 +1,25 @@
-import { useEffect, useState } from 'react';
-import { api, type Cue, type CueInstance, type OscArgValue } from './api';
-import { SONG_COLORS, frameLabel as tc, parseTimeText } from './uiFormat';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  api, type Cue, type CueInstance, type OscArgValue, type OscOutputInfo,
+} from './api';
+import { frameLabel as tc, parseTimeText } from './uiFormat';
+import { PALETTE_70, normaliseHex } from './cuePalette';
 
 export const parseTc = parseTimeText;
+export { PALETTE_70, normaliseHex };
 
 /**
- * Cue / instance editor, rendered as a band under the timeline.
+ * Cue / instance editor, a compact band under the timeline.
  *
- * The four modes exist because a cue is a *definition* and an instance is an
- * *appearance*, and the two carry different fields:
+ * Three states, and the difference between them is what the operator may edit:
  *
- *   none      nothing selected
- *   cue (0/1) the whole definition is editable, and when the cue appears exactly
- *             once its single appearance's position/length ride along
- *   cue (2+)  only the colour is editable here; position/length/args belong to
- *             individual appearances, so the operator must pick one
- *   instance  shared fields (name/address/colour) write through to the cue and
- *             every appearance updates; private fields touch only this one
+ *   none      nothing selected: only the header line is drawn. The band collapses
+ *             to one row so the timeline keeps the height.
+ *   cue       a cue is selected but no appearance: shared fields (name, address,
+ *             mode, colour, SMPTE, outputs, cue switch) are editable; position,
+ *             length, hide and delete belong to an appearance, so they are locked.
+ *   instance  one appearance is selected: everything above plus its own start,
+ *             length, hide flag and delete.
  */
 export type InspectorMode = 'none' | 'cue' | 'instance';
 
@@ -26,38 +29,46 @@ interface Props {
   instance: CueInstance | null;
   /** How many times `cue` appears in its own song. */
   count: number;
+  /** Every configured OSC destination, for the per-cue routing selector. */
+  outputs: OscOutputInfo[];
+  /** The switches of the song being edited, and a way to set them. */
+  song: { id: string; oscInEnabled: boolean; autoTrigger: boolean } | null;
   onChanged: () => void;
 }
 
-export default function Inspector({ mode, cue, instance, count, onChanged }: Props) {
+export default function Inspector({
+  mode, cue, instance, count, outputs, song, onChanged,
+}: Props) {
   const [err, setErr] = useState('');
   const [name, setName] = useState('');
   const [addr, setAddr] = useState('');
-  const [height, setHeight] = useState(148);
+  const [hex, setHex] = useState('#46f0b0');
+  const [outPop, setOutPop] = useState(false);
+  const [warnPop, setWarnPop] = useState(false);
+  const [argsOpen, setArgsOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const outWrap = useRef<HTMLDivElement | null>(null);
 
-  // Remember the band height for this session only: it is a workspace preference,
-  // not part of the show document.
-  useEffect(() => {
-    const v = Number(localStorage.getItem('insp.height'));
-    if (Number.isFinite(v) && v > 60) setHeight(v);
-    setCollapsed(localStorage.getItem('insp.collapsed') === '1');
-  }, []);
-  useEffect(() => {
-    localStorage.setItem('insp.height', String(height));
-    localStorage.setItem('insp.collapsed', collapsed ? '1' : '0');
-  }, [height, collapsed]);
+  useEffect(() => { setCollapsed(localStorage.getItem('insp.collapsed') === '1'); }, []);
+  useEffect(() => { localStorage.setItem('insp.collapsed', collapsed ? '1' : '0'); }, [collapsed]);
 
   const fps = 30;
 
   useEffect(() => {
-    if (cue) { setName(cue.name); setAddr(cue.osc_address); }
-  }, [cue?.id, cue?.name, cue?.osc_address]);
-  useEffect(() => { setErr(''); }, [cue?.id, instance?.id]);
+    if (cue) { setName(cue.name); setAddr(cue.osc_address); setHex(normaliseHex(cue.color) ?? '#46f0b0'); }
+  }, [cue?.id, cue?.name, cue?.osc_address, cue?.color]);
+  useEffect(() => { setErr(''); setOutPop(false); setWarnPop(false); }, [cue?.id, instance?.id]);
 
-  /** Colour-only mode: the cue appears many times, so the rest is per-instance. */
-  const colourOnly = mode === 'cue' && count >= 2;
-  const sharedDisabled = colourOnly;
+  // Click-away for both popovers. They are small and only ever one is open.
+  useEffect(() => {
+    if (!outPop && !warnPop) return;
+    const away = (e: MouseEvent) => {
+      if (outPop && !(e.target as Element)?.closest?.('.cueinsp-outwrap')) setOutPop(false);
+      if (warnPop && !(e.target as Element)?.closest?.('.cueinsp-warnwrap')) setWarnPop(false);
+    };
+    document.addEventListener('mousedown', away);
+    return () => document.removeEventListener('mousedown', away);
+  }, [outPop, warnPop]);
 
   const write = async (fn: () => Promise<unknown>) => {
     if (!api.isTauri) return;
@@ -65,170 +76,233 @@ export default function Inspector({ mode, cue, instance, count, onChanged }: Pro
     catch (e) { setErr(String(e)); }
   };
 
-  // Field routing: shared fields go to the cue when nothing more specific is
-  // selected, and through the instance when one is (so the core knows the context).
-  const setField = (field: string, value: unknown) => write(async () => {
+  /**
+   * Where a shared field goes.
+   *
+   * When an appearance is selected the write is sent through it, so the core
+   * knows which timeline is being edited; the field itself still lands on the cue,
+   * which is what makes one edit update every appearance.
+   */
+  const setShared = (field: string, value: unknown) => write(async () => {
     if (mode === 'instance' && instance) return api.setInstanceField(instance.id, field, value);
     if (cue) return api.setCueField(cue.id, field, value);
   });
 
-  const modeLabel = mode === 'instance' ? 'INSTANCE'
-    : mode === 'cue' && count >= 2 ? `CUE · ${count} LẦN`
-    : mode === 'cue' && count === 1 ? 'CUE · 1 LẦN'
-    : 'CUE';
+  const setOwn = (field: string, value: unknown) => write(async () => {
+    if (mode === 'instance' && instance) return api.setInstanceField(instance.id, field, value);
+    if (cue) return api.setCueField(cue.id, field, value);
+  });
 
+  const args: OscArgValue[] = (mode === 'instance' ? instance?.args : cue?.args) ?? [];
+  const setArgs = (next: OscArgValue[]) => setOwn('args', next);
+
+  const hasInstance = mode === 'instance' && !!instance;
+  const cueEnabled = cue?.cue_enabled ?? true;
+  const instEnabled = instance?.enabled ?? true;
+  const hidden = instance?.hidden ?? false;
+
+  /**
+   * Routing selection. `null` means "a document from before per-cue routing": the
+   * cue goes to every enabled output. An explicit empty list is the operator
+   * saying "nowhere", and must be shown as such, not as "all".
+   */
+  const routed = useMemo(() => cue?.osc_out_ids ?? null, [cue?.osc_out_ids]);
+  const outLabel = useMemo(() => {
+    if (routed === null) return 'Tất cả OSC out (mặc định cũ)';
+    if (routed.length === 0) return 'Tắt cả OSC out';
+    if (outputs.length > 0 && routed.length === outputs.length) return `Tất cả OSC out (${routed.length})`;
+    return `${routed.length} out`;
+  }, [routed, outputs.length]);
+
+  const toggleOutput = (id: string) => {
+    const cur = routed ?? outputs.filter((o) => o.enabled).map((o) => o.id);
+    const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
+    void setShared('osc_out_ids', next);
+  };
+
+  /** Warn when a press of "Phát ngay" would go nowhere the operator can see. */
+  const warnings = useMemo(() => {
+    const list: string[] = [];
+    if (outputs.length === 0) {
+      list.push('Chưa cấu hình OSC out nào — thêm trong panel OSC.');
+    } else if (routed !== null && routed.length === 0) {
+      list.push('Không có ngõ ra nào nhận cue này — chọn ít nhất một OSC out.');
+    } else {
+      const enabledRouted = outputs.filter((o) => o.enabled && (routed === null || routed.includes(o.id)));
+      if (enabledRouted.length === 0) {
+        list.push('Mọi OSC out của cue này đang TẮT — bấm Kết nối trong panel OSC để gửi.');
+      }
+    }
+    if (!cue?.osc_address.trim()) list.push('Chưa có địa chỉ OSC — cue này sẽ không gửi gì.');
+    if (!cueEnabled) list.push('Cue đang TẮT: không lần xuất hiện nào gửi, kể cả khi timeline chạy qua.');
+    if (hidden) list.push('Lần xuất hiện này đang Ẩn: mờ trên timeline và không gửi.');
+    return list;
+  }, [outputs, routed, cue?.osc_address, cueEnabled, hidden]);
+
+  const modeLabel = mode === 'instance' ? 'INSTANCE' : 'CUE';
+  const startFrame = instance?.start_frame ?? 0;
+  const durFrame = instance?.duration_frames ?? cue?.duration_frames ?? 0;
+  const track = instance?.track ?? '';
+  const curMode = mode === 'instance' ? (instance?.mode ?? cue?.mode ?? 'trigger') : (cue?.mode ?? 'trigger');
+
+  // ---- nothing selected: one header row, by design ------------------------
   if (!cue) {
     return (
-      <section className="insp" data-testid="inspector">
-        <h3>THUỘC TÍNH</h3>
-        <div className="k dim" data-testid="insp-empty">Chọn một cue hoặc một lần xuất hiện trên timeline</div>
+      <section className="cueinsp cueinsp-lite" data-testid="inspector">
+        <div className="cueinsp-head">
+          <span className="cueinsp-vbar" />
+          <h3>THUỘC TÍNH CUE</h3>
+        </div>
       </section>
     );
   }
 
-  const args: OscArgValue[] = (mode === 'instance' ? instance?.args : cue.args) ?? [];
-  const setArgs = (next: OscArgValue[]) => write(async () => {
-    if (mode === 'instance' && instance) return api.setInstanceField(instance.id, 'args', next);
-    return api.setCueField(cue.id, 'args', next);
-  });
-
-  const enabled = mode === 'instance' ? (instance?.enabled ?? true) : cue.enabled;
-  const curMode = mode === 'instance' ? (instance?.mode ?? cue.mode) : cue.mode;
-  const startFrame = instance?.start_frame ?? 0;
-  const durFrame = instance?.duration_frames ?? cue.duration_frames;
-  const track = instance?.track ?? 'v1';
-
-  const startDrag = (e: React.PointerEvent) => {
-    e.preventDefault();
-    const y0 = e.clientY;
-    const h0 = height;
-    const move = (ev: PointerEvent) => setHeight(Math.min(520, Math.max(96, h0 - (ev.clientY - y0))));
-    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
-  };
+  const compactH = collapsed ? 26 : undefined;
 
   return (
-    <section className="insp inspband" data-testid="inspector"
-             style={{ height: collapsed ? 26 : height, overflowY: collapsed ? 'hidden' : 'auto' }}>
-      <div className="insp-grab" onPointerDown={startDrag} data-testid="insp-grab"
-           title="kéo để đổi chiều cao"
-           style={{ position: 'absolute', top: 0, left: '50%', transform: 'translateX(-50%)',
-                    width: 44, height: 5, borderRadius: 3, background: '#3a3942', cursor: 'row-resize' }} />
-
-      <div className="insp-head">
-        <h3>THUỘC TÍNH <span className="mode-badge" data-testid="insp-mode">{modeLabel}</span></h3>
-        {colourOnly && (
-          <span className="warn" data-testid="insp-note">
-            Cue này có {count} lần trên timeline — chỉ sửa được màu ở đây; chọn một lần trên timeline để sửa phần còn lại
-          </span>
-        )}
-        {mode === 'instance' && instance && (
-          <span className="warn" data-testid="insp-note">
-            Đang sửa lần xuất hiện @ {tc(startFrame, fps)} · {track.toUpperCase()}
-          </span>
-        )}
+    <section className="cueinsp" data-testid="inspector" style={{ height: compactH }}>
+      <div className="cueinsp-head">
+        <span className="cueinsp-vbar" />
+        <h3>THUỘC TÍNH CUE <span className="mode-badge" data-testid="insp-mode">{modeLabel}</span></h3>
+        <span className="cueinsp-ctx" data-testid="insp-note">
+          {instance
+            ? `${cue.name} · ${track.toUpperCase()} · lần ${Math.max(1, count)}/${Math.max(1, count)}`
+            : `${cue.name} · chưa chọn lần xuất hiện`}
+        </span>
+        {!cueEnabled && <span className="cueinsp-state">CUE TẮT</span>}
         <span className="spacer" />
-        <button onClick={() => setCollapsed((v) => !v)} data-testid="insp-collapse">
+        <button className="cueinsp-ghost" data-testid="insp-collapse"
+                onClick={() => setCollapsed((v) => !v)}>
           {collapsed ? '▾ mở' : '▴ thu gọn'}
         </button>
       </div>
 
       {!collapsed && (
-        <div className="insp-body">
-          <div className="insp-row">
-            <label>TÊN
-              <input data-testid="cue-name" value={name} disabled={sharedDisabled}
+        <div className="cueinsp-rows">
+          {/* Row 1 — identity and position */}
+          <div className="cueinsp-row cueinsp-nowrap">
+            <div className="cueinsp-field cueinsp-grow-name">
+              <span className="cueinsp-lbl">Tên cue</span>
+              <input data-testid="cue-name" value={name}
                      onChange={(e) => setName(e.target.value)}
-                     onBlur={() => setField('name', name)}
+                     onBlur={() => setShared('name', name)}
                      onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
-            </label>
-            <label>KÍCH HOẠT
-              <input data-testid="cue-start" key={`start-${instance?.id ?? cue.id}-${startFrame}`}
-                     defaultValue={tc(startFrame, fps)}
-                     disabled={colourOnly || mode === 'cue' && count === 0}
+            </div>
+            <div className="cueinsp-field cueinsp-grow-time">
+              <span className="cueinsp-lbl">Kích hoạt</span>
+              <input className="cueinsp-tc" data-testid="cue-start"
+                     key={`start-${instance?.id ?? cue.id}-${startFrame}`}
+                     defaultValue={hasInstance ? tc(startFrame, fps) : '--:--:--:--'}
+                     disabled={!hasInstance}
+                     title={hasInstance ? 'Sửa lần xuất hiện đang chọn' : 'Chọn một lần xuất hiện trên timeline'}
                      onBlur={(e) => {
                        const v = parseTc(e.target.value, fps);
-                       if (v === null) return;
-                       void write(() => mode === 'instance' && instance
-                         ? api.setInstanceField(instance.id, 'start_frame', v)
-                         : Promise.resolve());
+                       if (v === null || !hasInstance) return;
+                       void write(() => api.setInstanceField(instance!.id, 'start_frame', v));
                      }} />
-            </label>
-            <label>ĐỘ DÀI
-              <input data-testid="cue-duration" key={`dur-${instance?.id ?? cue.id}-${durFrame}`}
+            </div>
+            <div className="cueinsp-field cueinsp-grow-time">
+              <span className="cueinsp-lbl">Độ dài</span>
+              <input className="cueinsp-tc" data-testid="cue-duration"
+                     key={`dur-${instance?.id ?? cue.id}-${durFrame}`}
                      defaultValue={tc(durFrame, fps)}
-                     disabled={colourOnly}
                      onBlur={(e) => {
                        const v = parseTc(e.target.value, fps);
                        if (v === null) return;
-                       void write(() => mode === 'instance' && instance
-                         ? api.setInstanceField(instance.id, 'duration_frames', Math.max(1, v))
+                       void write(() => hasInstance
+                         ? api.setInstanceField(instance!.id, 'duration_frames', Math.max(1, v))
                          : api.setCueField(cue.id, 'duration_frames', Math.max(1, v)));
                      }} />
-            </label>
-            <button className="go" data-testid="cue-send-now"
-                    onClick={() => {
-                      if (instance) void write(() => api.setInstanceField(instance.id, 'enabled', true));
-                    }}
-                    title="gửi ngay qua router, tuân theo SAFE/LIVE">▶ Phát ngay</button>
+            </div>
           </div>
 
-          <div className="insp-row">
-            <label style={{ flex: 2 }}>OSC
-              <input data-testid="cue-address" value={addr} disabled={sharedDisabled} spellCheck={false}
+          {/* Row 2 — address and behaviour */}
+          <div className="cueinsp-row cueinsp-nowrap">
+            <div className="cueinsp-field cueinsp-grow-osc">
+              <span className="cueinsp-lbl">
+                Địa chỉ OSC
+                <i className="cueinsp-q" title="Chỉ dùng cho cue bật clip Resolume (.../clips/N/connect) hoặc bật cột (.../columns/N/connect).">?</i>
+              </span>
+              <input data-testid="cue-address" value={addr} spellCheck={false}
+                     placeholder="/composition/layers/1/clips/1/connect"
                      onChange={(e) => setAddr(e.target.value)}
-                     onBlur={() => setField('osc_address', addr)}
+                     onBlur={() => setShared('osc_address', addr)}
                      onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
-            </label>
-            <label>TRACK
-              <input data-testid="cue-track" value={track.toUpperCase()} disabled={colourOnly || mode !== 'instance'}
-                     onBlur={(e) => {
-                       const t = e.target.value.trim().toLowerCase();
-                       if (mode === 'instance' && instance && t) void write(() => api.setInstanceField(instance.id, 'track', t));
-                     }} />
-            </label>
-            <div className="seg" data-testid="cue-mode">
+            </div>
+            <div className="cueinsp-seg" data-testid="cue-mode">
               {(['trigger', 'hold', 'float'] as const).map((m) => (
                 <button key={m} className={curMode === m ? 'on' : ''}
-                        disabled={colourOnly}
                         data-testid={`mode-${m}`}
-                        onClick={() => void write(() => mode === 'instance' && instance
-                          ? api.setInstanceField(instance.id, 'mode', m)
-                          : api.setCueField(cue.id, 'mode', m))}>
+                        title={m === 'trigger' ? 'Gửi một lần khi bắt đầu'
+                          : m === 'hold' ? 'Piano: gửi khi vào, gửi 0 khi ra'
+                          : 'Float: lặp payload suốt độ dài'}
+                        onClick={() => void setOwn('mode', m)}>
                   {m === 'hold' ? 'Piano' : m === 'float' ? 'Float' : 'Trigger'}
                 </button>
               ))}
             </div>
-            <label className="chk">
-              <input type="checkbox" checked={enabled} disabled={colourOnly} data-testid="cue-enabled"
-                     onChange={(e) => void write(() => mode === 'instance' && instance
-                       ? api.setInstanceField(instance.id, 'enabled', e.target.checked)
-                       : api.setCueField(cue.id, 'enabled', e.target.checked))} />
-              gửi
-            </label>
           </div>
 
-          <div className="insp-row">
-            <label className="chk" style={{ gap: 6 }}>MÀU
-              <span className="swatches">
-                {SONG_COLORS.map((c) => (
-                  <i key={c} style={{ background: c }} className={cue.color === c ? 'on' : ''}
-                     data-testid={`cue-color-${c}`}
-                     onClick={() => void setField('color', c)} />
-                ))}
-              </span>
-            </label>
-            <input type="color" data-testid="cue-color" value={cue.color || '#4aa3e0'}
-                   onChange={(e) => void setField('color', e.target.value)} />
+          {/* Row 3 — colour, SMPTE, hide */}
+          <div className="cueinsp-row">
+            <span className="cueinsp-lbl">Màu</span>
+            <span className="cueinsp-swatches" data-testid="cue-color-palette">
+              {PALETTE_70.map((c) => (
+                <button key={c} type="button" title={c}
+                        className={normaliseHex(hex) === c ? 'on' : ''}
+                        style={{ background: c }}
+                        data-testid={`cue-color-${c}`}
+                        onClick={() => { setHex(c); void setShared('color', c); }} />
+              ))}
+            </span>
+            <input type="color" className="cueinsp-picker" data-testid="cue-color"
+                   value={normaliseHex(hex) ?? '#46f0b0'}
+                   title="Màu tuỳ chỉnh"
+                   onChange={(e) => { setHex(e.target.value); void setShared('color', e.target.value); }} />
+            <input className="cueinsp-hex" value={hex} spellCheck={false} data-testid="cue-color-hex"
+                   onChange={(e) => setHex(e.target.value)}
+                   onBlur={() => {
+                     const n = normaliseHex(hex);
+                     if (n) { setHex(n); if (n !== normaliseHex(cue.color)) void setShared('color', n); }
+                     else setHex(normaliseHex(cue.color) ?? '#46f0b0');
+                   }}
+                   onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
+            <div className="cueinsp-field">
+              <span className="cueinsp-lbl">SMPTE</span>
+              <input className="cueinsp-tc cueinsp-smpte" data-testid="cue-smpte"
+                     key={`smpte-${cue.id}-${cue.smpte_frame ?? 'none'}`}
+                     defaultValue={cue.smpte_frame == null ? '--:--:--:--' : tc(cue.smpte_frame, fps)}
+                     title="Mốc SMPTE riêng của cue. Để trống để chỉ chạy theo timeline."
+                     onBlur={(e) => {
+                       const raw = e.target.value.trim();
+                       const v = raw === '' || raw.startsWith('--') ? null : parseTc(raw, fps);
+                       void setShared('smpte_frame', v);
+                     }} />
+            </div>
+            <div className="cueinsp-actions">
+              <button className={`cueinsp-ico ${hidden ? 'on' : ''}`}
+                      data-testid="cue-hidden"
+                      disabled={!hasInstance}
+                      title={hasInstance
+                        ? (hidden ? 'Đang ẩn: mờ + sọc chéo, không gửi. Bấm để hiện lại.'
+                                  : 'Ẩn lần xuất hiện này: mờ + sọc chéo, không gửi')
+                        : 'Chọn một lần xuất hiện trên timeline để ẩn'}
+                      onClick={() => void write(() => api.setInstanceField(instance!.id, 'hidden', !hidden))}>
+                {hidden ? '◨' : '⊘'}
+              </button>
+              <button className={`cueinsp-ico ${argsOpen ? 'on' : ''}`} data-testid="cue-args-toggle"
+                      title={`${args.length} tham số OSC`}
+                      onClick={() => setArgsOpen((v) => !v)}>
+                ⚙<sup>{args.length}</sup>
+              </button>
+            </div>
           </div>
 
-          <div className="insp-row">
-            <label style={{ flex: 1 }}>THAM SỐ</label>
-            <ul className="args" data-testid="cue-args">
+          {argsOpen && (
+            <div className="cueinsp-row cueinsp-args-row" data-testid="cue-args">
               {args.map((a, i) => (
-                <li key={i}>
-                  <select value={a.type} data-testid={`arg-type-${i}`} disabled={colourOnly}
+                <span className="cueinsp-arg" key={i}>
+                  <select value={a.type} data-testid={`arg-type-${i}`}
                           onChange={(e) => {
                             const t = e.target.value as OscArgValue['type'];
                             const v = t === 'int' ? 1 : t === 'float' ? 0.0 : t === 'string' ? '' : true;
@@ -240,33 +314,118 @@ export default function Inspector({ mode, cue, instance, count, onChanged }: Pro
                     <option value="bool">bool</option>
                   </select>
                   {a.type === 'bool' ? (
-                    <input type="checkbox" data-testid={`arg-value-${i}`} checked={a.value} disabled={colourOnly}
+                    <input type="checkbox" data-testid={`arg-value-${i}`} checked={a.value}
                            onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: e.target.checked } as OscArgValue : x)))} />
                   ) : a.type === 'string' ? (
-                    <input data-testid={`arg-value-${i}`} value={String(a.value)} disabled={colourOnly}
+                    <input data-testid={`arg-value-${i}`} value={String(a.value)}
                            onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: e.target.value } as OscArgValue : x)))} />
                   ) : (
                     <input type="number" step={a.type === 'float' ? 0.01 : 1}
-                           data-testid={`arg-value-${i}`} value={Number(a.value)} disabled={colourOnly}
+                           data-testid={`arg-value-${i}`} value={Number(a.value)}
                            onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: Number(e.target.value) } as OscArgValue : x)))} />
                   )}
                   <button onClick={() => void setArgs(args.filter((_, k) => k !== i))}
-                          data-testid={`arg-del-${i}`} disabled={colourOnly} title="xoá">×</button>
-                </li>
+                          data-testid={`arg-del-${i}`} title="xoá">×</button>
+                </span>
               ))}
-            </ul>
-            <button data-testid="arg-add" disabled={colourOnly}
-                    onClick={() => void setArgs([...args, { type: 'int', value: 1 }])}>+ tham số</button>
-          </div>
-        </div>
-      )}
+              <button className="cueinsp-qbtn" data-testid="arg-add"
+                      onClick={() => void setArgs([...args, { type: 'int', value: 1 }])}>+ tham số</button>
+            </div>
+          )}
 
-      {cue.osc_address === '' && (
-        <div className="msg warn" data-testid="cue-inert">
-          Chưa có địa chỉ OSC — cue này sẽ không gửi gì
+          {/* Row 4 — receiving switches, outputs, warnings, send */}
+          <div className="cueinsp-row">
+            <span className="cueinsp-lbl">Nhận · Bài</span>
+            <button className={`cueinsp-tag ${song?.oscInEnabled ? 'on' : 'off'}`} data-testid="song-osc-in"
+                    title="Bài này có nhận OSC vào không (áp dụng cả bài)"
+                    onClick={() => song && void write(() => api.setFolderSwitch(song.id, 'osc_in_enabled', !song.oscInEnabled))}>
+              OSC: {song?.oscInEnabled ? 'BẬT' : 'TẮT'}
+            </button>
+            <button className={`cueinsp-tag ${song?.autoTrigger ? 'on' : 'off'}`} data-testid="song-auto-trigger"
+                    title="Tin nhắn OSC khớp địa chỉ cue sẽ kích hoạt cue đó"
+                    onClick={() => song && void write(() => api.setFolderSwitch(song.id, 'auto_trigger', !song.autoTrigger))}>
+              AUTO: {song?.autoTrigger ? 'BẬT' : 'TẮT'}
+            </button>
+            {song && !(song.oscInEnabled && song.autoTrigger) && (
+              <button className="cueinsp-qbtn" data-testid="song-switches-both"
+                      onClick={() => void write(async () => {
+                        await api.setFolderSwitch(song.id, 'osc_in_enabled', true);
+                        await api.setFolderSwitch(song.id, 'auto_trigger', true);
+                      })}>Bật cả hai</button>
+            )}
+
+            <div className="cueinsp-outwrap" ref={outWrap}>
+              <span className="cueinsp-lbl">Gửi tới</span>
+              <button className="cueinsp-outbtn" data-testid="cue-outs" onClick={() => setOutPop((v) => !v)}>
+                {outLabel} <span className="cueinsp-chev">▾</span>
+              </button>
+              {outPop && (
+                <div className="cueinsp-outpop" data-testid="cue-outs-pop">
+                  {outputs.length === 0 && (
+                    <div className="cueinsp-outempty">Chưa cấu hình OSC out</div>
+                  )}
+                  {outputs.map((o) => {
+                    const checked = routed === null ? o.enabled : routed.includes(o.id);
+                    return (
+                      <label key={o.id} data-testid={`cue-out-${o.id}`}>
+                        <input type="checkbox" checked={checked} onChange={() => toggleOutput(o.id)} />
+                        <span>{o.name}</span>
+                        <span className="cueinsp-addr">{o.host}:{o.port}{o.enabled ? '' : ' · TẮT'}</span>
+                      </label>
+                    );
+                  })}
+                  {routed !== null && routed.length === 0 && (
+                    <div className="cueinsp-outempty">Chưa chọn out nào — cue sẽ không gửi tới máy.</div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {warnings.length > 0 && (
+              <div className="cueinsp-warnwrap">
+                <button className="cueinsp-warnchip" data-testid="cue-warn"
+                        onClick={() => setWarnPop((v) => !v)}>
+                  ! {warnings.length} cảnh báo
+                </button>
+                {warnPop && (
+                  <div className="cueinsp-warnpop" data-testid="cue-warn-pop">
+                    {warnings.map((w, i) => (
+                      <div className="cueinsp-w" key={i}><span className="ic">!</span><span>{w}</span></div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <span className="spacer" />
+
+            <label className="cueinsp-chk" title="Bật cue: tắt thì mọi lần xuất hiện đều không gửi">
+              <input type="checkbox" checked={cueEnabled} data-testid="cue-enabled"
+                     onChange={(e) => void setShared('cue_enabled', e.target.checked)} />
+              Bật cue
+            </label>
+            <button className="cueinsp-primary" data-testid="cue-send-now"
+                    title="Gửi OSC ngay, kể cả khi cue tắt hoặc bị ẩn"
+                    onClick={() => void write(() => api.sendCueNow(cue.id, instance?.id ?? null))}>
+              ▶ Phát ngay
+            </button>
+            <button className="cueinsp-trash" data-testid="cue-delete" disabled={!hasInstance}
+                    title={hasInstance ? 'Xoá lần xuất hiện đang chọn (xoá cả cue: chuột phải trong danh sách cue)' : 'Chọn một lần xuất hiện để xoá'}
+                    onClick={() => void write(() => api.removeInstance(instance!.id))}>
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M2.5 4.5h11M6 4.5V2.5h4v2M4 4.5l.7 9h6.6l.7-9M6.5 7v4M9.5 7v4" />
+              </svg>
+            </button>
+          </div>
+
+          {!hasInstance && (
+            <div className="cueinsp-hint" data-testid="insp-locked-hint">
+              Chưa chọn lần xuất hiện: Kích hoạt, Ẩn clip và nút xoá tạm khoá. Bấm một cue trên timeline để mở.
+            </div>
+          )}
+          {err && <div className="cueinsp-err" data-testid="cue-err">{err}</div>}
         </div>
       )}
-      {err && <div className="msg err" data-testid="cue-err">{err}</div>}
     </section>
   );
 }

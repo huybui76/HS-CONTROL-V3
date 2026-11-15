@@ -27,6 +27,8 @@ pub enum SchedAction {
     HoldStart { instance_id: String, cue_id: String, epoch: u64 },
     /// Release a previously asserted hold.
     HoldEnd { instance_id: String, cue_id: String, epoch: u64 },
+    /// Re-send the payload while a Float appearance is running.
+    FloatTick { instance_id: String, cue_id: String, epoch: u64 },
 }
 
 impl SchedAction {
@@ -34,15 +36,28 @@ impl SchedAction {
         match self {
             SchedAction::Trigger { instance_id, .. }
             | SchedAction::HoldStart { instance_id, .. }
-            | SchedAction::HoldEnd { instance_id, .. } => instance_id,
+            | SchedAction::HoldEnd { instance_id, .. }
+            | SchedAction::FloatTick { instance_id, .. } => instance_id,
         }
     }
     pub fn cue_id(&self) -> &str {
         match self {
             SchedAction::Trigger { cue_id, .. }
             | SchedAction::HoldStart { cue_id, .. }
-            | SchedAction::HoldEnd { cue_id, .. } => cue_id,
+            | SchedAction::HoldEnd { cue_id, .. }
+            | SchedAction::FloatTick { cue_id, .. } => cue_id,
         }
+    }
+}
+
+/// Whether an appearance belongs to the song the scheduler is pointed at.
+///
+/// A free function because the Float pass holds the float list while it needs
+/// this answer, and `&self` is already mutably borrowed there.
+fn owns_in(song: &Option<String>, inst: &CueInstance) -> bool {
+    match song {
+        Some(s) => &inst.folder_id == s,
+        None => false,
     }
 }
 
@@ -70,7 +85,16 @@ pub struct CueScheduler {
     index: Vec<(u64, String)>,
     /// Fingerprint of the document this index was built from.
     index_stamp: Option<(usize, u64)>,
+    /// Float appearances currently inside their window, with the last frame at
+    /// which each one was re-sent. Float means "keep asserting this value", so the
+    /// payload repeats for as long as the block is under the playhead.
+    floats: Vec<(String, u64)>,
 }
+
+/// How often a Float appearance re-sends its payload, in show frames. Six frames
+/// is 5 Hz at 30 fps: fast enough that a moving parameter looks continuous to a
+/// media server, slow enough that a two-second block is ~10 datagrams, not 60.
+pub const FLOAT_PERIOD_FRAMES: u64 = 6;
 
 impl CueScheduler {
     pub fn new(lookahead_frames: u64) -> Self {
@@ -83,6 +107,7 @@ impl CueScheduler {
             song: None,
             index: Vec::new(),
             index_stamp: None,
+            floats: Vec::new(),
         }
     }
 
@@ -143,11 +168,19 @@ impl CueScheduler {
             self.fired.insert(inst.id.clone());
 
             match inst.mode {
-                CueMode::Trigger | CueMode::Float => actions.push(SchedAction::Trigger {
+                CueMode::Trigger => actions.push(SchedAction::Trigger {
                     instance_id: inst.id.clone(),
                     cue_id: inst.cue_id.clone(),
                     epoch: self.epoch,
                 }),
+                CueMode::Float => {
+                    actions.push(SchedAction::Trigger {
+                        instance_id: inst.id.clone(),
+                        cue_id: inst.cue_id.clone(),
+                        epoch: self.epoch,
+                    });
+                    self.floats.push((inst.id.clone(), t));
+                }
                 CueMode::Hold => {
                     actions.push(SchedAction::HoldStart {
                         instance_id: inst.id.clone(),
@@ -158,6 +191,30 @@ impl CueScheduler {
                 }
             }
         }
+
+        // Float: while the playhead is inside the block, keep asserting the payload.
+        // Dropped (not deferred) once the window closes, so a Float block that has
+        // scrolled past never leaves a parameter stuck at its last value.
+        let mut still_floating: Vec<(String, u64)> = Vec::with_capacity(self.floats.len());
+        let floats = std::mem::take(&mut self.floats);
+        for (id, last) in floats {
+            let Some(inst) = project.instances.get(&id) else { continue };
+            if !owns_in(&self.song, inst) { continue; }
+            let Some(cue) = project.cues.get(&inst.cue_id) else { continue };
+            if !inst.is_emitting(cue) { continue; }
+            if frame >= inst.end_frame() { continue; }
+            if frame >= last + FLOAT_PERIOD_FRAMES {
+                actions.push(SchedAction::FloatTick {
+                    instance_id: id.clone(),
+                    cue_id: inst.cue_id.clone(),
+                    epoch: self.epoch,
+                });
+                still_floating.push((id, frame));
+            } else {
+                still_floating.push((id, last));
+            }
+        }
+        self.floats = still_floating;
 
         // Release holds whose window has ended.
         let mut still: Vec<(String, String, u64)> = Vec::with_capacity(self.holds.len());
@@ -174,10 +231,7 @@ impl CueScheduler {
     }
 
     fn owns(&self, inst: &CueInstance) -> bool {
-        match &self.song {
-            Some(s) => &inst.folder_id == s,
-            None => false,
-        }
+        owns_in(&self.song, inst)
     }
 
     /// Rebuild the sorted index when the document or the song changes.
@@ -202,6 +256,8 @@ impl CueScheduler {
         for (id, cue, _) in self.holds.drain(..) {
             out.push(SchedAction::HoldEnd { instance_id: id, cue_id: cue, epoch: self.epoch });
         }
+        // A Float block that is left behind by a seek must stop repeating too.
+        self.floats.clear();
         out
     }
 
@@ -209,8 +265,10 @@ impl CueScheduler {
     pub fn reset(&mut self) {
         self.fired.clear();
         self.holds.clear();
+        self.floats.clear();
         self.last_frame = None;
         self.index_stamp = None;
+        self.floats.clear();
     }
 }
 
@@ -660,5 +718,65 @@ mod acceptance_scheduler_tests {
         let mut fired = 0;
         for f in 0..400u64 { fired += s.advance(&p, f).len(); }
         assert_eq!(fired, 4);
+    }
+    #[test]
+    fn s07_hidden_appearance_never_fires() {
+        let mut p = Project::new("t");
+        cue_in(&mut p, "main", "Q", "/q");
+        place(&mut p, "i1", "Q", 0, "v1", 10);
+        p.instances.get_mut("i1").unwrap().hidden = true;
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+        let mut fired = 0;
+        for f in 0..30u64 { fired += s.advance(&p, f).len(); }
+        assert_eq!(fired, 0, "Ẩn clip silences that appearance only");
+    }
+
+    #[test]
+    fn s08_cue_switch_silences_every_appearance() {
+        let mut p = Project::new("t");
+        cue_in(&mut p, "main", "Q", "/q");
+        place(&mut p, "i1", "Q", 0, "v1", 10);
+        place(&mut p, "i2", "Q", 100, "v2", 10);
+        p.cues.get_mut("Q").unwrap().enabled = false;
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+        let mut fired = 0;
+        for f in 0..130u64 { fired += s.advance(&p, f).len(); }
+        assert_eq!(fired, 0, "Bật cue off must gate the whole cue");
+    }
+
+    #[test]
+    fn s09_float_repeats_while_the_block_runs() {
+        let mut p = Project::new("t");
+        cue_in(&mut p, "main", "F", "/f");
+        p.cues.get_mut("F").unwrap().default_mode = CueMode::Float;
+        p.cues.get_mut("F").unwrap().default_args = vec![OscArg::Float(0.5)];
+        place(&mut p, "i1", "F", 0, "v1", 60);
+
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+        let mut ticks = 0;
+        for f in 0..60u64 {
+            for a in s.advance(&p, f) {
+                if matches!(a, SchedAction::FloatTick { .. }) { ticks += 1; }
+            }
+        }
+        assert!(ticks >= 5, "Float must re-send ~5 Hz, got {ticks}");
+    }
+
+    #[test]
+    fn s10_float_stops_at_the_end_of_its_block() {
+        let mut p = Project::new("t");
+        cue_in(&mut p, "main", "F", "/f");
+        p.cues.get_mut("F").unwrap().default_mode = CueMode::Float;
+        place(&mut p, "i1", "F", 0, "v1", 20);
+
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some("main".into()));
+        for f in 0..20u64 { s.advance(&p, f); }
+        let after: Vec<SchedAction> = (20..80u64).flat_map(|f| s.advance(&p, f)).collect();
+        assert!(!after.iter().any(|a| matches!(a, SchedAction::FloatTick { .. })),
+                "a Float block must not keep firing past its end");
     }
 }

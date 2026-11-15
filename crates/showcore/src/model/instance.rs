@@ -43,6 +43,12 @@ pub struct CueInstance {
     pub enabled: bool,
     #[serde(default)]
     pub protocol: Protocol,
+    /// True when this appearance is hidden from output ("Ẩn clip"). Hidden
+    /// appearances are still drawn on the timeline, greyed and hatched, and they
+    /// still occupy time — they simply never emit. Independent of `enabled`: the
+    /// cue's own switch gates every appearance, this one only gates itself.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl CueInstance {
@@ -63,6 +69,7 @@ impl CueInstance {
             mode: cue.default_mode,
             enabled: cue.default_enabled,
             protocol: cue.default_protocol,
+            hidden: false,
         }
     }
 
@@ -73,7 +80,11 @@ impl CueInstance {
     /// Output happens only when this instance is enabled, is on a cue lane, and
     /// the owning cue actually targets something.
     pub fn is_emitting(&self, cue: &Cue) -> bool {
-        self.enabled && is_cue_lane(&self.track) && !cue.osc_address.trim().is_empty()
+        self.enabled
+            && !self.hidden
+            && cue.enabled
+            && is_cue_lane(&self.track)
+            && !cue.osc_address.trim().is_empty()
     }
 }
 

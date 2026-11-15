@@ -16,6 +16,45 @@ use crate::model::project::Project;
 use crate::router::{Destination, OutputMode, OutputRouter, RouteDecision};
 use crate::scheduler::{CueScheduler, SchedAction};
 
+/// One action fully resolved against the document, ready to route.
+///
+/// Produced while the project lock is held and consumed after it is released, so
+/// the network send never blocks an editor.
+struct Resolved {
+    cue_id: String,
+    kind: EmissionKind,
+    address: String,
+    args: Vec<crate::model::cue::OscArg>,
+    epoch: u64,
+    /// `None` = route to every enabled output (legacy document).
+    routed: Option<Vec<String>>,
+    /// Enabled outputs as (id, host, port).
+    outputs: Vec<(String, String, u16)>,
+}
+
+/// Address and payload for one scheduled action.
+///
+/// Shared fields come from the cue; the payload and mode belong to the
+/// appearance. An appearance whose cue vanished yields `None`, so a dangling
+/// instance emits nothing instead of panicking.
+fn cue_payload(
+    project: &Project,
+    instance_id: &str,
+    cue_id: &str,
+    kind: EmissionKind,
+) -> Option<(String, Vec<crate::model::cue::OscArg>)> {
+    let c = project.cues.get(cue_id)?;
+    let i = project.instances.get(instance_id)?;
+    if !c.targets_something() || !i.is_emitting(c) { return None; }
+    let args = if i.mode == crate::model::cue::CueMode::Hold {
+        let v = if matches!(kind, EmissionKind::HoldEnd) { 0 } else { 1 };
+        vec![crate::model::cue::OscArg::Int(v)]
+    } else {
+        i.args.clone()
+    };
+    Some((c.osc_address.clone(), args))
+}
+
 /// One emission the engine wants to perform. Delivered to a sink so the engine
 /// itself performs no I/O (keeps it testable and keeps SAFE mode honest).
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +128,11 @@ pub struct PlaybackEngine {
     /// Editing playhead per song. Never persisted: reopening a show starts each
     /// song at zero (the operator's last look is not part of the document).
     playheads: std::collections::HashMap<String, u64>,
+    /// Cue fires requested from outside the clock: an inbound OSC message that
+    /// matched a cue address, or the operator pressing "Phát ngay". Queued here
+    /// because both paths run where no `Sink` is available; the tick loop drains
+    /// them with the real sink, so every send still passes through the router.
+    pending_manual: Vec<(String, Option<String>)>,
 }
 
 impl PlaybackEngine {
@@ -112,6 +156,7 @@ impl PlaybackEngine {
             remote_actions: Vec::new(),
             playing_song: None,
             playheads: std::collections::HashMap::new(),
+            pending_manual: Vec::new(),
         }
     }
 
@@ -276,7 +321,54 @@ impl PlaybackEngine {
                 MapResult::Suppressed { .. } | MapResult::Unmapped => {}
             }
         }
-        fired
+        fired + self.auto_trigger_from(&events)
+    }
+
+    /// Fire cues whose OSC address was just received.
+    ///
+    /// Two switches must both be on for the *song being edited*: "OSC: BẬT" (the
+    /// song accepts inbound messages at all) and "AUTO TRIGGER". Both default to
+    /// off, so a song never reacts to the network until the operator says so —
+    /// the same reasoning as the empty binding map.
+    fn auto_trigger_from(&mut self, events: &[crate::osc_in::OscEvent]) -> usize {
+        let project = self.project.lock().unwrap();
+        let Some(song) = project.folders.iter().find(|f| f.id == project.active_folder_id) else { return 0 };
+        if !song.osc_in_enabled || !song.auto_trigger { return 0; }
+        let mut hits = Vec::new();
+        for ev in events {
+            for cue in project.cues.values() {
+                if cue.folder_id.as_deref() != Some(song.id.as_str()) { continue; }
+                if cue.osc_address.trim() != ev.address.trim() || cue.osc_address.trim().is_empty() { continue; }
+                hits.push((cue.id.clone(), None));
+            }
+        }
+        let n = hits.len();
+        drop(project);
+        self.pending_manual.extend(hits);
+        n
+    }
+
+    /// Test hook: run the auto-trigger pass and report how many cues it queued.
+    ///
+    #[doc(hidden)]
+    pub fn auto_trigger_count_for_test(&mut self, events: &[crate::osc_in::OscEvent]) -> usize {
+        self.auto_trigger_from(events)
+    }
+
+    /// Queue a cue to be sent on the next drain, for callers without a sink.
+    pub fn queue_cue_now(&mut self, cue_id: impl Into<String>, instance: Option<String>) {
+        self.pending_manual.push((cue_id.into(), instance));
+    }
+
+    /// Send every queued manual cue through the router. Called from the tick loop.
+    pub fn drain_pending_manual<S: Sink>(&mut self, sink: &mut S) -> usize {
+        if self.pending_manual.is_empty() { return 0; }
+        let queued = std::mem::take(&mut self.pending_manual);
+        let mut n = 0;
+        for (cue_id, instance) in queued {
+            n += self.send_cue_now(&cue_id, instance.as_deref(), sink);
+        }
+        n
     }
 
     /// Execute one remote action. Kept separate so it can be unit-tested and so
@@ -495,67 +587,133 @@ impl PlaybackEngine {
 
     /// Turn scheduler actions into emissions and hand them to the router.
     fn emit_actions<S: Sink>(&mut self, actions: Vec<SchedAction>, sink: &mut S) -> Vec<Emission> {
-        let project = self.project.lock().unwrap();
-        let mut sent = Vec::new();
-        for a in actions {
-            let (instance_id, cue_id, kind, epoch) = match &a {
-                SchedAction::Trigger { instance_id, cue_id, epoch } =>
-                    (instance_id.clone(), cue_id.clone(), EmissionKind::Trigger, *epoch),
-                SchedAction::HoldStart { instance_id, cue_id, epoch } =>
-                    (instance_id.clone(), cue_id.clone(), EmissionKind::HoldStart, *epoch),
-                SchedAction::HoldEnd { instance_id, cue_id, epoch } =>
-                    (instance_id.clone(), cue_id.clone(), EmissionKind::HoldEnd, *epoch),
-            };
-            // Shared data comes from the cue; the payload and mode belong to the
-            // appearance. An appearance whose cue vanished emits nothing.
-            let (address, args, mode) = match (project.cues.get(&cue_id), project.instances.get(&instance_id)) {
-                (Some(c), Some(i)) => {
-                    let args = if i.mode == crate::model::cue::CueMode::Hold {
-                        let v = if matches!(kind, EmissionKind::HoldEnd) { 0 } else { 1 };
-                        vec![crate::model::cue::OscArg::Int(v)]
-                    } else {
-                        i.args.clone()
-                    };
-                    (c.osc_address.clone(), args, i.mode)
-                }
-                _ => continue,
-            };
-            let _ = mode;
-            // Route to every enabled OSC output configured on the project.
-            // (Previously this hard-coded 127.0.0.1:7001, which silently never
-            // matched a differently-configured destination -- caught by the E2E run.)
-            let targets: Vec<(String, u16)> = project
+        // Resolve every payload under the project lock, then release it: routing
+        // needs `&mut self` (the router and the counters live there) and holding
+        // the guard across that call does not compile — and would also block the
+        // UI thread for the duration of a network send.
+        let resolved: Vec<Resolved> = {
+            let project = self.project.lock().unwrap();
+            let outputs: Vec<(String, String, u16)> = project
                 .osc_outputs
                 .iter()
                 .filter(|o| o.enabled)
-                .map(|o| (o.host.clone(), o.port))
+                .map(|o| (o.id.clone(), o.host.clone(), o.port))
                 .collect();
-            if targets.is_empty() {
-                self.stats.lock().unwrap().1 += 1;
-                continue;
-            }
-            for (host, port) in targets {
-                let dest = Destination::Osc { host: host.clone(), port };
-                match self.router.route(&dest) {
-                    RouteDecision::Forward => {
-                        let e = Emission {
-                            cue_id: cue_id.clone(),
-                            kind,
-                            osc_address: address.clone(),
-                            args: args.clone(),
-                            epoch,
-                        };
-                        sink.send(&e);
-                        sent.push(e);
-                    }
-                    _ => {
-                        self.stats.lock().unwrap().1 += 1;
-                    }
-                }
-            }
+            actions.into_iter().filter_map(|a| {
+                let (instance_id, cue_id, kind, epoch) = match &a {
+                    SchedAction::Trigger { instance_id, cue_id, epoch } =>
+                        (instance_id, cue_id, EmissionKind::Trigger, *epoch),
+                    SchedAction::HoldStart { instance_id, cue_id, epoch } =>
+                        (instance_id, cue_id, EmissionKind::HoldStart, *epoch),
+                    SchedAction::HoldEnd { instance_id, cue_id, epoch } =>
+                        (instance_id, cue_id, EmissionKind::HoldEnd, *epoch),
+                    // A Float block re-asserts its payload: it looks like a fresh
+                    // Trigger to everything downstream, which keeps receivers dumb.
+                    SchedAction::FloatTick { instance_id, cue_id, epoch } =>
+                        (instance_id, cue_id, EmissionKind::Trigger, *epoch),
+                };
+                let (address, args) = cue_payload(&project, instance_id, cue_id, kind)?;
+                let routed = project.cues.get(cue_id).and_then(|c| c.osc_out_ids.clone());
+                Some(Resolved { cue_id: cue_id.clone(), kind, address, args, epoch, routed, outputs: outputs.clone() })
+            }).collect()
+        };
+
+        let mut sent = Vec::new();
+        for r in resolved {
+            self.emit_resolved(r, sink, &mut sent);
         }
         self.stats.lock().unwrap().0 += sent.len() as u64;
         sent
+    }
+
+    /// Send one resolved payload to the outputs the *cue* routes to.
+    ///
+    /// Routing is per cue: an empty selection means "nowhere", which is what the
+    /// operator sees as "Tắt cả OSC out". A cue from a document that predates
+    /// per-cue routing (`osc_out_ids == None`) keeps the historical behaviour of
+    /// going to every enabled output.
+    fn emit_resolved<S: Sink>(&mut self, r: Resolved, sink: &mut S, sent: &mut Vec<Emission>) {
+        let targets: Vec<(String, u16)> = r
+            .outputs
+            .iter()
+            .filter(|(id, _, _)| match &r.routed {
+                Some(ids) => ids.iter().any(|x| x == id),
+                None => true,
+            })
+            .map(|(_, host, port)| (host.clone(), *port))
+            .collect();
+        if targets.is_empty() {
+            self.stats.lock().unwrap().1 += 1;
+            return;
+        }
+        for (host, port) in targets {
+            let dest = Destination::Osc { host: host.clone(), port };
+            match self.router.route(&dest) {
+                RouteDecision::Forward => {
+                    let e = Emission {
+                        cue_id: r.cue_id.clone(),
+                        kind: r.kind,
+                        osc_address: r.address.clone(),
+                        args: r.args.clone(),
+                        epoch: r.epoch,
+                    };
+                    sink.send(&e);
+                    sent.push(e);
+                }
+                _ => {
+                    self.stats.lock().unwrap().1 += 1;
+                }
+            }
+        }
+    }
+
+    /// Fire one cue immediately, as if the playhead had just crossed it.
+    ///
+    /// This is "Phát ngay": a manual, deliberate send. It bypasses the cue's own
+    /// `enabled` switch and any instance `hidden` flag — the operator pressed the
+    /// button — but still goes through the router, so SAFE mode keeps it silent.
+    /// Returns how many emissions reached a sink.
+    pub fn send_cue_now<S: Sink>(&mut self, cue_id: &str, instance: Option<&str>, sink: &mut S) -> usize {
+        let resolved: Option<Resolved> = {
+            let project = self.project.lock().unwrap();
+            let Some(cue) = project.cues.get(cue_id) else { return 0 };
+            // Deliberately *not* `targets_something()`: that also asks whether the
+            // cue is switched on, and "Phát ngay" is the operator overriding exactly
+            // that. An address is still required, or there is nothing to send.
+            if cue.osc_address.trim().is_empty() { return 0; }
+            let (address, args) = match instance.and_then(|i| project.instances.get(i)) {
+                Some(i) => {
+                    let args = if i.mode == crate::model::cue::CueMode::Hold {
+                        vec![crate::model::cue::OscArg::Int(1)]
+                    } else {
+                        i.args.clone()
+                    };
+                    (cue.osc_address.clone(), args)
+                }
+                None => (cue.osc_address.clone(), cue.default_args.clone()),
+            };
+            let outputs: Vec<(String, String, u16)> = project
+                .osc_outputs
+                .iter()
+                .filter(|o| o.enabled)
+                .map(|o| (o.id.clone(), o.host.clone(), o.port))
+                .collect();
+            Some(Resolved {
+                cue_id: cue_id.to_string(),
+                kind: EmissionKind::Trigger,
+                address,
+                args,
+                epoch: self.clock.epoch(),
+                routed: cue.osc_out_ids.clone(),
+                outputs,
+            })
+        };
+        let mut sent = Vec::new();
+        if let Some(r) = resolved {
+            self.emit_resolved(r, sink, &mut sent);
+        }
+        self.stats.lock().unwrap().0 += sent.len() as u64;
+        sent.len()
     }
 
     /// Start the realtime thread. The thread owns nothing but the running flag;
@@ -602,8 +760,11 @@ impl PlaybackEngine {
                             (instance_id.clone(), cue_id.clone(), EmissionKind::HoldStart, *epoch),
                         SchedAction::HoldEnd { instance_id, cue_id, epoch } =>
                             (instance_id.clone(), cue_id.clone(), EmissionKind::HoldEnd, *epoch),
+                        SchedAction::FloatTick { instance_id, cue_id, epoch } =>
+                            (instance_id.clone(), cue_id.clone(), EmissionKind::Trigger, *epoch),
                     };
                     let (Some(c), Some(i)) = (p.cues.get(&cue_id), p.instances.get(&instance_id)) else { continue };
+                    if !i.is_emitting(c) { continue; }
                     let args = if i.mode == crate::model::cue::CueMode::Hold {
                         let v = if matches!(kind, EmissionKind::HoldEnd) { 0 } else { 1 };
                         vec![crate::model::cue::OscArg::Int(v)]
@@ -766,6 +927,134 @@ mod tests {
         e.shutdown();
         let got = col.lock().unwrap().len();
         assert!(got >= 10, "expected at least 10 emissions, got {got}");
+    }
+
+    #[test]
+    fn cue_routing_limits_which_outputs_receive_it() {
+        // Two enabled outputs, a cue routed to the second one only.
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        p.osc_outputs.push(crate::model::project::OscTarget {
+            id: "out2".into(), name: "Out 2".into(),
+            host: "10.0.0.2".into(), port: 7002, enabled: true,
+        });
+        let mut c = Cue::new("a", "A");
+        c.osc_address = "/a".into();
+        c.folder_id = Some("main".into());
+        c.osc_out_ids = Some(vec!["out2".into()]);
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        p.add_instance(crate::model::instance::CueInstance::from_cue("i-a", &cue, 0, "v1")).unwrap();
+        p.osc_outputs[0].id = "out1".into();
+
+        let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
+        e.set_mode(OutputMode::Live);
+        e.router_mut().enable_destination("osc:127.0.0.1:7001");
+        e.router_mut().enable_destination("osc:10.0.0.2:7002");
+        let mut sink = CollectSink(Vec::new());
+        e.tick(&mut sink);
+        assert_eq!(sink.0.len(), 1, "only the routed output gets one copy, got {}", sink.0.len());
+    }
+
+    #[test]
+    fn cue_with_no_outputs_selected_sends_nowhere() {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("a", "A");
+        c.osc_address = "/a".into();
+        c.folder_id = Some("main".into());
+        c.osc_out_ids = Some(vec![]); // operator said "nowhere"
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        p.add_instance(crate::model::instance::CueInstance::from_cue("i-a", &cue, 0, "v1")).unwrap();
+
+        let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
+        e.set_mode(OutputMode::Live);
+        e.router_mut().enable_destination("osc:127.0.0.1:7001");
+        let mut sink = CollectSink(Vec::new());
+        e.tick(&mut sink);
+        assert!(sink.0.is_empty(), "an explicit empty routing must send nothing");
+    }
+
+    #[test]
+    fn send_now_ignores_the_cue_switch_and_hidden_flag() {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("a", "A");
+        c.osc_address = "/a".into();
+        c.folder_id = Some("main".into());
+        c.enabled = false; // cue switched off
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        let mut inst = crate::model::instance::CueInstance::from_cue("i-a", &cue, 0, "v1");
+        inst.hidden = true; // and the appearance hidden
+        p.add_instance(inst).unwrap();
+
+        let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
+        e.set_mode(OutputMode::Live);
+        e.router_mut().enable_destination("osc:127.0.0.1:7001");
+        let mut sink = CollectSink(Vec::new());
+        let n = e.send_cue_now("a", Some("i-a"), &mut sink);
+        assert_eq!(n, 1, "Phát ngay is a deliberate manual send");
+    }
+
+    #[test]
+    fn send_now_stays_silent_in_safe_mode() {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("a", "A");
+        c.osc_address = "/a".into();
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        p.add_instance(crate::model::instance::CueInstance::from_cue("i-a", &cue, 0, "v1")).unwrap();
+        let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
+        e.set_mode(OutputMode::Safe);
+        let mut sink = CollectSink(Vec::new());
+        assert_eq!(e.send_cue_now("a", None, &mut sink), 0);
+        assert!(sink.0.is_empty(), "manual send must still respect SAFE");
+    }
+
+    #[test]
+    fn auto_trigger_needs_both_song_switches() {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("a", "A");
+        c.osc_address = "/clip/1".into();
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        p.add_instance(crate::model::instance::CueInstance::from_cue("i-a", &cue, 1000, "v1")).unwrap();
+
+        let ev = crate::osc_in::OscEvent {
+            address: "/clip/1".into(), args: vec![], at_secs: 0.0, from: None,
+        };
+
+        // default: both switches off -> nothing fires
+        let mut e = PlaybackEngine::new(p.clone(), 0);
+        e.set_mode(OutputMode::Live);
+        e.osc_in_log.push(ev.clone());
+        assert_eq!(e.auto_trigger_count_for_test(&[ev.clone()]), 0);
+
+        // only OSC on -> still nothing
+        {
+            let mut p2 = p.clone();
+            p2.folders[0].osc_in_enabled = true;
+            let mut e2 = PlaybackEngine::new(p2, 0);
+            e2.set_mode(OutputMode::Live);
+            assert_eq!(e2.auto_trigger_count_for_test(&[ev.clone()]), 0);
+        }
+
+        // both on -> the cue is queued
+        p.folders[0].osc_in_enabled = true;
+        p.folders[0].auto_trigger = true;
+        let mut e3 = PlaybackEngine::new(p, 0);
+        e3.set_mode(OutputMode::Live);
+        assert_eq!(e3.auto_trigger_count_for_test(&[ev]), 1);
     }
 }
 

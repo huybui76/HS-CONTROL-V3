@@ -51,6 +51,8 @@ interface Props {
   /** Place a cue on the timeline of the song being edited. */
   onPlaceCue: (cueId: string, frame: number) => void;
   onReorderSong?: (id: string, toIndex: number) => void;
+  /** Delete a whole cue definition, with every appearance (context menu). */
+  onDeleteCue: (cueId: string) => void;
   onOpenCueLists: () => void;
   /** True once the user has pressed 📚; the drawer itself lives in App. */
   cueListsOpen?: boolean;
@@ -60,7 +62,7 @@ export default function LeftColumn({
   snap, fps, view, onView, selected, onSelect,
   onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio,
   onSelectSong, onSetSongColor, onDeleteSong, onRenameSong, onCopyCueToSong, onPlaceCue,
-  onOpenCueLists, cueListsOpen = false,
+  onOpenCueLists, onDeleteCue, cueListsOpen = false,
 }: Props) {
   const [filter, setFilter] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -73,6 +75,10 @@ export default function LeftColumn({
   const [draft, setDraft] = useState('');
   /** Song context menu (rename / delete). */
   const [songMenu, setSongMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  /** Cue context menu. Deleting an *appearance* is the inspector's job; deleting
+      the whole cue (every appearance) lives here, because it is destructive and
+      should not sit one mis-click away from the block you were editing. */
+  const [cueMenu, setCueMenu] = useState<{ id: string; x: number; y: number } | null>(null);
 
   const active = snap.active_folder;
   const playing = snap.playing_song ?? null;
@@ -322,6 +328,13 @@ export default function LeftColumn({
                                   }, { once: true });
                                 }}
                                 onClick={(e) => { e.stopPropagation(); onSelectSong(f.id); onSelect(new Set([c.id])); }}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  onSelectSong(f.id);
+                                  onSelect(new Set([c.id]));
+                                  setCueMenu({ id: c.id, x: e.clientX, y: e.clientY });
+                                }}
                                 onDoubleClick={() => onPlaceCue(c.id, snap.frame)}>
                               <i className="lc-bar" style={{ background: c.color || cueColor(i) }} />
                               <div className="lc-txt">
@@ -351,6 +364,22 @@ export default function LeftColumn({
                         }}>Rename</button>
                 <button className="danger" data-testid="song-menu-delete"
                         onClick={() => { onDeleteSong(songMenu.id); setSongMenu(null); }}>Delete</button>
+              </div>
+            )}
+            {cueMenu && (
+              <div className="ctxmenu lc-cuemenu"
+                   style={{ left: cueMenu.x, top: cueMenu.y, position: 'fixed' }}
+                   data-testid="cue-menu"
+                   onMouseLeave={() => setCueMenu(null)}>
+                <button data-testid="cue-menu-delete"
+                        className="danger"
+                        onClick={() => {
+                          // The menu already made this cue the selection, so the
+                          // ordinary delete path applies: the core deletes every
+                          // appearance and any clip row that pointed at the cue.
+                          onDeleteCue(cueMenu.id);
+                          setCueMenu(null);
+                        }}>Xoá cue (mọi lần xuất hiện)</button>
               </div>
             )}
             {folders.length === 0 && (

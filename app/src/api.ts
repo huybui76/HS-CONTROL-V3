@@ -8,8 +8,15 @@ export type CueMode = 'trigger' | 'hold' | 'float';
 export interface Cue {
   id: string; name: string; mode: CueMode;
   osc_address: string; args: OscArgValue[];
+  /** Default enabled state handed to a *new* appearance. */
   enabled: boolean; duration_frames: number; color: string;
   folder_id?: string | null;
+  /** Cue-level output gate ("Bật cue"): false silences every appearance. */
+  cue_enabled?: boolean;
+  /** SMPTE anchor in frames, when the cue fires off the external clock too. */
+  smpte_frame?: number | null;
+  /** Outputs this cue routes to, by id. `null` = every enabled output. */
+  osc_out_ids?: string[] | null;
 }
 
 /** One appearance of a cue on a song's timeline. */
@@ -18,6 +25,8 @@ export interface CueInstance {
   start_frame: number; duration_frames: number; track: string;
   args: OscArgValue[]; mode: CueMode; enabled: boolean;
   protocol: 'osc' | 'midi';
+  /** "Ẩn clip": greyed and hatched on the timeline, never emits. */
+  hidden?: boolean;
 }
 
 /** One appearance of an audio file on a song's timeline. */
@@ -106,11 +115,24 @@ export interface Snapshot {
   transport_mode: 'safe' | 'live';
   cues: Cue[]; instances: CueInstance[]; clips: AudioClipDto[];
   active_folder: string; playing_song?: string | null; playhead?: number;
-  folders: {
-    id: string; name: string; cue_count: number;
-    color?: string; offset_frames?: number; children?: string[];
-    tracks?: LaneInfo[];
-  }[];
+  folders: FolderInfo[];
+  /** Machines a cue may be routed to. */
+  osc_outputs?: OscOutputInfo[];
+}
+
+export interface FolderInfo {
+  id: string; name: string; cue_count: number;
+  color?: string; offset_frames?: number; children?: string[];
+  tracks?: LaneInfo[];
+  /** Song-level "OSC: TẮT/BẬT": may inbound messages drive this song at all. */
+  osc_in_enabled?: boolean;
+  /** Song-level "AUTO TRIGGER": an inbound address matching a cue fires it. */
+  auto_trigger?: boolean;
+}
+
+/** One configured OSC destination. */
+export interface OscOutputInfo {
+  id: string; name: string; host: string; port: number; enabled: boolean;
 }
 
 const isTauri = typeof (globalThis as any).__TAURI_INTERNALS__ !== 'undefined';
@@ -156,8 +178,9 @@ export const api = {
   transport: () => call<TransportSnap>('transport'),
   cues: () => call<{
     revision: number; cues: Cue[]; instances: CueInstance[]; clips: AudioClipDto[];
-    folders?: Snapshot['folders']; active_folder?: string;
+    folders?: FolderInfo[]; active_folder?: string;
     playing_song?: string | null; playhead?: number;
+    osc_outputs?: OscOutputInfo[];
   }>('cues'),
   play: () => call<void>('transport_play'),
   pause: () => call<void>('transport_pause'),
@@ -206,6 +229,12 @@ export const api = {
   clipsDelete: (ids: string[]) => call<void>('clips_delete', { ids }),
   clipboardSize: () => call<number>('clipboard_size'),
   debugClipboard: () => call<{ count: number; anchor: number; ids: string[] }>('debug_clipboard'),
+  /** Send a cue immediately. Queued to the tick thread, which owns the sink. */
+  sendCueNow: (cueId: string, instanceId?: string | null) =>
+    call<void>('send_cue_now', { cueId, instanceId: instanceId ?? null }),
+  /** Toggle a song-level switch: `osc_in_enabled` or `auto_trigger`. */
+  setFolderSwitch: (id: string, field: 'osc_in_enabled' | 'auto_trigger', value: boolean) =>
+    call<void>('set_folder_switch', { id, field, value }),
   setCueField: (id: string, field: string, value: unknown) =>
     call<void>('set_cue_field', { id, field, value }),
   library: () => call<MediaItem[]>('library'),

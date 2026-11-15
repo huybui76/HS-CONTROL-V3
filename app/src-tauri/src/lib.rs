@@ -229,6 +229,11 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     if g.engine.clock().state() == showcore::TransportState::Playing {
                         let _ = g.engine.tick(&mut sink);
                     }
+                    // Manual sends ("Phát ngay", auto-triggered cues) are queued by
+                    // commands and inbound OSC because neither owns a sink. Draining
+                    // here keeps one router for every path, and runs even while the
+                    // transport is stopped, which is what "send now" means.
+                    let _ = g.engine.drain_pending_manual(&mut sink);
                 }
                 // Periodic autosave: every 5 s of wall time, only when there is
                 // something to save and the project has unsaved edits. Writing the
@@ -326,6 +331,9 @@ fn cue_dtos(g: &Inner) -> Vec<CueDto> {
         duration_frames: c.default_duration_frames,
         color: c.color.clone(),
         folder_id: c.folder_id.clone(),
+        cue_enabled: c.enabled,
+        smpte_frame: c.smpte_frame,
+        osc_out_ids: c.osc_out_ids.clone(),
     }).collect()
 }
 
@@ -343,6 +351,7 @@ fn instance_dtos(g: &Inner) -> Vec<InstanceDto> {
         mode: i.mode.as_str(),
         enabled: i.enabled,
         protocol: i.protocol.as_str(),
+        hidden: i.hidden,
     }).collect();
     list.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
     list
@@ -387,6 +396,19 @@ fn folder_dtos(g: &Inner) -> Vec<FolderDto> {
             },
             locked: t.locked,
         }).collect(),
+        osc_in_enabled: f.osc_in_enabled,
+        auto_trigger: f.auto_trigger,
+    }).collect()
+}
+
+/// The OSC outputs a cue may be routed to. Read by the inspector's multi-select.
+fn osc_out_dtos(g: &Inner) -> Vec<OscOutDto> {
+    g.project.osc_outputs.iter().map(|o| OscOutDto {
+        id: o.id.clone(),
+        name: o.name.clone(),
+        host: o.host.clone(),
+        port: o.port,
+        enabled: o.enabled,
     }).collect()
 }
 
@@ -424,6 +446,8 @@ struct InstanceDto {
     mode: &'static str,
     enabled: bool,
     protocol: &'static str,
+    /// "Ẩn clip": drawn greyed and hatched, never emits. Per appearance.
+    hidden: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -438,6 +462,28 @@ struct CueDto {
     color: String,
     /// Folder ("Bài") this cue belongs to.
     folder_id: Option<String>,
+    /// Cue-level output gate ("Bật cue"). False means no appearance emits.
+    cue_enabled: bool,
+    /// SMPTE anchor for the cue, in frames, when one is set.
+    smpte_frame: Option<u64>,
+    /// Selected OSC outputs by id; `null` = legacy "every enabled output".
+    osc_out_ids: Option<Vec<String>>,
+}
+
+#[derive(serde::Serialize)]
+struct OscOutDto {
+    id: String,
+    name: String,
+    host: String,
+    port: u16,
+    enabled: bool,
+}
+
+#[derive(serde::Serialize)]
+struct FolderSwitches {
+    id: String,
+    osc_in_enabled: bool,
+    auto_trigger: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -474,6 +520,10 @@ struct FolderDto {
     cue_count: usize,
     /// Lanes of this song, in display order.
     tracks: Vec<TrackDto>,
+    /// "OSC: TẮT/BẬT" for this song: may incoming messages trigger anything.
+    osc_in_enabled: bool,
+    /// "AUTO TRIGGER": an inbound address matching a cue fires that cue.
+    auto_trigger: bool,
 }
 
 /// Lightweight transport snapshot, polled at frame rate.
@@ -526,6 +576,7 @@ fn cues(st: State<AppState>) -> serde_json::Value {
         "active_folder": g.project.active_folder_id,
         "playing_song": g.engine.playing_song().map(|s| s.to_string()),
         "playhead": g.engine.playhead(&g.project.active_folder_id),
+        "osc_outputs": osc_out_dtos(&g),
     })
 }
 
@@ -649,6 +700,11 @@ fn add_cue(st: State<AppState>, folder_id: Option<String>) -> Result<String, Str
     let id = format!("cue-{}", g.next_id);
     let default_dur = g.project.default_cue_duration_frames();
     let mut c = Cue::new(&id, format!("Cue {}", g.next_id));
+    // A new cue routes nowhere until the operator picks a machine. The core keeps
+    // `None` = "all outputs" for documents written before per-cue routing; a cue
+    // created here must not inherit that, or it would start sending to every
+    // machine the moment it got an address.
+    c.osc_out_ids = Some(Vec::new());
     c.default_duration_frames = default_dur;
     c.default_mode = CueMode::Trigger;
     c.default_args = Vec::new();
@@ -681,6 +737,7 @@ fn add_cue_at(st: State<AppState>, frame: u64, track: String) -> Result<serde_js
     let track_for_inst = track.clone();
 
     let mut c = Cue::new(&cue_id, format!("Cue {n}"));
+    c.osc_out_ids = Some(Vec::new());
     c.default_duration_frames = default_dur;
     c.default_mode = CueMode::Trigger;
     c.default_args = Vec::new();
@@ -776,12 +833,12 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
         } else { None };
         match field.as_str() {
             // shared, written through to the cue
-            "name" | "osc_address" | "color" => {
+            "name" | "osc_address" | "color" | "cue_enabled" | "smpte_frame" | "osc_out_ids" => {
                 let c = p.cues.get_mut(&cue_id).ok_or_else(|| format!("no cue {cue_id}"))?;
                 apply_cue_field(c, &field, value)?;
             }
             // private to this appearance
-            "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "protocol" => {
+            "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "hidden" | "protocol" => {
                 let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
                 match field.as_str() {
                     "start_frame" => inst.start_frame = value.as_u64().unwrap_or(0),
@@ -791,6 +848,7 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                         .map_err(|e| format!("bad args: {e}"))?,
                     "mode" => inst.mode = parse_mode(value.as_str().unwrap_or("trigger")),
                     "enabled" => inst.enabled = value.as_bool().unwrap_or(true),
+                    "hidden" => inst.hidden = value.as_bool().unwrap_or(false),
                     "protocol" => inst.protocol = parse_protocol(value.as_str().unwrap_or("osc")),
                     _ => unreachable!(),
                 }
@@ -844,6 +902,27 @@ fn apply_cue_field(c: &mut Cue, field: &str, value: serde_json::Value) -> Result
             c.default_protocol = parse_protocol(value.as_str().unwrap_or("osc")),
         "default_args" | "args" =>
             c.default_args = serde_json::from_value(value).map_err(|e| format!("bad args: {e}"))?,
+        // Cue-level output gate. Separate from `default_enabled`, which only seeds
+        // new appearances; this one silences every appearance at once.
+        "cue_enabled" => c.enabled = value.as_bool().unwrap_or(true),
+        // SMPTE anchor. `null` clears it and returns the cue to timeline-only.
+        "smpte_frame" => {
+            c.smpte_frame = match value {
+                serde_json::Value::Null => None,
+                v => Some(v.as_u64().ok_or_else(|| format!("bad smpte frame {v:?}"))?),
+            };
+        }
+        // Per-cue output routing. An explicit empty list means "nowhere", which is
+        // a real operator choice and must not decay back to "everything".
+        "osc_out_ids" => {
+            c.osc_out_ids = match value {
+                serde_json::Value::Null => None,
+                serde_json::Value::Array(a) => Some(
+                    a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                ),
+                other => return Err(format!("bad osc_out_ids {other:?}")),
+            };
+        }
         other => return Err(format!("unknown cue field {other}")),
     }
     Ok(())
@@ -2132,6 +2211,47 @@ fn place_window_top_left(app: &tauri::AppHandle) {
     }
 }
 
+/// Send one cue immediately, without moving the playhead.
+///
+/// This is the operator's "Phát ngay". It deliberately bypasses the cue's own
+/// switch and any instance `hidden` flag — the operator pressed the button — but
+/// it still goes through the router, so SAFE mode keeps it silent.
+///
+/// The send itself happens on the tick thread, which owns the sink; this command
+/// only queues the request, so it cannot block the UI on a UDP write.
+#[tauri::command]
+fn send_cue_now(st: State<AppState>, cue_id: String, instance_id: Option<String>) -> Result<(), String> {
+    let mut g = st.lock();
+    if !g.project.cues.contains_key(&cue_id) {
+        return Err(format!("no cue {cue_id}"));
+    }
+    g.engine.queue_cue_now(cue_id, instance_id);
+    Ok(())
+}
+
+/// Turn a song's inbound-OSC switch or its AUTO TRIGGER switch on or off.
+///
+/// Both live on the song, not on a cue: they describe whether this show may be
+/// driven from the network, which is a property of the show.
+#[tauri::command]
+fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| {
+        let f = p.folders.iter_mut().find(|f| f.id == id)
+            .ok_or_else(|| format!("no folder {id}"))?;
+        match field.as_str() {
+            "osc_in_enabled" => f.osc_in_enabled = value,
+            "auto_trigger" => f.auto_trigger = value,
+            other => return Err(format!("unknown folder switch {other}")),
+        }
+        // The revision must move: `edit()` commits only when the document changed,
+        // and the UI refetches on the revision.
+        p.revision += 1;
+        Ok(())
+    })
+}
+
+
 pub fn run() {
     let project = Project::new("Untitled");
     let mut engine = PlaybackEngine::new(project.clone(), 0);
@@ -2163,13 +2283,15 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(st)
         .on_window_event(handle_close_request)
+
+
         .invoke_handler(tauri::generate_handler![
             full_snapshot, transport_play, transport_pause, transport_stop,
             transport_seek, transport_nudge, set_output_mode,
             add_cue, add_cue_at, add_instance, remove_instance, move_instance, set_instance_field,
             select_folder, remove_folder, set_folder_color, copy_cue_to_folder, rename_folder,
             add_lane, remove_lane, set_lane_locked, move_audio,
-            remove_cue, set_cue_field,
+            remove_cue, set_cue_field, send_cue_now, set_folder_switch,
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
             save_project, load_project, diagnostics,
             transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,

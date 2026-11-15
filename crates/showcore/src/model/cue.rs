@@ -113,6 +113,24 @@ pub struct Cue {
     pub osc_address: String,
     #[serde(default)]
     pub color: String,
+    /// Cue-level output gate ("Bật cue"). When false **no** appearance of this
+    /// cue is allowed to emit, whatever its own `enabled`/`hidden` state says.
+    /// Distinct from `default_enabled`, which only seeds new appearances.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// SMPTE anchor for this cue, in show frames. When set the cue fires once
+    /// per epoch as the show position reaches it, independently of the timeline.
+    #[serde(default)]
+    pub smpte_frame: Option<u64>,
+    /// OSC outputs this cue may be sent to, by `OscTarget::id`.
+    ///
+    /// `None` means the document predates per-cue routing: the cue goes to every
+    /// enabled output, which is the historical behaviour and keeps old shows
+    /// firing exactly as they did. `Some(vec![])` is the *operator* saying "send
+    /// nowhere", which is what a newly created cue starts with — a cue must never
+    /// silently pick up every output just because it was added.
+    #[serde(default)]
+    pub osc_out_ids: Option<Vec<String>>,
 }
 
 fn default_true() -> bool { true }
@@ -131,13 +149,29 @@ impl Cue {
             default_enabled: true,
             default_duration_frames: default_duration(),
             color: "#46f0b0".into(),
+            enabled: true,
+            smpte_frame: None,
+            // `None`: route to every enabled output. The document layer keeps the
+            // historical default so old shows and the core's own tests are
+            // unchanged; the app explicitly opts a freshly created cue out of every
+            // output, because "send to all machines" is not a safe default for a
+            // cue the operator has not configured yet.
+            osc_out_ids: None,
         }
     }
 
     /// A cue produces output only when it actually targets something. Whether a
     /// particular *appearance* emits is decided by its own `enabled` flag.
     pub fn targets_something(&self) -> bool {
-        !self.osc_address.trim().is_empty()
+        self.enabled && !self.osc_address.trim().is_empty()
+    }
+
+    /// Whether this cue may be sent to the output `target_id`.
+    pub fn routes_to(&self, target_id: &str) -> bool {
+        match &self.osc_out_ids {
+            Some(ids) => ids.iter().any(|i| i == target_id),
+            None => true,
+        }
     }
 }
 

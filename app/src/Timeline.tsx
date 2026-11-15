@@ -210,15 +210,31 @@ export default function Timeline({
       const w = Math.max(3, inst.duration_frames * pxPerFrame);
       if (x + w < HEADER_W || x > size.w) continue;
       const isSel = selected.has(inst.id);
-      const colour = !inst.enabled ? '#3a4048' : (cue.color || '#4aa3e0');
-      ctx.globalAlpha = 0.92;
+      // A block is muted when either gate is off: the cue's own switch ("Bật cue")
+      // silences every appearance, and "Ẩn clip" silences just this one. Both are
+      // drawn greyed; a hidden one is also hatched, so the two cases read apart.
+      const cueOff = cue.cue_enabled === false;
+      const muted = cueOff || inst.hidden === true || !inst.enabled;
+      const colour = muted ? '#3a4048' : (cue.color || '#4aa3e0');
+      ctx.globalAlpha = muted ? 0.55 : 0.92;
       ctx.fillStyle = colour;
       ctx.fillRect(x, y + 3, w, rowH - 6);
+      // Hatching is the visual grammar for "this block exists but sends nothing".
+      if (inst.hidden === true && w > 6) {
+        ctx.save();
+        ctx.beginPath(); ctx.rect(x, y + 3, w, rowH - 6); ctx.clip();
+        ctx.strokeStyle = 'rgba(255,215,102,.5)';
+        ctx.lineWidth = 1;
+        for (let hx = x - rowH; hx < x + w; hx += 6) {
+          ctx.beginPath(); ctx.moveTo(hx, y + rowH - 3); ctx.lineTo(hx + rowH, y + 3); ctx.stroke();
+        }
+        ctx.restore();
+      }
       ctx.globalAlpha = 1;
       if (isSel) { ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.strokeRect(x + 1, y + 4, Math.max(1, w - 2), rowH - 8); ctx.lineWidth = 1; }
       ctx.save();
       ctx.beginPath(); ctx.rect(x + 2, y + 2, Math.max(0, w - 4), rowH - 4); ctx.clip();
-      ctx.fillStyle = '#08121c';
+      ctx.fillStyle = muted ? '#7b787f' : '#08121c';
       ctx.font = '10px -apple-system';
       ctx.fillText(cue.name, x + 5, y + rowH / 2 + 3);
       ctx.restore();

@@ -123,6 +123,7 @@ export default function App() {
         active_folder: c.active_folder ?? prev.active_folder,
         playing_song: c.playing_song ?? prev.playing_song,
         playhead: c.playhead ?? prev.playhead,
+        osc_outputs: c.osc_outputs ?? prev.osc_outputs,
       }));
     } catch { /* transport poll will retry */ }
   }, []);
@@ -612,6 +613,11 @@ export default function App() {
           onRenameSong={renameSong}
           onCopyCueToSong={copyCueToSong}
           onPlaceCue={placeCue}
+          onDeleteCue={(cueId) => act(async () => {
+            if (!api.isTauri) return;
+            await api.removeCue(cueId);
+            setSelected(new Set());
+          }, 'xoá cue')}
           onOpenCueLists={() => setCueListsOpen((v) => !v)}
           cueListsOpen={cueListsOpen}
         />
@@ -641,7 +647,7 @@ export default function App() {
                 {nextCue?.cue?.name ?? 'không có cue nào'}
               </div>
               <div className="val" data-testid="next-cue-time">
-                {nextCue ? formatTimecode(nextCue.instance.start_frame, fps) : '--:--:--:--'}
+                {nextCue ? formatTimecode(nextCue.instance.start_frame - viewFrame, fps) : '--:--:--:--'}
               </div>
             </div>
             <div className="readout left">
@@ -727,7 +733,18 @@ export default function App() {
             cue={inspected.kind === 'none' ? null : inspected.cue ?? null}
             instance={inspected.kind === 'instance' ? inspected.instance : null}
             mode={inspected.kind}
-            count={inspected.kind === 'cue' ? inspected.count : 0}
+            count={inspected.kind === 'instance'
+              ? (inspected.cue ? instances.filter((i) => i.cue_id === inspected.cue!.id).length : 1)
+              : inspected.kind === 'cue' ? inspected.count : 0}
+            outputs={snap.osc_outputs ?? []}
+            song={(() => {
+              const f = snap.folders.find((x) => x.id === activeSong);
+              return f ? {
+                id: f.id,
+                oscInEnabled: !!f.osc_in_enabled,
+                autoTrigger: !!f.auto_trigger,
+              } : null;
+            })()}
             onChanged={() => void refreshCues()}
           />
         </section>

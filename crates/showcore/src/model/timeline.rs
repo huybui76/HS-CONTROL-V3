@@ -51,6 +51,16 @@ pub struct Folder {
     pub children: Vec<String>,
     #[serde(default)]
     pub tracks: Vec<Track>,
+    /// Song-level gate for inbound OSC ("OSC: TẮT / BẬT" in the cue panel).
+    /// Off by default: a song never reacts to the network until the operator
+    /// turns it on for that song.
+    #[serde(default)]
+    pub osc_in_enabled: bool,
+    /// Song-level "AUTO TRIGGER": an inbound OSC message whose address equals a
+    /// cue's address fires that cue. Off by default, and only meaningful while
+    /// `osc_in_enabled` is on.
+    #[serde(default)]
+    pub auto_trigger: bool,
 }
 
 impl Folder {
@@ -62,6 +72,8 @@ impl Folder {
             offset_frames: 0,
             children: Vec::new(),
             tracks: Vec::new(),
+            osc_in_enabled: false,
+            auto_trigger: false,
         }
     }
 

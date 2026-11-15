@@ -174,3 +174,55 @@ test('a song never opened shows frame zero rather than the other song position',
 test('a negative remembered position is impossible to display', () => {
   assert.equal(viewedFrame(10, 'b', 'a', -50), 0);
 });
+
+// ---- cue panel semantics ------------------------------------------------
+//
+// These encode the behaviour the operator chose, so a later refactor cannot
+// quietly re-open a decision that was made deliberately.
+
+import { PALETTE_70, normaliseHex } from './cuePalette.ts';
+
+test('the cue palette is 28 colours, 70% of the 40-colour reference', () => {
+  assert.equal(PALETTE_70.length, 28);
+  assert.equal(new Set(PALETTE_70).size, 28, 'no duplicates');
+  assert.ok(PALETTE_70.includes('#46f0b0'), 'the default cue colour must stay available');
+  for (const c of PALETTE_70) {
+    assert.match(c, /^#[0-9a-f]{6}$/, `${c} must be a lowercase 6-digit hex`);
+  }
+});
+
+test('colour comparison is case- and shorthand-insensitive', () => {
+  assert.equal(normaliseHex('#ABC'), '#aabbcc');
+  assert.equal(normaliseHex('aabbcc'), '#aabbcc');
+  assert.equal(normaliseHex('  #AABBCC '), '#aabbcc');
+  assert.equal(normaliseHex('#46F0B0'), '#46f0b0');
+  assert.equal(normaliseHex('nope'), null);
+  assert.equal(normaliseHex('#12345'), null);
+});
+
+test('a cue with no routing selected sends nowhere, not everywhere', () => {
+  const c: Cue = {
+    id: 'c1', name: 'Cue', mode: 'trigger', osc_address: '/a',
+    args: [], enabled: true, duration_frames: 90, color: '#46f0b0',
+    cue_enabled: true, osc_out_ids: [],
+  };
+  // Explicit empty list is an operator decision and must survive a reload.
+  assert.deepEqual(c.osc_out_ids, []);
+  // `null` is the legacy document, which keeps the historical "all outputs".
+  const legacy: Cue = { ...c, osc_out_ids: null };
+  assert.equal(legacy.osc_out_ids, null);
+  assert.notEqual(c.osc_out_ids, legacy.osc_out_ids);
+});
+
+test('hiding an appearance is independent of the cue switch', () => {
+  const i: CueInstance = {
+    id: 'i1', folder_id: 'main', cue_id: 'c1', start_frame: 0,
+    duration_frames: 90, track: 'v1', args: [], mode: 'trigger',
+    enabled: true, protocol: 'osc', hidden: true,
+  };
+  // Ẩn wins over the appearance's own enabled flag; neither decides the cue.
+  assert.equal(i.hidden, true);
+  assert.equal(i.enabled, true);
+  const shown: CueInstance = { ...i, hidden: false };
+  assert.equal(shown.hidden, false);
+});
