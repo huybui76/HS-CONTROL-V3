@@ -121,6 +121,12 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
                 background:#1c2128;color:var(--fg);border-radius:4px;cursor:pointer}
 .projbar button:hover{border-color:var(--blue)}
 .projbar .recover{border-color:var(--amber);color:var(--amber)}
+/* Deleting the project file is irreversible from the operator's point of view
+   (it leaves the folder), so it is the only red item in the menu. */
+.projbar button.danger{border-color:rgba(248,81,73,.55);color:#ff9b95}
+.projbar button.danger:hover{background:rgba(248,81,73,.14);border-color:#f85149}
+.projbar button.danger:disabled{color:#6b5a5a;border-color:var(--line);background:#1c2128}
+.projbar .msep{width:1px;height:18px;background:var(--line);margin:0 4px;flex:none}
 .projbar .pname{color:var(--fg);margin-left:8px;font-variant-numeric:tabular-nums}
 .projbar .dirty{color:var(--amber);font-size:14px;line-height:1}
 .projbar .pmsg{color:var(--dim);margin-left:8px}

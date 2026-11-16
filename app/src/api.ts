@@ -301,7 +301,6 @@ export const api = {
   clipsDuplicate: (ids: string[]) => call<string[]>('clips_duplicate', { ids }),
   clipsDelete: (ids: string[]) => call<void>('clips_delete', { ids }),
   clipboardSize: () => call<number>('clipboard_size'),
-  debugClipboard: () => call<{ count: number; anchor: number; ids: string[] }>('debug_clipboard'),
   /** Send a cue immediately. Queued to the tick thread, which owns the sink. */
   sendCueNow: (cueId: string, instanceId?: string | null) =>
     call<void>('send_cue_now', { cueId, instanceId: instanceId ?? null }),
@@ -357,7 +356,6 @@ export const api = {
   audioLevel: () => call<AudioDiag>('audio_level'),
   projectStatus: () => call<ProjectStatus>('project_status'),
   newProject: (name: string) => call<void>('new_project', { name }),
-  autosaveNow: () => call<string | null>('autosave_now'),
   recoveryAvailable: () => call<boolean>('recovery_available'),
   recoverFromAutosave: () => call<void>('recover_from_autosave'),
   quitNow: () => call<void>('quit_now'),
@@ -380,12 +378,11 @@ export const api = {
     call<void>('set_rate', { num, den, dropFrame }),
   availableRates: () => call<RateOption[]>('available_rates'),
   // test-only: open the pointer probe window
-  debugPointerProbe: () => call<void>('debug_pointer_probe'),
   // test-only: open by path, bypassing the native panel
-  debugSaveProject: (path: string) =>
-    call<{ clips: number; cues: number }>('debug_save_project', { path }),
-  debugOpenProject: (path: string) =>
-    call<{ clips: number; cues: number; media: number }>('debug_open_project', { path }),
   save: (path: string) => call<void>('save_project', { path }),
+  /** Move the open project file to the Trash. Returns the file name. */
+  deleteProjectFile: () => call<string>('delete_project_file'),
+  /** Save (if dirty) and quit the app. */
+  saveAndQuit: () => call<void>('save_and_quit'),
   load: (path: string) => call<void>('load_project', { path }),
 };

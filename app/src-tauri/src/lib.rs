@@ -278,9 +278,10 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                         last_autosave = now;
                         let g = inner.lock().unwrap();
                         if g.dirty {
-                            if let Some(pkg) = g.package.clone() {
-                                let _ = showcore::persist::write_autosave(&pkg, &g.project);
-                            }
+                            // An unsaved project is exactly the one most likely to
+                            // lose work, so it gets a scratch mirror too.
+                            let pkg = g.package.clone().unwrap_or_else(unsaved_autosave_dir);
+                            let _ = showcore::persist::write_autosave(&pkg, &g.project);
                         }
                     }
                 }
@@ -1396,7 +1397,8 @@ fn set_cue_field(st: State<AppState>, id: String, field: String, value: serde_js
 ///
 /// Test affordance: it exists to answer whether WKWebView reports offsetX/offsetY
 /// during a real drag, which is the last unverified link in timeline trimming.
-#[tauri::command]
+/// Test affordance, deliberately NOT registered: no UI calls it.
+#[allow(dead_code)]
 fn debug_pointer_probe(app: tauri::AppHandle) {
     use tauri::Manager;
     if let Some(w) = app.get_webview_window("probe") { let _ = w.close(); }
@@ -1408,7 +1410,8 @@ fn debug_pointer_probe(app: tauri::AppHandle) {
 }
 
 /// Save to an absolute path without the native panel. Test affordance.
-#[tauri::command]
+/// Test affordance, deliberately NOT registered: no UI calls it.
+#[allow(dead_code)]
 fn debug_save_project(st: State<AppState>, path: String) -> Result<serde_json::Value, String> {
     let mut g = st.lock();
     showcore::save_package(std::path::Path::new(&path), &g.project).map_err(|e| e.to_string())?;
@@ -1420,7 +1423,8 @@ fn debug_save_project(st: State<AppState>, path: String) -> Result<serde_json::V
     }))
 }
 
-#[tauri::command]
+/// Test affordance, deliberately NOT registered: no UI calls it.
+#[allow(dead_code)]
 fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::Value, String> {
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
     let mut g = st.lock();
@@ -1450,6 +1454,8 @@ fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::V
 #[tauri::command]
 fn save_project(st: State<AppState>, path: String) -> Result<(), String> {
     let mut g = st.lock();
+    // The file name is the document name, so saving as "A1" renames the project.
+    g.project.name = project_name_for(std::path::Path::new(&path));
     showcore::save_package(std::path::Path::new(&path), &g.project).map_err(|e| e.to_string())?;
     g.dirty = false;
     g.package = Some(std::path::PathBuf::from(&path));
@@ -1723,7 +1729,8 @@ fn clipboard_size(st: State<AppState>) -> usize {
 }
 
 /// Inspect the clipboard contents, for diagnosing why paste appears to do nothing.
-#[tauri::command]
+/// Test affordance, deliberately NOT registered: no UI calls it.
+#[allow(dead_code)]
 fn debug_clipboard(st: State<AppState>) -> serde_json::Value {
     let g = st.lock();
     serde_json::json!({
@@ -1919,7 +1926,8 @@ fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
 }
 
 /// Autosave the current session without touching the user's document.
-#[tauri::command]
+/// Test affordance, deliberately NOT registered: no UI calls it.
+#[allow(dead_code)]
 fn autosave_now(st: State<AppState>) -> Result<Option<String>, String> {
     let g = st.lock();
     let Some(pkg) = g.package.clone() else { return Ok(None) };
@@ -1947,6 +1955,68 @@ fn recover_from_autosave(st: State<AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Directory for the autosave of a project that has never been saved.
+///
+/// An unsaved project still has to survive a crash, so its mirror gets a stable
+/// scratch location instead of being skipped. It is deliberately outside the temp
+/// package used for media import, so "save" later does not move user media.
+fn unsaved_autosave_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("showcontrol-autosave-unsaved.showproj")
+}
+
+/// Delete the project file from disk by moving it to the Trash.
+///
+/// Moving to the Trash is reversible, which matters because this is one click away
+/// from the File menu. The caller confirms first; this only performs the move.
+#[tauri::command]
+fn delete_project_file(st: State<AppState>) -> Result<String, String> {
+    let pkg = { let g = st.lock(); g.package.clone() }.ok_or("chưa có file nào để xoá")?;
+    if !pkg.exists() {
+        return Err(format!("không tìm thấy {}", pkg.display()));
+    }
+    let name = pkg.file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| pkg.display().to_string());
+    trash::delete(&pkg).map_err(|e| e.to_string())?;
+    let mut g = st.lock();
+    // The document it represented is gone: forget the path so the next save asks
+    // for a new one instead of writing into a trashed folder.
+    g.package = None;
+    Ok(name)
+}
+
+/// Save (when needed) and quit.
+///
+/// The File menu's "Đóng ứng dụng" passes `true` only after the UI has made sure a
+/// path exists; `save` is a no-op for a clean project, so quitting after a save
+/// never rewrites an unchanged file.
+#[tauri::command]
+/// Name a project after the file it lives in.
+///
+/// The document title is the file name: creating "A1" and then seeing "Untitled" in
+/// the title bar made the app look like it had not saved. Any extension is dropped so
+/// `A1.showproj` reads as `A1`.
+fn project_name_for(path: &std::path::Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Untitled".into())
+}
+
+#[tauri::command]
+fn save_and_quit(app: tauri::AppHandle, st: State<AppState>) -> Result<(), String> {
+    {
+        let mut g = st.lock();
+        if g.dirty {
+            let pkg = g.package.clone().ok_or("no package")?;
+            showcore::save_package(&pkg, &g.project).map_err(|e| e.to_string())?;
+            let _ = showcore::persist::write_autosave(&pkg, &g.project);
+            g.dirty = false;
+        }
+    }
+    app.exit(0);
+    Ok(())
+}
+
 #[tauri::command]
 fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
@@ -1957,6 +2027,14 @@ fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
     g.mixer_handle.inner_mut().clear_preview();
     g.mixer_handle.inner_mut().set_audible_song(None);
     g.project = l.project;
+    // The opened file becomes the document. Without this the app still believed it
+    // had no file, so "Lưu" fell through to the "choose a name" branch and asked to
+    // save as a new project instead of writing back to the file just opened.
+    g.package = Some(std::path::PathBuf::from(&path));
+    g.project.name = project_name_for(std::path::Path::new(&path));
+    // Waveforms belong to the package: keeping the old cache would draw the previous
+    // project's audio under the newly opened clips.
+    g.pyramids.clear();
     g.history.clear();
     g.dirty = false;
     g.revision = g.revision.wrapping_add(1);
@@ -2764,14 +2842,14 @@ pub fn run() {
             midi_ports, midi_arm, midi_disarm, midi_record, midi_status,
             monitor_log, clear_monitor,
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
-            save_project, load_project, diagnostics,
-            transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, autosave_now, recovery_available, recover_from_autosave,
+            save_project, load_project, delete_project_file, save_and_quit, diagnostics,
+            transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
             preview_play, preview_stop, preview_speed,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
-            debug_pointer_probe, debug_save_project, debug_open_project, add_folder, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size, debug_clipboard,
+            add_folder, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
         .setup(|app| {
