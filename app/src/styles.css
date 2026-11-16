@@ -429,6 +429,20 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .cueinsp input:focus,.cueinsp select:focus{outline:none;border-color:#3b6ee0;
   box-shadow:0 0 0 2px rgba(88,166,255,.13)}
 .cueinsp input:disabled{opacity:.35;cursor:default}
+/* The suggestion must read as a suggestion: much dimmer than a typed address. */
+.cueinsp input::placeholder{color:#494e59;opacity:1;font-weight:500}
+.cueinsp-save{flex:none;width:58px;font:700 8.5px ui-monospace;color:#6b7280;
+  letter-spacing:.2px;white-space:nowrap;transition:color .15s}
+.cueinsp-save.saving{color:#d29922}
+.cueinsp-save.saved{color:#46f0b0}
+.cueinsp-derived{gap:6px}
+.cueinsp-chips{display:flex;gap:4px;flex-wrap:wrap;min-width:0}
+.cueinsp-chips i{font:700 8.5px ui-monospace;font-style:normal;color:#a9ccff;
+  background:rgba(88,166,255,.10);border:1px solid rgba(88,166,255,.32);
+  border-radius:3px;padding:1px 5px;white-space:nowrap}
+.cueinsp-dtext{font:500 8.5px ui-monospace;color:#6f7683;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;min-width:0}
+.cueinsp-dtext.muted{color:#7a6032}
 .cueinsp-tc{color:#ff963a !important;font-weight:700 !important;letter-spacing:.45px;
   font-variant-numeric:tabular-nums}
 .cueinsp-smpte{width:84px;flex:none}
@@ -549,6 +563,16 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 
 /* ---------- left column additions ---------- */
 .lc-grip{color:#5a5960;font-size:10px;cursor:grab;letter-spacing:-1px;user-select:none}
+.lc-grip:active{cursor:grabbing}
+/* Cue rows carry their own handle; the body still selects and drags to timeline. */
+.lc-cue-grip{flex:none;width:10px;text-align:center;font-style:normal;font-size:9px;
+  line-height:1;color:#4d4c55}
+.lc-cue-grip:hover{color:#9aa3b2}
+/* Insertion line while reordering: fixed, so the scrolling list cannot clip it. */
+.lc-dropline{position:fixed;height:2px;background:#58a6ff;border-radius:2px;
+  box-shadow:0 0 7px rgba(88,166,255,.75);pointer-events:none;z-index:60}
+.lc-dropline:before{content:"";position:absolute;left:-2px;top:-3px;width:7px;height:7px;
+  border-radius:50%;background:#58a6ff;box-shadow:0 0 7px rgba(88,166,255,.8)}
 .lc-live{color:var(--orange);font-size:9px}
 .lc-folder{cursor:pointer}
 .lc-folder.playing{border-left:3px solid var(--orange)}
@@ -813,6 +837,29 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .chip2.proj-chip .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chip2 .dirty{color:#f0b32e;font-weight:800;line-height:1}
 
+/* ---------- selection policy ----------
+   Dragging is the primary gesture in this app, and a drag looks exactly like
+   "press and sweep" to the engine — so every drag used to paint the UI blue.
+   The chrome is therefore not selectable at all; only text the operator actually
+   needs to copy is opted back in below. This does not depend on the gesture flag,
+   so a new panel cannot regress it. */
+.app{-webkit-user-select:none;user-select:none;-webkit-user-drag:none}
+/* Text worth copying: form fields, the OSC address, the monitor feed and media
+   names in the music library. */
+.app input,
+.app textarea,
+.app select,
+.app .cueinsp input,
+.app .mline .v,
+.app .mline .src,
+.app .lc-sname,
+.app .lc-smeta,
+.app [contenteditable="true"]{
+  -webkit-user-select:text;user-select:text;-webkit-user-drag:auto;
+}
+/* The marquee band is an overlay, never a target. */
+.app .tl-marquee{-webkit-user-select:none;user-select:none}
+
 /* ---------- drag gestures ---------- */
 /* Rows that start a drag must not look like selectable text: a press that turns
    into a drag would otherwise highlight them. Text inside them stays selectable
@@ -832,6 +879,23 @@ body.hs-dragging * {
   user-select: none !important;
   cursor: grabbing !important;
 }
+
+/* A cue row lit because one of its blocks is selected on the timeline. Dashed so
+   it reads as "related", not as "selected". */
+.lc-cues li.linked{background:#161d28;border-color:rgba(88,166,255,.42);
+  box-shadow:inset 0 0 0 1px rgba(88,166,255,.16)}
+.lc-cues li.linked.sel{border-style:solid;border-color:#58a6ff}
+
+/* Marquee band for multi-select. The canvas cannot draw it: the draw resets on
+   every state change and the pointer capture belongs to the canvas element. */
+/* Where a cluster drag will land. Dashed, never filled: it must read as a
+   preview rather than as another cue. */
+.tl-ghost{position:absolute;border:1px dashed rgba(255,255,255,.75);
+  background:rgba(255,255,255,.07);border-radius:3px;pointer-events:none;z-index:39}
+
+.tl-marquee{position:absolute;border:1px solid #58a6ff;background:rgba(88,166,255,.14);
+  box-shadow:inset 0 0 0 1px rgba(88,166,255,.25);border-radius:2px;
+  pointer-events:none;z-index:40}
 
 /* ---------- lane toolbar + rename ---------- */
 .lanebar{display:flex;align-items:center;gap:4px;padding:3px 7px;flex:0 0 auto;

@@ -37,6 +37,8 @@ export interface View {
   rowH?: number;
   /** Vertical scroll offset in px, so lanes can be panned out of view. */
   scrollY?: number;
+  /** Per-lane heights, in lane order. Absent means every lane uses `rowH`. */
+  rowHs?: number[];
 }
 
 export interface Rect { x0: number; x1: number; y0: number; y1: number }
@@ -44,21 +46,60 @@ export interface Rect { x0: number; x1: number; y0: number; y1: number }
 /** Lane height for this view, falling back to the reference constant. */
 export const rowHOf = (v?: View) => (v?.rowH && v.rowH > 0 ? v.rowH : ROW_H);
 
+/** Heights for a lane list: audio lanes get the 60% extra, everything else `rowH`. */
+export function laneHeights(kinds: Array<'audio' | 'other'>, rowH: number): number[] {
+  const base = rowH > 0 ? rowH : ROW_H;
+  return kinds.map((k) => (k === 'audio' ? Math.round(base * AUDIO_LANE_FACTOR) : base));
+}
+
+/** Height of one lane, honouring a per-lane table when the caller supplied one. */
+export function heightOf(lane: number, v?: View): number {
+  const hs = v?.rowHs;
+  return hs && hs[lane] != null ? hs[lane] : rowHOf(v);
+}
+
 export const xOf = (f: number, v: View) => HEADER_W + (f - v.scrollFrames) * v.pxPerFrame;
 export const fOf = (x: number, v: View) => (x - HEADER_W) / v.pxPerFrame + v.scrollFrames;
 export const scrollYOf = (v?: View) => v?.scrollY ?? 0;
 
-/** Lane index under a canvas y, honouring vertical scroll and row height. */
-export const laneOf = (y: number, v?: View) =>
-  Math.floor((y - RULER_H + scrollYOf(v)) / rowHOf(v));
+/** Lane index under a canvas y, honouring vertical scroll and per-lane heights. */
+export function laneOf(y: number, v?: View): number {
+  const hs = v?.rowHs;
+  const top = RULER_H - scrollYOf(v);
+  if (!hs) return Math.floor((y - top) / rowHOf(v));
+  if (y < top) return -1;
+  let edge = top;
+  for (let i = 0; i < hs.length; i++) {
+    edge += hs[i];
+    if (y < edge) return i;
+  }
+  return hs.length;
+}
 
 /** Top edge of a lane in canvas pixels. */
-export const laneTop = (lane: number, v?: View) =>
-  RULER_H + lane * rowHOf(v) - scrollYOf(v);
+export function laneTop(lane: number, v?: View): number {
+  const hs = v?.rowHs;
+  let y = RULER_H - scrollYOf(v);
+  if (!hs) return y + lane * rowHOf(v);
+  for (let i = 0; i < lane; i++) y += hs[i] ?? rowHOf(v);
+  return y;
+}
+
+/**
+ * Whether a pointer is on the playhead's grab strip.
+ *
+ * Only the lower part of the line is grabbable, so the upper part stays a normal
+ * seek/select surface and the operator cannot move the playhead by accident when
+ * reaching for a cue.
+ */
+export function playheadHit(x: number, y: number, px: number, totalH: number): boolean {
+  const bandTop = RULER_H + Math.max(0, totalH - RULER_H) * 0.4;
+  return y >= bandTop && Math.abs(x - px) <= PLAYHEAD_GRAB_PX;
+}
 
 export function audioRect(a: AudioClipGeom, v: View): Rect {
   const x0 = xOf(a.startFrame, v);
-  const rh = rowHOf(v);
+  const rh = heightOf(a.lane, v);
   const top = laneTop(a.lane, v);
   return {
     x0,
@@ -117,6 +158,52 @@ export function hitCue(
     if (x >= cx && x <= cx + w) return c;
   }
   return null;
+}
+
+// ---- marquee selection -----------------------------------------------------
+
+/** A rectangle in canvas coordinates, from two corner points. */
+export function normaliseRect(x0: number, y0: number, x1: number, y1: number): Rect {
+  return {
+    x0: Math.min(x0, x1),
+    x1: Math.max(x0, x1),
+    y0: Math.min(y0, y1),
+    y1: Math.max(y0, y1),
+  };
+}
+
+/** True when two rectangles overlap at all (touching edges do not count). */
+export function rectsIntersect(a: Rect, b: Rect): boolean {
+  return a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+}
+
+/**
+ * Which blocks a marquee band covers.
+ *
+ * Overlap, not containment: dragging a band across a row should take the blocks
+ * it touches, otherwise the operator has to draw a box larger than the timeline.
+ * The band must also be a real drag — a stray click is a click, not a marquee.
+ */
+export function marqueeSelect(
+  band: Rect, items: { id: string; rect: Rect }[], minPx = 3,
+): string[] {
+  if (band.x1 - band.x0 < minPx && band.y1 - band.y0 < minPx) return [];
+  return items.filter((i) => rectsIntersect(band, i.rect)).map((i) => i.id);
+}
+
+/** Where a cue block is drawn, matching the canvas, for marquee hit-testing. */
+export function cueRect(
+  startFrame: number, durationFrames: number, lane: number, v: View,
+): Rect {
+  const x0 = xOf(startFrame, v);
+  const top = laneTop(lane, v);
+  const h = heightOf(lane, v);
+  return {
+    x0,
+    x1: x0 + Math.max(3, durationFrames * v.pxPerFrame),
+    y0: top + 4,
+    y1: top + h - 4,
+  };
 }
 
 export type PointerAction =
@@ -267,4 +354,29 @@ export function contextMenuTarget(
   const t = dropTarget(x, y, v, lanes.map((l) => l.id), rowHOf(v), rulerH);
   const lane = t.lane >= 0 ? lanes[t.lane] : null;
   return { ...t, canAddCue: acceptsDrop('cue', lane) };
+}
+
+/**
+ * Whether a press on a block should keep the current multi-selection.
+ *
+ * Pressing a block that is already selected, while several are selected, is how a
+ * cluster drag begins: collapsing the selection to one block there would make the
+ * group impossible to move.
+ */
+export function keepsSelectionOnPress(
+  pressedId: string, selected: ReadonlySet<string>, additive: boolean,
+): boolean {
+  return !additive && selected.size > 1 && selected.has(pressedId);
+}
+
+/** Lane delta for a cluster drag, clamped so the group stays inside the lanes. */
+export function clusterLaneDelta(
+  baseLane: number, pointerLane: number, usedLanes: number[], laneCount: number,
+): number {
+  let dl = pointerLane - baseLane;
+  const lo = Math.min(...usedLanes) + dl;
+  const hi = Math.max(...usedLanes) + dl;
+  if (lo < 0) dl -= lo;
+  if (hi > laneCount - 1) dl -= hi - (laneCount - 1);
+  return dl;
 }

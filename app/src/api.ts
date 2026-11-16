@@ -27,6 +27,8 @@ export interface CueInstance {
   protocol: 'osc' | 'midi';
   /** "Ẩn clip": greyed and hatched on the timeline, never emits. */
   hidden?: boolean;
+  /** Per-block colour override; absent means "follow the cue". */
+  color?: string | null;
 }
 
 /** One appearance of an audio file on a song's timeline. */
@@ -283,6 +285,14 @@ export const api = {
     call<string[]>('load_cue_list', { name, folderId: folderId ?? null }),
   deleteCueList: (name: string) => call<void>('delete_cue_list', { name }),
   removeCue: (id: string) => call<void>('remove_cue', { id }),
+  moveCueTo: (id: string, index: number) => call<void>('move_cue_to', { id, index }),
+  /** Move several block appearances at once; lanes keep their relative spacing. */
+  nudgeInstances: (ids: string[], dFrames: number, dLanes: number) =>
+    call<number>('nudge_instances', { ids, dFrames, dLanes }),
+  /** Recolour several blocks; null clears the override back to the cue's colour. */
+  setInstancesColor: (ids: string[], color: string | null) =>
+    call<number>('set_instances_color', { ids, color }),
+  moveFolderTo: (id: string, index: number) => call<void>('move_folder_to', { id, index }),
   trimClip: (id: string, edge: 'left' | 'right', frame: number) =>
     call<void>('trim_clip', { id, edge, frame }),
   clipsCopy: (ids: string[]) => call<number>('clips_copy', { ids }),

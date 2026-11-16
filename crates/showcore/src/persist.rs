@@ -140,6 +140,14 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
         value["schema_version"] = serde_json::json!(4);
     }
 
+    // v4 -> v5: instances gained an optional `color`. Absent means "follow the
+    // cue", which is exactly how every v4 block behaved, so nothing is written:
+    // the serde default is the migration. The step exists so `migrated_from` is
+    // honest and a v4 file is not mistaken for a v5 one.
+    if found < 5 {
+        value["schema_version"] = serde_json::json!(5);
+    }
+
     // Every step above is additive, but the document must still claim the version
     // this binary writes. Stamping it here keeps `migrated_from` honest and makes
     // a second pass a no-op.

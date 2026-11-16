@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { Cue, Snapshot } from './api';
 import MediaLibrary from './MediaLibrary';
 import { SONG_COLORS } from './uiFormat';
@@ -51,6 +51,8 @@ interface Props {
   /** Place a cue on the timeline of the song being edited. */
   onPlaceCue: (cueId: string, frame: number) => void;
   onReorderSong?: (id: string, toIndex: number) => void;
+  /** Move a cue to a slot in its own folder's list (drag the ⠿ handle). */
+  onReorderCue?: (folderId: string, cueId: string, toIndex: number) => void;
   /** Delete a whole cue definition, with every appearance (context menu). */
   onDeleteCue: (cueId: string) => void;
   onOpenCueLists: () => void;
@@ -62,7 +64,7 @@ export default function LeftColumn({
   snap, fps, view, onView, selected, onSelect,
   onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio,
   onSelectSong, onSetSongColor, onDeleteSong, onRenameSong, onCopyCueToSong, onPlaceCue,
-  onOpenCueLists, onDeleteCue, cueListsOpen = false,
+  onOpenCueLists, onDeleteCue, cueListsOpen = false, onReorderSong, onReorderCue,
 }: Props) {
   const [filter, setFilter] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -80,6 +82,21 @@ export default function LeftColumn({
       should not sit one mis-click away from the block you were editing. */
   const [cueMenu, setCueMenu] = useState<{ id: string; x: number; y: number } | null>(null);
 
+  /**
+   * Drag-to-reorder state for the Bài list and for each cue list.
+   *
+   * Row geometry is snapshotted when the handle is pressed: mid-points do not move
+   * during the gesture, so the insertion line follows the pointer without the
+   * layout fighting back. Only the handle starts a sort — the row body keeps its
+   * click/select/drag-to-timeline behaviour.
+   */
+  const sortRef = useRef<null | {
+    kind: 'cue' | 'folder'; id: string; folder?: string; from: number;
+    rows: { id: string; mid: number; top: number; bottom: number }[];
+    left: number; width: number; startY: number; moved: boolean; at: number | null;
+  }>(null);
+  const [dropLine, setDropLine] = useState<{ top: number; left: number; width: number } | null>(null);
+
   const active = snap.active_folder;
   const playing = snap.playing_song ?? null;
 
@@ -89,6 +106,19 @@ export default function LeftColumn({
     for (const i of snap.instances ?? []) m.set(i.cue_id, (m.get(i.cue_id) ?? 0) + 1);
     return m;
   }, [snap.instances]);
+
+  /**
+   * cue id -> that cue currently has at least one block selected on the timeline.
+   *
+   * The link is one-way by design: selecting blocks lights their cue rows, but
+   * selecting a row never adds blocks to the selection, so Delete can never remove
+   * appearances the operator did not pick.
+   */
+  const cuesWithSelectedBlocks = useMemo(() => {
+    const s2 = new Set<string>();
+    for (const i of snap.instances ?? []) if (selected.has(i.id)) s2.add(i.cue_id);
+    return s2;
+  }, [snap.instances, selected]);
 
   const byId = useMemo(() => {
     const m = new Map<string, Cue>();
@@ -109,6 +139,54 @@ export default function LeftColumn({
     const n = new Set(collapsed);
     if (n.has(id)) n.delete(id); else n.add(id);
     setCollapsed(n);
+  };
+
+  /** Start dragging one row to a new slot. `list` owns the rows being reordered. */
+  const beginSort = (
+    kind: 'cue' | 'folder', id: string, from: number,
+    list: HTMLElement | null, selector: string, folder: string | undefined,
+    e: ReactPointerEvent<HTMLElement>,
+  ) => {
+    if (!list) return;
+    const rows = [...list.querySelectorAll<HTMLElement>(selector)].map((row) => {
+      const b = row.getBoundingClientRect();
+      return { id: row.dataset.sortId ?? '', mid: b.top + b.height / 2, top: b.top, bottom: b.bottom };
+    });
+    if (rows.length < 2) return;
+    const lb = list.getBoundingClientRect();
+    sortRef.current = {
+      kind, id, folder, from, rows, left: lb.left, width: lb.width,
+      startY: e.clientY, moved: false, at: null,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const moveSort = (clientY: number) => {
+    const s = sortRef.current;
+    if (!s) return;
+    if (!s.moved && Math.abs(clientY - s.startY) < 4) return;
+    s.moved = true;
+    // The dragged row is not a drop target for itself, so the index is measured
+    // against the list without it — which is exactly the index `move_*_to` wants.
+    const others = s.rows.filter((r) => r.id !== s.id);
+    let at = others.length;
+    for (let i = 0; i < others.length; i++) {
+      if (clientY < others[i].mid) { at = i; break; }
+    }
+    s.at = at;
+    const top = at < others.length
+      ? others[at].top - 3
+      : (others.length ? others[others.length - 1].bottom + 1 : s.rows[0].top);
+    setDropLine({ top, left: s.left, width: s.width });
+  };
+
+  const endSort = () => {
+    const s = sortRef.current;
+    sortRef.current = null;
+    setDropLine(null);
+    if (!s || !s.moved || s.at == null || s.at === s.from) return;
+    if (s.kind === 'folder') onReorderSong?.(s.id, s.at);
+    else if (s.folder) onReorderCue?.(s.folder, s.id, s.at);
   };
 
   const folders = snap.folders.length ? snap.folders : [];
@@ -183,7 +261,7 @@ export default function LeftColumn({
               </div>
             )}
 
-            {!globalMatches && folders.map((f) => {
+            {!globalMatches && folders.map((f, fi) => {
               const ids = f.children ?? [];
               const cues = ids.map((id) => byId.get(id)).filter((c): c is Cue => !!c && match(c));
               const isSel = f.id === active;
@@ -193,6 +271,7 @@ export default function LeftColumn({
                 <section key={f.id}
                          className={`lc-folder ${isSel ? 'sel' : ''} ${isPlaying ? 'playing' : ''} ${dropSong === f.id ? 'drop' : ''}`}
                          data-testid={`folder-${f.id}`}
+                         data-sort-id={f.id}
                          style={f.color ? { background: `${f.color}1f`, borderColor: f.color } : undefined}
                          onClick={() => onSelectSong(f.id)}
                          onContextMenu={(e) => {
@@ -216,9 +295,18 @@ export default function LeftColumn({
                   <header className="lc-fhead">
                     <span className="lc-grip" title="kéo để đổi thứ tự bài"
                           data-testid={`folder-grip-${f.id}`}
-                          draggable
-                          onDragStart={(e) => { e.dataTransfer.setData('text/song-id', f.id); }}
-                          onClick={(e) => e.stopPropagation()}>⠿</span>
+                          onPointerDown={(e) => {
+                            // Only the handle starts a sort. The card body keeps its
+                            // click (select the song) and its copy-drop target.
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const list = (e.currentTarget as HTMLElement).closest('.lc-body');
+                            beginSort('folder', f.id, fi, list as HTMLElement | null,
+                                      ':scope > section.lc-folder', undefined, e);
+                          }}
+                          onPointerMove={(e) => moveSort(e.clientY)}
+                          onPointerUp={endSort}
+                          onPointerCancel={endSort}>⠿</span>
                     <span className="lc-tri" data-testid={`folder-tri-${f.id}`}
                           onClick={(e) => { e.stopPropagation(); toggle(f.id); }}>
                       {collapsed.has(f.id) ? '▶' : '▼'}
@@ -296,8 +384,11 @@ export default function LeftColumn({
                       : <ul className="lc-cues">
                           {cues.map((c, i) => (
                             <li key={c.id}
-                                className={selected.has(c.id) ? 'sel' : ''}
+                                className={
+                                  (selected.has(c.id) ? 'sel ' : '')
+                                  + (cuesWithSelectedBlocks.has(c.id) ? 'linked' : '')}
                                 data-testid={`cue-row-${c.id}`}
+                                data-sort-id={c.id}
                                 onPointerDown={(e) => {
                                   // A press may become a drag; only movement past the
                                   // threshold commits to one, so a plain click still
@@ -336,6 +427,23 @@ export default function LeftColumn({
                                   setCueMenu({ id: c.id, x: e.clientX, y: e.clientY });
                                 }}
                                 onDoubleClick={() => onPlaceCue(c.id, snap.frame)}>
+                              <i className="lc-grip lc-cue-grip"
+                                 title="kéo để đổi thứ tự cue"
+                                 data-testid={`cue-grip-${c.id}`}
+                                 onPointerDown={(e) => {
+                                   // Filtered lists are not the document order, so a
+                                   // sort there would be a lie; only the handle can
+                                   // start one, and only on the full list.
+                                   if (q) return;
+                                   e.preventDefault();
+                                   e.stopPropagation();
+                                   const list = (e.currentTarget as HTMLElement).closest('ul.lc-cues');
+                                   beginSort('cue', c.id, i, list as HTMLElement | null,
+                                             ':scope > li', f.id, e);
+                                 }}
+                                 onPointerMove={(e) => moveSort(e.clientY)}
+                                 onPointerUp={endSort}
+                                 onPointerCancel={endSort}>⠿</i>
                               <i className="lc-bar" style={{ background: c.color || cueColor(i) }} />
                               <div className="lc-txt">
                                 <b>{c.name}</b>
@@ -392,6 +500,10 @@ export default function LeftColumn({
           <MediaLibrary onPlace={onPlaceAudio} frame={snap.frame} fps={fps}
                         showPlaying={snap.state === 'playing'} />
         </>
+      )}
+      {dropLine && (
+        <div className="lc-dropline" data-testid="lc-dropline"
+             style={{ top: dropLine.top, left: dropLine.left, width: dropLine.width }} />
       )}
     </aside>
   );

@@ -391,6 +391,7 @@ fn instance_dtos(g: &Inner) -> Vec<InstanceDto> {
         enabled: i.enabled,
         protocol: i.protocol.as_str(),
         hidden: i.hidden,
+        color: i.color.clone(),
     }).collect();
     list.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
     list
@@ -532,6 +533,9 @@ struct InstanceDto {
     protocol: &'static str,
     /// "Ẩn clip": drawn greyed and hatched, never emits. Per appearance.
     hidden: bool,
+    /// Per-block colour override. Absent means "follow the cue".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -939,6 +943,35 @@ fn move_instance(st: State<AppState>, id: String, frame: u64, track: Option<Stri
     })
 }
 
+/// Move a group of appearances together.
+///
+/// `d_frames` shifts every block on the time axis; `d_lanes` shifts them across cue
+/// lanes while keeping their relative spacing. Blocks on a locked lane stay put
+/// instead of blocking the whole group. Returns how many actually moved.
+#[tauri::command]
+fn nudge_instances(st: State<AppState>, ids: Vec<String>, d_frames: i64, d_lanes: i64) -> Result<usize, String> {
+    let mut g = st.lock();
+    let mut moved = 0usize;
+    edit(&mut g, |p| { moved = p.nudge_instances(&ids, d_frames, d_lanes); Ok(()) })?;
+    Ok(moved)
+}
+
+/// Set the colour of a group of appearances.
+///
+/// Colour lives on the appearance, not on the cue, so recolouring a block never
+/// changes the same cue elsewhere. Passing `null` clears the override and the
+/// block follows its cue again. Returns how many blocks changed.
+#[tauri::command]
+fn set_instances_color(st: State<AppState>, ids: Vec<String>, color: Option<String>) -> Result<usize, String> {
+    let mut g = st.lock();
+    let mut n = 0usize;
+    edit(&mut g, |p| {
+        n = p.set_instances_color(&ids, color.as_deref());
+        Ok(())
+    })?;
+    Ok(n)
+}
+
 /// Edit a field of one appearance.
 ///
 /// `name`, `osc_address` and `color` are *shared*: they are written to the cue, so
@@ -974,7 +1007,7 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                 apply_cue_field(c, &field, value)?;
             }
             // private to this appearance
-            "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "hidden" | "protocol" => {
+            "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "hidden" | "protocol" | "color" => {
                 let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
                 match field.as_str() {
                     "start_frame" => inst.start_frame = value.as_u64().unwrap_or(0),
@@ -986,6 +1019,18 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                     "enabled" => inst.enabled = value.as_bool().unwrap_or(true),
                     "hidden" => inst.hidden = value.as_bool().unwrap_or(false),
                     "protocol" => inst.protocol = parse_protocol(value.as_str().unwrap_or("osc")),
+                    // An empty value clears the override, so the block follows the
+                    // cue's colour again.
+                    "color" => {
+                        let v = value.as_str().unwrap_or_default().trim().to_string();
+                        inst.color = if v.is_empty() { None } else {
+                            let hex = v.trim_start_matches('#').to_lowercase();
+                            if !(hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())) {
+                                return Err("color must be #rrggbb".into());
+                            }
+                            Some(format!("#{hex}"))
+                        };
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -1313,6 +1358,23 @@ fn chrono_like_now() -> String {
 fn remove_cue(st: State<AppState>, id: String) {
     let mut g = st.lock();
     let _ = edit(&mut g, |p| { p.remove_cue(&id); Ok(()) });
+}
+
+/// Move a cue to an explicit slot in its folder's list (drag in the left column).
+///
+/// This changes only the list order; no appearance on any timeline moves, because
+/// the order is the operator's reading order, not a show position.
+#[tauri::command]
+fn move_cue_to(st: State<AppState>, id: String, index: usize) {
+    let mut g = st.lock();
+    let _ = edit(&mut g, |p| { p.move_cue_to(&id, index); Ok(()) });
+}
+
+/// Move a Bài to an explicit slot in the song list.
+#[tauri::command]
+fn move_folder_to(st: State<AppState>, id: String, index: usize) {
+    let mut g = st.lock();
+    let _ = edit(&mut g, |p| { p.move_folder_to(&id, index); Ok(()) });
 }
 
 /// Edit a cue definition (shared fields, and the defaults for future appearances).
@@ -2697,6 +2759,7 @@ pub fn run() {
             select_folder, remove_folder, set_folder_color, copy_cue_to_folder, rename_folder,
             add_lane, remove_lane, set_lane_locked, move_audio,
             remove_cue, set_cue_field, send_cue_now, set_folder_switch,
+            move_cue_to, move_folder_to, nudge_instances, set_instances_color,
             add_osc_output, set_osc_output_field, remove_osc_output, ping_osc_output,
             midi_ports, midi_arm, midi_disarm, midi_record, midi_status,
             monitor_log, clear_monitor,

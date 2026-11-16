@@ -384,6 +384,21 @@ export default function App() {
     await api.renameFolder(id, name);
   }, 'đổi tên bài');
 
+  /**
+   * Reorder the cue list of a Bài. The cue knows its folder, so the id is enough;
+   * this changes reading order only, never a position on any timeline.
+   */
+  const reorderCue = (_folderId: string, cueId: string, index: number) => act(async () => {
+    if (!api.isTauri) return;
+    await api.moveCueTo(cueId, index);
+  }, 'đổi thứ tự cue');
+
+  /** Reorder the Bài list itself. */
+  const reorderFolder = (id: string, index: number) => act(async () => {
+    if (!api.isTauri) return;
+    await api.moveFolderTo(id, index);
+  }, 'đổi thứ tự bài');
+
   const addLane = (kind: 'video' | 'audio' | 'record') => act(async () => {
     if (!api.isTauri) return;
     await api.addLane(kind);
@@ -456,6 +471,19 @@ export default function App() {
   }, [placeAudio]);
 
   /** Right-click on a cue lane: create a cue *and* its first appearance. */
+  /**
+   * Move every selected block by one delta.
+   *
+   * Lanes keep their relative spacing: the backend expresses the vertical move in
+   * cue lanes, so a group spanning V1..V2 stays a group. Locked lanes are skipped
+   * by the model, not by the UI, so one locked block cannot freeze the rest.
+   */
+  const nudgeGroup = (ids: string[], dFrames: number, dLanes: number) => act(async () => {
+    if (!api.isTauri) return;
+    const n = await api.nudgeInstances(ids, dFrames, dLanes);
+    setStatus(`đã di chuyển ${n} block`);
+  }, 'di chuyển cụm');
+
   const addCueAt = (frame: number, track: string) => act(async () => {
     if (!api.isTauri) return;
     const r = await api.addCueAt(frame, track);
@@ -491,6 +519,8 @@ export default function App() {
       const t = e.target as HTMLElement;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
       if (e.code === 'Space') { e.preventDefault(); snapRef.current.state === 'playing' ? pause() : play(); }
+      // Escape abandons a multi-selection, which is the escape hatch after a marquee.
+      else if (e.key === 'Escape') { setSelected((s2) => (s2.size ? new Set() : s2)); setStatus(''); }
       else if (e.key === 'Home') { e.preventDefault(); seek(0); }
       else if (e.key === 'ArrowRight') { e.preventDefault(); nudge(e.shiftKey ? 5 : 1); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); nudge(e.shiftKey ? -5 : -1); }
@@ -530,7 +560,21 @@ export default function App() {
   //  * a cue id        -> CUE mode, whose editability depends on how many times
   //                       the cue appears (0 or 1 = full, 2+ = colour only);
   //  * nothing         -> empty state.
+  /** Blocks (cue appearances) in the selection, for the group colour band. */
+  const selectedInstances = useMemo(
+    () => instances.filter((i) => selected.has(i.id)),
+    [instances, selected]);
+
   const inspected = useMemo(() => {
+    // Two or more blocks: the band switches to the group colour row.
+    if (selectedInstances.length > 1) {
+      const colors = new Set(selectedInstances.map((i) => i.color ?? null));
+      return {
+        kind: 'multi' as const,
+        ids: selectedInstances.map((i) => i.id),
+        color: colors.size === 1 ? [...colors][0] : null,
+      };
+    }
     const id = [...selected][0];
     if (!id) return { kind: 'none' as const };
     const inst = instances.find((i) => i.id === id);
@@ -545,7 +589,7 @@ export default function App() {
       return { kind: 'cue' as const, cue, count, instance: only };
     }
     return { kind: 'none' as const };
-  }, [selected, snap.cues, instances]);
+  }, [selected, selectedInstances, snap.cues, instances]);
 
   const nextCue = useMemo(() => {
     const up = [...songInstances]
@@ -631,6 +675,8 @@ export default function App() {
           onRenameSong={renameSong}
           onCopyCueToSong={copyCueToSong}
           onPlaceCue={placeCue}
+          onReorderSong={reorderFolder}
+          onReorderCue={reorderCue}
           onDeleteCue={(cueId) => act(async () => {
             if (!api.isTauri) return;
             await api.removeCue(cueId);
@@ -734,6 +780,7 @@ export default function App() {
                 if (!api.isTauri) return;
                 void api.moveInstance(id, f, track).then(refreshCues);
               }}
+              onNudgeGroup={nudgeGroup}
               onMoveAudio={(id, f, lane) => {
                 if (!api.isTauri) return;
                 void api.moveAudio(id, f, lane)
@@ -755,9 +802,18 @@ export default function App() {
 
           {/* Inspector lives under the timeline, per the specification. */}
           <Inspector
-            cue={inspected.kind === 'none' ? null : inspected.cue ?? null}
+            cue={inspected.kind === 'none' || inspected.kind === 'multi' ? null : inspected.cue ?? null}
             instance={inspected.kind === 'instance' ? inspected.instance : null}
             mode={inspected.kind}
+            multi={inspected.kind === 'multi' ? { ids: inspected.ids, color: inspected.color } : undefined}
+            onMultiColor={(c) => {
+              if (inspected.kind !== 'multi') return;
+              void act(async () => {
+                if (!api.isTauri) return;
+                const n = await api.setInstancesColor(inspected.ids, c);
+                setStatus(`đổi màu ${n} block`);
+              }, 'đổi màu cụm');
+            }}
             count={inspected.kind === 'instance'
               ? (inspected.cue ? instances.filter((i) => i.cue_id === inspected.cue!.id).length : 1)
               : inspected.kind === 'cue' ? inspected.count : 0}

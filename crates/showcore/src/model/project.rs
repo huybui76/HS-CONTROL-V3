@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 
 use super::cue::Cue;
 use super::instance::{is_audio_lane, is_cue_lane, CueInstance};
-use super::timeline::{Clip, Folder};
+use super::timeline::{Clip, Folder, TrackKind};
 use crate::time::Rate;
 
 /// Current schema version. Bump on any breaking model change and add a migration.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// A media reference. Media bytes never live in this document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -524,6 +524,70 @@ impl Project {
     /// Whether the item on `lane` may be edited. Selection and inspection are
     /// always allowed; only mutations are blocked. The check is scoped to the
     /// item's own song so a lock elsewhere cannot freeze this timeline.
+    /// Move a group of appearances by the same delta, as one edit.
+    ///
+    /// Each block moves independently: a block on a locked lane (or one whose target
+    /// lane would not accept it) simply stays where it is, so a locked lane cannot
+    /// block a whole selection. The vertical delta is expressed in cue lanes, so a
+    /// group that spans V1..R1 keeps its spacing.
+    ///
+    /// Returns how many appearances moved.
+    pub fn nudge_instances(&mut self, ids: &[String], d_frames: i64, d_lanes: i64) -> usize {
+        let lane_order: Vec<String> = self
+            .folders.iter()
+            .find(|f| f.id == self.active_folder_id)
+            .map(|f| f.tracks.iter().filter(|t| matches!(t.kind, TrackKind::Video | TrackKind::Record))
+                 .map(|t| t.id.clone()).collect())
+            .unwrap_or_default();
+        let mut moved = 0usize;
+        for id in ids {
+            let Some(inst) = self.instances.get(id) else { continue };
+            if !self.can_edit_instance(id) { continue; }
+            let folder = inst.folder_id.clone();
+            let next_frame = if d_frames == 0 { inst.start_frame } else {
+                (inst.start_frame as i64 + d_frames).max(0) as u64
+            };
+            let next_track = if d_lanes == 0 { inst.track.clone() } else {
+                match lane_order.iter().position(|t| *t == inst.track) {
+                    Some(pos) => {
+                        let want = (pos as i64 + d_lanes).clamp(0, lane_order.len() as i64 - 1) as usize;
+                        let id = lane_order[want].clone();
+                        if self.lane_accepts_in(&folder, &id) { id } else { inst.track.clone() }
+                    }
+                    None => inst.track.clone(),
+                }
+            };
+            if next_frame == inst.start_frame && next_track == inst.track { continue; }
+            if let Some(inst) = self.instances.get_mut(id) {
+                inst.start_frame = next_frame;
+                inst.track = next_track;
+                moved += 1;
+            }
+        }
+        if moved > 0 { self.revision += 1; }
+        moved
+    }
+
+    /// Set the per-block colour of several appearances at once.
+    ///
+    /// `None` clears the override so the blocks follow their cue's colour again.
+    /// Returns how many changed. Audio clips are not instances and never match.
+    pub fn set_instances_color(&mut self, ids: &[String], color: Option<&str>) -> usize {
+        let normalized = color.map(|c| {
+            let hex = c.trim().trim_start_matches('#').to_lowercase();
+            format!("#{hex}")
+        });
+        let mut n = 0usize;
+        for id in ids {
+            let Some(inst) = self.instances.get_mut(id) else { continue };
+            if inst.color.as_deref() == normalized.as_deref() { continue; }
+            inst.color = normalized.clone();
+            n += 1;
+        }
+        if n > 0 { self.revision += 1; }
+        n
+    }
+
     pub fn can_edit_instance(&self, instance_id: &str) -> bool {
         match self.instances.get(instance_id) {
             Some(i) => !self.lane_locked_in(&i.folder_id, &i.track),
@@ -748,6 +812,33 @@ impl Project {
         true
     }
 
+    /// Move a cue to an explicit slot in the list of the folder that owns it.
+    ///
+    /// The list is the operator's order, not the cue definition: moving a cue here
+    /// changes nothing on any timeline. The folder is found from the cue itself so
+    /// a drag in a non-active song still lands in the right list.
+    pub fn move_cue_to(&mut self, id: &str, index: usize) -> bool {
+        let Some(folder) = self.folders.iter_mut().find(|f| f.children.iter().any(|c| c == id)) else {
+            return false;
+        };
+        let Some(pos) = folder.children.iter().position(|c| c == id) else { return false };
+        let target = index.min(folder.children.len().saturating_sub(1));
+        if target == pos { return false; }
+        let v = folder.children.remove(pos);
+        folder.children.insert(target, v);
+        true
+    }
+
+    /// Move a Bài to an explicit slot in the folder list.
+    pub fn move_folder_to(&mut self, id: &str, index: usize) -> bool {
+        let Some(pos) = self.folders.iter().position(|f| f.id == id) else { return false };
+        let target = index.min(self.folders.len().saturating_sub(1));
+        if target == pos { return false; }
+        let f = self.folders.remove(pos);
+        self.folders.insert(target, f);
+        true
+    }
+
     /// Validate internal consistency. Called after load and before save.
     pub fn validate(&self) -> Result<(), ProjectError> {
         self.rate.validate()?;
@@ -915,6 +1006,130 @@ mod tests {
         assert!(p.move_cue("c", -5));
         assert_eq!(p.active_folder().unwrap().children, vec!["c", "b", "a"]);
         assert!(!p.move_cue("c", -1), "already first");
+    }
+
+    #[test]
+    fn move_cue_to_places_the_cue_at_the_requested_slot() {
+        let mut p = Project::new("t");
+        for id in ["a", "b", "c", "d"] { p.add_cue(Cue::new(id, id)).unwrap(); }
+        assert!(p.move_cue_to("a", 2));
+        assert_eq!(p.active_folder().unwrap().children, vec!["b", "c", "a", "d"]);
+        // A drop at the very end clamps to the last slot instead of panicking.
+        assert!(p.move_cue_to("b", 99));
+        assert_eq!(p.active_folder().unwrap().children, vec!["c", "a", "d", "b"]);
+        assert!(!p.move_cue_to("c", 0), "already there");
+        assert!(!p.move_cue_to("ghost", 0), "unknown cue");
+    }
+
+    #[test]
+    fn move_cue_to_works_for_a_folder_that_is_not_active() {
+        let mut p = Project::new("t");
+        p.add_folder("second", "Bài 2").unwrap();
+        for id in ["x", "y"] { p.add_cue_to_folder(Cue::new(id, id), "second").unwrap(); }
+        assert!(p.move_cue_to("x", 1), "found from the cue, not from active_folder");
+        assert_eq!(p.folders.iter().find(|f| f.id == "second").unwrap().children, vec!["y", "x"]);
+    }
+
+    #[test]
+    fn move_folder_to_reorders_the_song_list() {
+        let mut p = Project::new("t");
+        p.add_folder("b2", "Bài 2").unwrap();
+        p.add_folder("b3", "Bài 3").unwrap();
+        let ids: Vec<String> = p.folders.iter().map(|f| f.id.clone()).collect();
+        assert!(p.move_folder_to(&ids[2], 0));
+        assert_eq!(p.folders[0].id, "b3");
+        assert!(p.move_folder_to("b3", 99));
+        assert_eq!(p.folders.last().unwrap().id, "b3");
+        assert!(!p.move_folder_to("ghost", 0));
+        assert!(p.validate().is_ok());
+    }
+
+    /// Mint an appearance the way the app does, for the bulk-operation tests.
+    fn place(p: &mut Project, cue_id: &str, frame: u64, track: &str) -> String {
+        use crate::model::CueInstance;
+        let mut cue = p.cues.get(cue_id).unwrap().clone();
+        // A cue created through `Cue::new` carries no folder; the document assigns
+        // one when it is added, which is what an instance validates against.
+        cue.folder_id = Some(p.active_folder_id.clone());
+        p.cues.insert(cue_id.to_string(), cue.clone());
+        let id = format!("i{}", p.instances.len() + 1);
+        p.add_instance(CueInstance::from_cue(&id, &cue, frame, track)).unwrap();
+        id
+    }
+
+    #[test]
+    fn a_group_keeps_its_lane_spacing_when_nudged() {
+        let mut p = Project::new("t");
+        p.add_cue(Cue::new("q1", "Cue 1")).unwrap();
+        // Lanes run V3, V2, V1, R1 top to bottom, so -1 is one lane UP.
+        let i1 = place(&mut p, "q1", 30, "v1");
+        let i2 = place(&mut p, "q1", 60, "v2");
+        let moved = p.nudge_instances(&[i1.clone(), i2.clone()], 15, -1);
+        assert_eq!(moved, 2);
+        assert_eq!(p.instances[&i1].start_frame, 45);
+        assert_eq!(p.instances[&i1].track, "v2");
+        assert_eq!(p.instances[&i2].start_frame, 75);
+        assert_eq!(p.instances[&i2].track, "v3", "relative spacing is preserved");
+    }
+
+    #[test]
+    fn a_group_clamps_at_the_first_lane_instead_of_going_negative() {
+        let mut p = Project::new("t");
+        p.add_cue(Cue::new("q1", "Cue 1")).unwrap();
+        // The default order is v3, v2, v1, r1: v3 is the first cue lane.
+        let i1 = place(&mut p, "q1", 0, "v2");
+        let i2 = place(&mut p, "q1", 10, "v3");
+        p.nudge_instances(&[i1.clone(), i2.clone()], 0, -5);
+        assert_eq!(p.instances[&i1].track, "v3");
+        assert_eq!(p.instances[&i2].track, "v3", "clamped, not wrapped");
+    }
+
+    #[test]
+    fn a_locked_lane_blocks_only_its_own_blocks() {
+        let mut p = Project::new("t");
+        p.add_cue(Cue::new("q1", "Cue 1")).unwrap();
+        let free = place(&mut p, "q1", 0, "v1");
+        let locked = place(&mut p, "q1", 0, "v2");
+        p.folders[0].set_lane_locked("v2", true);
+        let moved = p.nudge_instances(&[free.clone(), locked.clone()], 30, 0);
+        assert_eq!(moved, 1);
+        assert_eq!(p.instances[&free].start_frame, 30);
+        assert_eq!(p.instances[&locked].start_frame, 0, "locked block stays put");
+    }
+
+    #[test]
+    fn frame_nudge_never_goes_below_zero() {
+        let mut p = Project::new("t");
+        p.add_cue(Cue::new("q1", "Cue 1")).unwrap();
+        let i = place(&mut p, "q1", 5, "v1");
+        assert_eq!(p.nudge_instances(&[i.clone()], -100, 0), 1);
+        assert_eq!(p.instances[&i].start_frame, 0);
+    }
+
+    #[test]
+    fn group_colour_lands_on_appearances_not_on_the_cue() {
+        let mut p = Project::new("t");
+        p.add_cue(Cue::new("q1", "Cue 1")).unwrap();
+        let a = place(&mut p, "q1", 0, "v1");
+        let b = place(&mut p, "q1", 60, "v2");
+        let c = place(&mut p, "q1", 120, "v3");
+        assert_eq!(p.set_instances_color(&[a.clone(), b.clone()], Some("#FF0000")), 2);
+        assert_eq!(p.instances[&a].color.as_deref(), Some("#ff0000"));
+        assert_eq!(p.instances[&b].color.as_deref(), Some("#ff0000"));
+        assert_eq!(p.instances[&c].color, None, "unselected block untouched");
+        assert_eq!(p.cues["q1"].color, "#46f0b0", "the cue definition keeps its colour");
+        // Clearing returns the blocks to the cue colour.
+        assert_eq!(p.set_instances_color(&[a.clone()], None), 1);
+        assert_eq!(p.instances[&a].color, None);
+    }
+
+    #[test]
+    fn setting_the_same_colour_again_is_not_an_edit() {
+        let mut p = Project::new("t");
+        p.add_cue(Cue::new("q1", "Cue 1")).unwrap();
+        let a = place(&mut p, "q1", 0, "v1");
+        assert_eq!(p.set_instances_color(&[a.clone()], Some("#123456")), 1);
+        assert_eq!(p.set_instances_color(&[a.clone()], Some("#123456")), 0);
     }
 
     #[test]

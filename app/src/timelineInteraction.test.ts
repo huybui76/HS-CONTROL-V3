@@ -4,6 +4,9 @@ import {
   AUDIO_LANE, HEADER_W, ROW_H, RULER_H, TRIM_PX,
   audioRect, dragFrame, hitAudio, onPointerDown, trimFrame, xOf,
   dropTarget, acceptsDrop, cursorFor, laneOf, contextMenuTarget,
+  laneHeights, laneTop, heightOf, playheadHit,
+  marqueeSelect, normaliseRect, rectsIntersect, cueRect,
+  keepsSelectionOnPress, clusterLaneDelta,
 } from './timelineInteraction.ts';
 import { CUE_DRAG_SENSITIVITY, ITEM_DRAG_SENSITIVITY } from './uiFormat.ts';
 
@@ -527,4 +530,111 @@ test('dropTarget resolves lanes beyond the five defaults', () => {
   const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 25, scrollY: 0 };
   assert.equal(dropTarget(HEADER_W + 10, RULER_H + 6 * 25 + 10, v, ids).track, 'a2');
   assert.equal(dropTarget(HEADER_W + 10, RULER_H + 7 * 25 + 10, v, ids).track, 'r1');
+});
+
+// ---- audio lane is 60% taller ---------------------------------------------
+
+test('audio lanes are 60% taller than cue and record lanes', () => {
+  assert.deepEqual(laneHeights(['other', 'other', 'other', 'audio', 'other'], 32),
+                   [32, 32, 32, 51, 32]);
+  // A second audio lane added at runtime gets the same treatment.
+  assert.deepEqual(laneHeights(['other', 'audio', 'audio'], 25), [25, 40, 40]);
+});
+
+test('laneTop stacks the mixed heights instead of multiplying one row', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 32, rowHs: [32, 32, 32, 51, 32] };
+  assert.equal(laneTop(0, v), RULER_H);
+  assert.equal(laneTop(3, v), RULER_H + 96);
+  assert.equal(laneTop(4, v), RULER_H + 147);
+  assert.equal(heightOf(3, v), 51);
+  assert.equal(heightOf(0, v), 32);
+});
+
+test('laneOf follows the taller audio lane', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 32, rowHs: [32, 32, 32, 51, 32] };
+  assert.equal(laneOf(RULER_H + 10, v), 0);
+  assert.equal(laneOf(RULER_H + 96 + 10, v), 3, 'the audio lane starts after three 32px lanes');
+  assert.equal(laneOf(RULER_H + 96 + 50, v), 3, 'still inside the 51px audio lane');
+  assert.equal(laneOf(RULER_H + 147 + 5, v), 4);
+  assert.equal(laneOf(RULER_H - 5, v), -1);
+});
+
+test('audio hit boxes use the taller lane, not the base row', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 32, rowHs: [32, 32, 32, 51, 32] };
+  const r = audioRect(clip, v);
+  assert.equal(r.y0, RULER_H + 96);
+  assert.equal(r.y1, RULER_H + 96 + 51);
+});
+
+// ---- playhead grab strip ---------------------------------------------------
+
+test('the playhead is grabbable only along its lower part', () => {
+  const total = 300;
+  assert.equal(playheadHit(104, 200, 104, total), true);
+  assert.equal(playheadHit(110, 200, 104, total), true, 'within the grab strip');
+  assert.equal(playheadHit(120, 200, 104, total), false, 'far from the line');
+  assert.equal(playheadHit(104, 60, 104, total), false, 'upper part stays a normal surface');
+  assert.equal(playheadHit(104, 10, 104, total), false, 'the ruler is not a grab zone');
+});
+
+// ---- marquee selection -----------------------------------------------------
+
+test('a marquee takes every block it touches, not only the ones fully inside', () => {
+  const items = [
+    { id: 'left', rect: { x0: 0, x1: 100, y0: 0, y1: 20 } },
+    { id: 'mid', rect: { x0: 90, x1: 200, y0: 0, y1: 20 } },
+    { id: 'far', rect: { x0: 400, x1: 500, y0: 0, y1: 20 } },
+  ];
+  const band = { x0: 95, x1: 150, y0: -5, y1: 25 };
+  assert.deepEqual(marqueeSelect(band, items).sort(), ['left', 'mid']);
+});
+
+test('a marquee respects lanes, so a row below is untouched', () => {
+  const items = [
+    { id: 'v1', rect: { x0: 0, x1: 100, y0: 0, y1: 20 } },
+    { id: 'v2', rect: { x0: 0, x1: 100, y0: 40, y1: 60 } },
+  ];
+  assert.deepEqual(marqueeSelect({ x0: 0, x1: 100, y0: 0, y1: 30 }, items), ['v1']);
+});
+
+test('a drag shorter than the threshold selects nothing', () => {
+  const items = [{ id: 'a', rect: { x0: 0, x1: 100, y0: 0, y1: 20 } }];
+  assert.deepEqual(marqueeSelect({ x0: 10, x1: 11, y0: 5, y1: 6 }, items), []);
+});
+
+test('the band normalises whichever corner the drag started from', () => {
+  assert.deepEqual(normaliseRect(100, 50, 20, 10), { x0: 20, x1: 100, y0: 10, y1: 50 });
+});
+
+test('cue rectangles follow the taller audio lane and the drawn block inset', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 32, rowHs: [32, 32, 32, 52, 32] };
+  const r = cueRect(10, 30, 3, v);
+  assert.equal(r.x0, HEADER_W + 40);
+  assert.equal(r.x1, HEADER_W + 40 + 120);
+  assert.equal(r.y0, RULER_H + 96 + 4);
+  assert.equal(r.y1, RULER_H + 96 + 52 - 4);
+});
+
+// ---- cluster drag ----------------------------------------------------------
+
+test('pressing an already selected block keeps the whole selection', () => {
+  const sel = new Set(['a', 'b', 'c']);
+  assert.equal(keepsSelectionOnPress('b', sel, false), true);
+  assert.equal(keepsSelectionOnPress('b', new Set(['b']), false), false, 'one block is not a group');
+  assert.equal(keepsSelectionOnPress('b', sel, true), false,
+               'shift on a selected block is a de-select, which the caller handles');
+  assert.equal(keepsSelectionOnPress('z', sel, false), false, 'an unselected block starts a new selection');
+});
+
+test('a cluster keeps its lane spacing and clamps at the edges', () => {
+  // Lanes V3, V2, V1, R1 -> indices 0..3. Group on 1 and 2 (V2, V1).
+  assert.equal(clusterLaneDelta(1, 0, [1, 2], 4), -1, 'one lane up');
+  assert.equal(clusterLaneDelta(1, 2, [1, 2], 4), 1, 'one lane down');
+  // Pushing a group at the top further up must not go past lane 0.
+  assert.equal(clusterLaneDelta(0, 0, [0, 1], 4), 0);
+  const dl = clusterLaneDelta(1, 0, [0, 1], 4);
+  assert.deepEqual([0, 1].map((l) => l + dl), [0, 1], 'clamped, not wrapped');
+  // And a group at the bottom stays at the bottom.
+  const db = clusterLaneDelta(3, 3, [2, 3], 4);
+  assert.deepEqual([2, 3].map((l) => l + db), [2, 3]);
 });

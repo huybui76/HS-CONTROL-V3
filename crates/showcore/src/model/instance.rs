@@ -7,11 +7,11 @@
 //! arguments — but renaming it once must rename every appearance.
 //!
 //! Shared (read from the owning `Cue`, never copied here):
-//!   name, osc_address, color.
+//!   name, osc_address.
 //!
 //! Private (copied once from the cue when the instance is created, then owned by
 //! the instance for the rest of its life):
-//!   start_frame, duration_frames, track, args, mode, enabled, protocol.
+//!   start_frame, duration_frames, track, args, mode, enabled, protocol, color.
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,13 @@ pub struct CueInstance {
     /// cue's own switch gates every appearance, this one only gates itself.
     #[serde(default)]
     pub hidden: bool,
+    /// Colour of *this* block, overriding the cue's colour.
+    ///
+    /// `None` means "follow the cue", which is what every existing block did
+    /// before colours became per-appearance. The same cue dropped twice can then be
+    /// green once and red once — the reason this lives here rather than on the cue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 impl CueInstance {
@@ -70,6 +77,15 @@ impl CueInstance {
             enabled: cue.default_enabled,
             protocol: cue.default_protocol,
             hidden: false,
+            color: None,
+        }
+    }
+
+    /// The colour to draw: this block's own, else the cue's.
+    pub fn color_or<'a>(&'a self, cue: &'a Cue) -> &'a str {
+        match self.color.as_deref() {
+            Some(c) if !c.is_empty() => c,
+            _ => &cue.color,
         }
     }
 
@@ -222,5 +238,37 @@ mod tests {
         c.default_duration_frames = 0;
         let i = CueInstance::from_cue("i1", &c, 0, "v1");
         assert_eq!(i.duration_frames, 1);
+    }
+
+    fn plain_cue() -> Cue { Cue::new("q1", "Cue 1") }
+
+    #[test]
+    fn a_new_instance_follows_the_cue_colour() {
+        let c = plain_cue();
+        let i = CueInstance::from_cue("i1", &c, 0, "v1");
+        assert_eq!(i.color, None, "no override by default");
+        assert_eq!(i.color_or(&c), c.color.as_str());
+    }
+
+    #[test]
+    fn an_override_wins_over_the_cue_colour() {
+        let c = plain_cue();
+        let mut i = CueInstance::from_cue("i1", &c, 0, "v1");
+        i.color = Some("#ff0000".into());
+        assert_eq!(i.color_or(&c), "#ff0000");
+        // An empty string is treated as no override, so a cleared field falls back.
+        i.color = Some(String::new());
+        assert_eq!(i.color_or(&c), c.color.as_str());
+    }
+
+    #[test]
+    fn two_appearances_of_one_cue_can_differ_in_colour() {
+        let c = plain_cue();
+        let mut a = CueInstance::from_cue("a", &c, 0, "v1");
+        let mut b = CueInstance::from_cue("b", &c, 60, "v2");
+        a.color = Some("#ff0000".into());
+        b.color = Some("#0000ff".into());
+        assert_ne!(a.color_or(&c), b.color_or(&c));
+        assert_eq!(c.color, "#46f0b0", "the cue itself is untouched");
     }
 }

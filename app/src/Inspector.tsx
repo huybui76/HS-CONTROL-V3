@@ -4,6 +4,7 @@ import {
 } from './api';
 import { frameLabel as tc, parseTimeText } from './uiFormat';
 import { PALETTE_70, normaliseHex } from './cuePalette';
+import { describeOscTarget } from './oscTarget';
 
 export const parseTc = parseTimeText;
 export { PALETTE_70, normaliseHex };
@@ -21,7 +22,7 @@ export { PALETTE_70, normaliseHex };
  *   instance  one appearance is selected: everything above plus its own start,
  *             length, hide flag and delete.
  */
-export type InspectorMode = 'none' | 'cue' | 'instance';
+export type InspectorMode = 'none' | 'cue' | 'instance' | 'multi';
 
 interface Props {
   mode: InspectorMode;
@@ -33,11 +34,15 @@ interface Props {
   outputs: OscOutputInfo[];
   /** The switches of the song being edited, and a way to set them. */
   song: { id: string; oscInEnabled: boolean; autoTrigger: boolean } | null;
+  /** Blocks in the current multi-selection, for the colour row. */
+  multi?: { ids: string[]; color: string | null };
+  /** Recolour every block in `multi` (null clears the override). */
+  onMultiColor?: (color: string | null) => void;
   onChanged: () => void;
 }
 
 export default function Inspector({
-  mode, cue, instance, count, outputs, song, onChanged,
+  mode, cue, instance, count, outputs, song, multi, onMultiColor, onChanged,
 }: Props) {
   const [err, setErr] = useState('');
   const [name, setName] = useState('');
@@ -47,6 +52,8 @@ export default function Inspector({
   const [warnPop, setWarnPop] = useState(false);
   const [argsOpen, setArgsOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  /** Address auto-save feedback: typing is enough, no Enter and no blur needed. */
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const outWrap = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => { setCollapsed(localStorage.getItem('insp.collapsed') === '1'); }, []);
@@ -57,7 +64,7 @@ export default function Inspector({
   useEffect(() => {
     if (cue) { setName(cue.name); setAddr(cue.osc_address); setHex(normaliseHex(cue.color) ?? '#46f0b0'); }
   }, [cue?.id, cue?.name, cue?.osc_address, cue?.color]);
-  useEffect(() => { setErr(''); setOutPop(false); setWarnPop(false); }, [cue?.id, instance?.id]);
+  useEffect(() => { setErr(''); setOutPop(false); setWarnPop(false); setSaveState('idle'); }, [cue?.id, instance?.id]);
 
   // Click-away for both popovers. They are small and only ever one is open.
   useEffect(() => {
@@ -71,9 +78,9 @@ export default function Inspector({
   }, [outPop, warnPop]);
 
   const write = async (fn: () => Promise<unknown>) => {
-    if (!api.isTauri) return;
-    try { await fn(); setErr(''); onChanged(); }
-    catch (e) { setErr(String(e)); }
+    if (!api.isTauri) return false;
+    try { await fn(); setErr(''); onChanged(); return true; }
+    catch (e) { setErr(String(e)); return false; }
   };
 
   /**
@@ -92,6 +99,24 @@ export default function Inspector({
     if (mode === 'instance' && instance) return api.setInstanceField(instance.id, field, value);
     if (cue) return api.setCueField(cue.id, field, value);
   });
+
+  /**
+   * The address saves itself.
+   *
+   * Waiting for Enter or blur lost edits: the operator typed an address, pressed
+   * a transport button, and the field was never committed. A short debounce keeps
+   * typing cheap while making "type it and move on" enough.
+   */
+  useEffect(() => {
+    if (!cue || addr === cue.osc_address) return;
+    setSaveState('saving');
+    const t = setTimeout(() => {
+      void setShared('osc_address', addr).then((ok) => setSaveState(ok ? 'saved' : 'idle'));
+    }, 450);
+    return () => clearTimeout(t);
+  }, [addr, cue?.id, cue?.osc_address]);
+
+  const target = useMemo(() => describeOscTarget(addr), [addr]);
 
   const args: OscArgValue[] = (mode === 'instance' ? instance?.args : cue?.args) ?? [];
   const setArgs = (next: OscArgValue[]) => setOwn('args', next);
@@ -150,6 +175,61 @@ export default function Inspector({
   const durFrame = instance?.duration_frames ?? cue?.duration_frames ?? 0;
   const track = instance?.track ?? '';
   const curMode = mode === 'instance' ? (instance?.mode ?? cue?.mode ?? 'trigger') : (cue?.mode ?? 'trigger');
+
+  // ---- several blocks selected: recolour the group ------------------------
+  //
+  // A multi-selection has no single cue, so the cue rows would be a lie. Only the
+  // colour is shared across blocks that may come from different cues.
+  if (mode === 'multi' && multi && multi.ids.length > 0) {
+    const ids = multi.ids;
+    return (
+      <section className="cueinsp" data-testid="inspector" data-mode="multi">
+        <div className="cueinsp-head">
+          <span className="cueinsp-vbar" />
+          <h3>THUỘC TÍNH CUE <span className="mode-badge" data-testid="insp-mode">CỤM</span></h3>
+          <span className="cueinsp-ctx" data-testid="insp-note">
+            {ids.length} block đang chọn
+          </span>
+          <span className="spacer" />
+          <button className="cueinsp-ghost" data-testid="insp-collapse"
+                  onClick={() => setCollapsed((v) => !v)}>
+            {collapsed ? '▾ mở' : '▴ thu gọn'}
+          </button>
+        </div>
+
+        {!collapsed && (
+          <div className="cueinsp-rows">
+            <div className="cueinsp-row">
+              <span className="cueinsp-lbl">Màu cụm</span>
+              <span className="cueinsp-swatches" data-testid="multi-color-palette">
+                {PALETTE_70.map((c) => (
+                  <button key={c} type="button" title={c}
+                          className={multi.color && normaliseHex(multi.color) === c ? 'on' : ''}
+                          style={{ background: c }}
+                          data-testid={`multi-color-${c}`}
+                          onClick={() => onMultiColor?.(c)} />
+                ))}
+              </span>
+              <input className="cueinsp-hex" data-testid="multi-color-hex"
+                     value={multi.color ?? ''} placeholder="— nhiều màu —" spellCheck={false}
+                     onChange={(e) => {
+                       const n = normaliseHex(e.target.value);
+                       if (n) onMultiColor?.(n);
+                     }} />
+              <button type="button" className="cueinsp-ghost" data-testid="multi-color-reset"
+                      title="Bỏ màu riêng, quay về màu của cue"
+                      onClick={() => onMultiColor?.(null)}>
+                theo cue
+              </button>
+              <span className="cueinsp-note" data-testid="multi-color-note">
+                chỉ {ids.length} block này
+              </span>
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  }
 
   // ---- nothing selected: one header row, by design ------------------------
   if (!cue) {
@@ -232,8 +312,18 @@ export default function Inspector({
               <input data-testid="cue-address" value={addr} spellCheck={false}
                      placeholder="/composition/layers/1/clips/1/connect"
                      onChange={(e) => setAddr(e.target.value)}
-                     onBlur={() => setShared('osc_address', addr)}
+                     onBlur={() => {
+                       // Immediate commit on leaving the field; the debounce above
+                       // already saved it in almost every case.
+                       if (cue && addr !== cue.osc_address) {
+                         setSaveState('saving');
+                         void setShared('osc_address', addr).then((ok) => setSaveState(ok ? 'saved' : 'idle'));
+                       }
+                     }}
                      onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
+              <span className={`cueinsp-save ${saveState}`} data-testid="cue-address-save">
+                {saveState === 'saving' ? 'đang lưu…' : saveState === 'saved' ? '✓ đã lưu' : ''}
+              </span>
             </div>
             <div className="cueinsp-seg" data-testid="cue-mode">
               {(['trigger', 'hold', 'float'] as const).map((m) => (
@@ -247,6 +337,23 @@ export default function Inspector({
                 </button>
               ))}
             </div>
+          </div>
+
+          {/* Row 2b — what the address points at, derived (never stored) */}
+          <div className="cueinsp-row cueinsp-derived" data-testid="cue-clip-position">
+            <span className="cueinsp-lbl">Vị trí clip</span>
+            {target.chips.length > 0 ? (
+              <>
+                <span className="cueinsp-chips">
+                  {target.chips.map((c) => <i key={c}>{c}</i>)}
+                </span>
+                <span className="cueinsp-dtext">= {target.full}</span>
+              </>
+            ) : (
+              <span className="cueinsp-dtext muted">
+                {addr.trim() ? 'chưa nhận dạng được địa chỉ' : '—'}
+              </span>
+            )}
           </div>
 
           {/* Row 3 — colour, SMPTE, hide */}
