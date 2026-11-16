@@ -56,6 +56,12 @@ export interface MediaItem {
 
 export interface AudioDiag {
   peak: number; blocks: number; stale: number;
+  /** Blocks the audio callback replaced with silence because the mixer was locked. */
+  lock_misses?: number;
+  /** Longest wait the callback ever had for the mixer lock, in ms. */
+  lock_wait_ms?: number;
+  /** How long the last edit held the mixer lock, in ms. */
+  sync_ms?: number;
   voices: number; resyncs: number; device: string;
   /** Timeline voices whose window covers the show position right now. */
   active?: number;
@@ -302,8 +308,12 @@ export const api = {
   /** Set a numeric field on an audio clip (source in/out). */
   setAudioField: (id: string, field: string, value: number) =>
     call<void>('set_audio_field', { id, field, value }),
-  trimAny: (id: string, edge: 'left' | 'right', frame: number) =>
-    call<void>('trim_any', { id, edge, frame }),
+  /**
+   * Trim one edge. During a drag pass `commit: false` for intermediate frames and
+   * a final `commit: true` on release, so the whole drag is one undo step.
+   */
+  trimAny: (id: string, edge: 'left' | 'right', frame: number, commit = true) =>
+    call<void>('trim_any', { id, edge, frame, commit }),
   /** Cut a block at `frame`, keeping only what is before it. */
   cutAfter: (id: string, frame: number) => call<void>('cut_after', { id, frame }),
   clipsDuplicate: (ids: string[]) => call<string[]>('clips_duplicate', { ids }),

@@ -98,6 +98,12 @@ pub struct Inner {
     /// Shared mixer the device callback pulls from. Kept here so clips can be
     /// added at any time without tearing down the audio stream.
     pub mixer_handle: showcore::audio::bridge::SharedMixer,
+    /// Song currently published to the mixer. The tick thread used to republish it
+    /// every 2 ms, taking the mixer lock 500 times a second for a value that almost
+    /// never changed — a steady source of contention with the audio callback.
+    pub audible_published: Option<Option<String>>,
+    /// Wall time the last `sync_timeline_audio` held the mixer lock, in µs.
+    pub last_sync_us: f64,
 }
 
 impl AppState {
@@ -126,16 +132,35 @@ impl Inner {
         let media: std::collections::HashMap<String, showcore::model::MediaRef> =
             self.project.media.iter().map(|m| (m.id.clone(), m.clone())).collect();
         let pkg = self.package.clone();
-        let mut mixer = self.mixer_handle.inner_mut();
-        showcore::audio::schedule::reconcile(&mut mixer, &windows, |w| {
-            let media = media.get(&w.media_id)?;
-            let pkg = pkg.as_ref()?;
-            let real = showcore::media::resolve(pkg, media)?;
-            match showcore::audio::decode::FileSource::open(&real) {
-                Ok(src) => Some(Box::new(src) as Box<dyn showcore::audio::AudioSource>),
-                Err(_) => None,
-            }
-        });
+        // Plan under the lock (cheap, read-only), then open decoders OUTSIDE it.
+        //
+        // Opening a file allocates, primes a compressed stream and touches the
+        // filesystem: doing that while holding the mixer lock is exactly what made
+        // the audio callback drop blocks during an edit. The audio thread only
+        // waits for the tiny apply below.
+        let plan = {
+            let mixer = self.mixer_handle.inner_mut();
+            showcore::audio::schedule::plan(&mixer, &windows)
+        };
+        let sources: Vec<Option<Box<dyn showcore::audio::AudioSource>>> = plan
+            .additions
+            .iter()
+            .map(|w| {
+                let media = media.get(&w.media_id)?;
+                let pkg = pkg.as_ref()?;
+                let real = showcore::media::resolve(pkg, media)?;
+                match showcore::audio::decode::FileSource::open(&real) {
+                    Ok(src) => Some(Box::new(src) as Box<dyn showcore::audio::AudioSource>),
+                    Err(_) => None,
+                }
+            })
+            .collect();
+        let lock_start = std::time::Instant::now();
+        {
+            let mut mixer = self.mixer_handle.inner_mut();
+            showcore::audio::schedule::apply(&mut mixer, &plan, sources);
+        }
+        self.last_sync_us = lock_start.elapsed().as_secs_f64() * 1e6;
     }
 
     /// Silence timeline audio and invalidate every voice position.
@@ -166,11 +191,14 @@ impl Inner {
 
     /// Point the mixer at the song that is allowed to sound, right now.
     ///
-    /// The tick thread also does this every 2 ms; doing it in the transport
-    /// command closes the window between a Pause and the next tick.
+    /// Both the tick thread and the transport commands call this, so it publishes
+    /// only when the value actually changed: taking the mixer lock every 2 ms for
+    /// an unchanged song was competing with the audio callback for no reason.
     fn set_audible_now(&mut self) {
         let audible = self.engine.audible_song();
-        self.mixer_handle.inner_mut().set_audible_song(audible);
+        if self.audible_published.as_ref() == Some(&audible) { return; }
+        self.mixer_handle.inner_mut().set_audible_song(audible.clone());
+        self.audible_published = Some(audible);
     }
 }
 
@@ -257,8 +285,12 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     // re-rendering the frozen block (sound with a stopped clock).
                     // Paused and stopped both mean "no timeline audio", while the
                     // library preview keeps its own lifecycle.
+                    // Only when it changed: see `set_audible_now`.
                     let audible = g.engine.audible_song();
-                    g.mixer_handle.inner_mut().set_audible_song(audible);
+                    if g.audible_published.as_ref() != Some(&audible) {
+                        g.mixer_handle.inner_mut().set_audible_song(audible.clone());
+                        g.audible_published = Some(audible);
+                    }
 
                     if g.engine.clock().state() == showcore::TransportState::Playing {
                         let _ = g.engine.tick(&mut sink);
@@ -304,23 +336,55 @@ fn touch(g: &mut Inner) {
     g.dirty = true;
 }
 
+/// Apply a document change, optionally keeping the current gesture open.
+///
+/// A drag sends one command per animation frame. Without this, every frame pushed
+/// its own undo entry, so Ctrl+Z after a trim rewound one pixel at a time. With
+/// `commit: false` the first call captures the pre-gesture snapshot and later
+/// calls reuse it; the final call (`commit: true`) closes the gesture as one undo.
+fn edit_gesture<F>(g: &mut Inner, commit: bool, f: F) -> Result<(), String>
+where
+    F: FnOnce(&mut Project) -> Result<(), String>,
+{
+    if commit {
+        // Closing call: keep the snapshot the first drag frame captured, so the
+        // whole gesture becomes one undo entry.
+        let before = g.project.clone();
+        g.history.begin_edit(&before);
+    } else if !g.history.has_pending() {
+        let before = g.project.clone();
+        g.history.begin_edit(&before);
+    }
+    f(&mut g.project)?;
+    g.dirty = true;
+    g.revision = g.revision.wrapping_add(1);
+    let snapshot = g.project.clone();
+    g.engine.replace_project(snapshot);
+    // Clips are the document's description of what should sound. Reconcile
+    // here, once, so every mutation path (move, trim, paste, undo, …) reaches
+    // the mixer without each command having to remember.
+    g.sync_timeline_audio();
+    if commit {
+        g.history.commit(&g.project);
+    }
+    Ok(())
+}
+
 fn edit<F>(g: &mut Inner, f: F) -> Result<(), String>
 where
     F: FnOnce(&mut Project) -> Result<(), String>,
 {
+    // An ordinary edit is its own gesture: it must never inherit a snapshot left
+    // open by a drag that failed to send its closing command.
     let before = g.project.clone();
-    g.history.begin_edit(&before);
+    g.history.begin_new_edit(&before);
     f(&mut g.project)?;
-    if g.history.commit(&g.project) {
-        g.dirty = true;
-        g.revision = g.revision.wrapping_add(1);
-        let snapshot = g.project.clone();
-        g.engine.replace_project(snapshot);
-        // Clips are the document's description of what should sound. Reconcile
-        // here, once, so every mutation path (move, trim, paste, undo, …) reaches
-        // the mixer without each command having to remember.
-        g.sync_timeline_audio();
-    }
+    g.dirty = true;
+    g.revision = g.revision.wrapping_add(1);
+    let snapshot = g.project.clone();
+    g.engine.replace_project(snapshot);
+    g.sync_timeline_audio();
+    g.history.commit(&g.project);
     Ok(())
 }
 
@@ -1442,6 +1506,9 @@ fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::V
     g.mixer_handle.inner_mut().take_voices();
     g.mixer_handle.inner_mut().clear_preview();
     g.mixer_handle.inner_mut().set_audible_song(None);
+    // Direct mixer writes bypass the change cache; forget it so the next publish
+    // is not skipped as a no-op.
+    g.audible_published = None;
     g.project = l.project;
     g.package = Some(std::path::PathBuf::from(&path));
     g.history.clear();
@@ -1597,14 +1664,17 @@ fn trim_clip(st: State<AppState>, id: String, edge: String, frame: u64) -> Resul
 /// trimmed in the document; audio clips go through `edit::trim_clip`, which also
 /// moves the source in/out point.
 #[tauri::command]
-fn trim_any(st: State<AppState>, id: String, edge: String, frame: u64) -> Result<(), String> {
+fn trim_any(
+    st: State<AppState>, id: String, edge: String, frame: u64, commit: Option<bool>,
+) -> Result<(), String> {
     let mut g = st.lock();
+    let commit = commit.unwrap_or(true);
     let e = if edge == "left" { showcore::edit::Edge::Left } else { showcore::edit::Edge::Right };
     let fps = g.project.rate.as_f64();
 
     if g.project.instances.contains_key(&id) {
         if !g.project.can_edit_instance(&id) { return Err("lane is locked".into()); }
-        edit(&mut g, |p| {
+        edit_gesture(&mut g, commit, |p| {
             let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
             let old_end = inst.start_frame.saturating_add(inst.duration_frames);
             if e == showcore::edit::Edge::Left {
@@ -1628,7 +1698,7 @@ fn trim_any(st: State<AppState>, id: String, edge: String, frame: u64) -> Result
         }
         let res = showcore::edit::trim_clip(&g.project, &id, e, frame, fps)
             .map_err(|err| err.to_string())?;
-        edit(&mut g, |p| {
+        edit_gesture(&mut g, commit, |p| {
             let song = res.clip.folder_id.clone().unwrap_or_else(|| p.active_folder_id.clone());
             if let Some(other) = p.audio_collides_in(
                 &song, &res.clip.track, res.clip.start_frame, res.clip.duration_frames, Some(&id)) {
@@ -2053,6 +2123,9 @@ fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
     g.mixer_handle.inner_mut().take_voices();
     g.mixer_handle.inner_mut().clear_preview();
     g.mixer_handle.inner_mut().set_audible_song(None);
+    // Direct mixer writes bypass the change cache; forget it so the next publish
+    // is not skipped as a no-op.
+    g.audible_published = None;
     g.package = None;
     g.dirty = false;
     g.history.clear();
@@ -2124,15 +2197,16 @@ fn delete_project_file(st: State<AppState>) -> Result<String, String> {
 /// Set the music bus trim, in dB. The mixer clamps to [-60, +6].
 #[tauri::command]
 fn set_master_db(st: State<AppState>, db: f32) -> f32 {
-    let g = st.lock();
-    let mut mixer = g.mixer_handle.inner_mut();
-    mixer.set_master_db(db);
-    mixer.master_db()
+    // Atomic cell: dragging the slider must never contend with the audio thread.
+    let handle = { st.lock().mixer_handle.clone() };
+    handle.set_master_db_now(db);
+    handle.master_db_now()
 }
 
 #[tauri::command]
 fn get_master_db(st: State<AppState>) -> f32 {
-    st.lock().mixer_handle.inner_mut().master_db()
+    let handle = { st.lock().mixer_handle.clone() };
+    handle.master_db_now()
 }
 
 /// Save (when needed) and quit.
@@ -2177,6 +2251,9 @@ fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
     g.mixer_handle.inner_mut().take_voices();
     g.mixer_handle.inner_mut().clear_preview();
     g.mixer_handle.inner_mut().set_audible_song(None);
+    // Direct mixer writes bypass the change cache; forget it so the next publish
+    // is not skipped as a no-op.
+    g.audible_published = None;
     g.project = l.project;
     // The opened file becomes the document. Without this the app still believed it
     // had no file, so "Lưu" fell through to the "choose a name" branch and asked to
@@ -2579,6 +2656,12 @@ fn audio_level(st: State<AppState>) -> serde_json::Value {
     let peak = g.audio_bridge.as_ref().map(|b| b.peak()).unwrap_or(0.0);
     let blocks = g.audio_bridge.as_ref().map(|b| b.blocks()).unwrap_or(0);
     let stale = g.audio_bridge.as_ref().map(|b| b.stale_renders()).unwrap_or(0);
+    // Read the counters the callback republishes: polling this every 100 ms used to
+    // take the mixer lock four times, and each acquisition that overlapped a
+    // callback produced a silent block.
+    let (voices, active, preview_voices) = g.mixer_handle.counts_now();
+    let resyncs = g.mixer_handle.resyncs_now();
+    let misses = g.mixer_handle.try_lock_misses();
     serde_json::json!({
         "peak": peak,
         "blocks": blocks,
@@ -2586,12 +2669,19 @@ fn audio_level(st: State<AppState>) -> serde_json::Value {
         // Show audio and preview are counted separately: a file being auditioned
         // in the library is not part of the timeline, and mixing the two numbers
         // made the voice count jump during a soundcheck.
-        "voices": g.mixer_handle.timeline_voice_count(),
+        "voices": voices,
         // Voices whose window covers the show position right now. This is the
         // observable that proves a moved clip stopped sounding.
-        "active": g.mixer_handle.stats().active_voices,
-        "preview_voices": g.mixer_handle.preview_count(),
-        "resyncs": g.mixer_handle.stats().resyncs,
+        "active": active,
+        "preview_voices": preview_voices,
+        "resyncs": resyncs,
+        // Blocks the audio callback had to replace with silence because the mixer
+        // was locked. This is the number that must stay at 0 during an edit.
+        "lock_misses": misses,
+        // Longest wait the callback ever had for the mixer, and how long the last
+        // edit held it. Both are the numbers to watch while dragging a trim.
+        "lock_wait_ms": g.mixer_handle.lock_wait_max_nanos.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+        "sync_ms": g.last_sync_us / 1000.0,
         "device": g.engine.audio_backend_info().map(|i| i.name).unwrap_or_default(),
     })
 }
@@ -2966,7 +3056,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30) }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0 }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {

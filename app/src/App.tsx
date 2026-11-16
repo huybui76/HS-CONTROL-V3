@@ -42,6 +42,7 @@ export default function App() {
   useEffect(() => { localStorage.setItem('hs.rowHeight', String(rowHeight)); }, [rowHeight]);
   /** Music bus trim as a percentage of unity; the core stores dB. */
   const [masterPct, setMasterPct] = useState(100);
+  const masterRaf = useRef<number | null>(null);
   /** Armed timeline tool, shared by the toolbar and the timeline itself. */
   const [tool, setTool] = useState<'select' | 'cut'>('select');
   const { widths: sidebar, beginResize, reset: resetSidebar } = useSidebarWidths();
@@ -192,12 +193,24 @@ export default function App() {
    * take effect while the show runs, and it is not part of the document, so it must
    * not create an undo step.
    */
+  /** Slider value painted immediately; the command is coalesced to one a frame. */
+  const masterSend = useRef<number | null>(null);
   const setMasterPctPct = (pct: number) => {
     const clamped = Math.max(0, Math.min(110, Math.round(pct)));
     setMasterPct(clamped);
     if (!api.isTauri) return;
-    const db = clamped === 0 ? -60 : 20 * Math.log10(clamped / 100);
-    void api.setMasterDb(db).catch(() => { /* the mixer clamps */ });
+    masterSend.current = clamped;
+    if (masterSend.current !== null && masterRaf.current !== null) return;
+    // One command per animation frame. The mixer cell is atomic now, but flooding
+    // it with a command per pointermove still starved the IPC thread.
+    masterRaf.current = window.requestAnimationFrame(() => {
+      masterRaf.current = null;
+      const v = masterSend.current;
+      masterSend.current = null;
+      if (v === null) return;
+      const db = v === 0 ? -60 : 20 * Math.log10(v / 100);
+      void api.setMasterDb(db).catch(() => { /* the mixer clamps */ });
+    });
   };
 
   const play = () => act(async () => {
@@ -812,18 +825,22 @@ export default function App() {
               pxPerFrame={pxPerFrame}
               onPxPerFrame={setPxPerFrame}
               rowHeight={rowHeight}
-              onTrim={async (id, edge, frame) => {
+              onTrim={async (id, edge, frame, commit = true) => {
                 if (!api.isTauri) return;
                 try {
-                  await api.trimAny(id, edge, frame);
-                  await refreshCues();
+                  await api.trimAny(id, edge, frame, commit);
+                  // Intermediate frames come from the 33 ms revision poll; only the
+                  // closing command needs a fetch, and only the closing command
+                  // should reach the undo stack (the backend decides that with the
+                  // same `commit` flag).
+                  if (commit) await refreshCues();
                 } catch (e2) { setStatus(`trim failed: ${e2}`); }
               }}
-              onTrimCue={async (id, edge, frame) => {
+              onTrimCue={async (id, edge, frame, commit = true) => {
                 if (!api.isTauri) return;
                 try {
-                  await api.trimAny(id, edge, frame);
-                  await refreshCues();
+                  await api.trimAny(id, edge, frame, commit);
+                  if (commit) await refreshCues();
                 } catch (e2) { setStatus(`trim failed: ${e2}`); }
               }}
               tool={tool}
@@ -880,6 +897,7 @@ export default function App() {
                 .catch((e) => setStatus(`không sửa được: ${e}`));
             }}
             instance={inspected.kind === 'instance' ? inspected.instance : null}
+            fps={fps}
             mode={inspected.kind}
             multi={inspected.kind === 'multi' ? { ids: inspected.ids, color: inspected.color } : undefined}
             onMultiColor={(c) => {

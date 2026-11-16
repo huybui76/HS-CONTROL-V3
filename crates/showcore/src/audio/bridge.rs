@@ -7,7 +7,7 @@
 //!
 //! Invariant: the callback never *writes* the clock. Audio follows, it never leads.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::mixer::Mixer;
@@ -211,25 +211,77 @@ impl<M: MixerHandle> AudioSink for BridgeSink<M> {
 #[derive(Clone)]
 pub struct SharedMixer {
     inner: Arc<std::sync::Mutex<Mixer>>,
+    /// Master trim cell, reachable without the mixer lock.
+    master_db: Arc<AtomicU32>,
+    /// Callbacks that found the mixer locked and had to output silence.
+    pub try_lock_misses: Arc<AtomicU64>,
+    /// Longest wait the audio callback ever had for the mixer lock, in ns. Only
+    /// meaningful once Phase B removes the lock from the callback; until then the
+    /// callback never waits, it drops the block, and this stays 0.
+    pub lock_wait_max_nanos: Arc<AtomicU64>,
+    /// Mixer state republished by the callback, so meters and diagnostics never
+    /// have to take the lock the audio thread depends on.
+    voices_pub: Arc<AtomicU64>,
+    active_pub: Arc<AtomicU64>,
+    preview_pub: Arc<AtomicU64>,
+    resyncs_pub: Arc<AtomicU64>,
+    clipped_pub: Arc<AtomicU64>,
 }
 
 impl SharedMixer {
     pub fn new(rate: crate::time::Rate) -> Self {
-        SharedMixer { inner: Arc::new(std::sync::Mutex::new(Mixer::new(rate))) }
+        let mixer = Mixer::new(rate);
+        let master_db = mixer.master_db_cell();
+        SharedMixer {
+            inner: Arc::new(std::sync::Mutex::new(mixer)),
+            master_db,
+            try_lock_misses: Arc::new(AtomicU64::new(0)),
+            lock_wait_max_nanos: Arc::new(AtomicU64::new(0)),
+            voices_pub: Arc::new(AtomicU64::new(0)),
+            active_pub: Arc::new(AtomicU64::new(0)),
+            preview_pub: Arc::new(AtomicU64::new(0)),
+            resyncs_pub: Arc::new(AtomicU64::new(0)),
+            clipped_pub: Arc::new(AtomicU64::new(0)),
+        }
     }
     /// Direct access for setup code that runs off the audio thread.
     ///
     /// Never call this from the device callback: it blocks.
     pub fn inner_mut(&self) -> std::sync::MutexGuard<'_, Mixer> { self.inner.lock().unwrap() }
 
+    /// Set the master trim without taking the mixer lock.
+    ///
+    /// The callback reads this cell every block, so dragging the slider in the UI
+    /// can no longer contend with the audio thread at all.
+    pub fn set_master_db_now(&self, db: f32) {
+        super::mixer::store_master_db(&self.master_db, db);
+    }
+    pub fn master_db_now(&self) -> f32 { super::mixer::load_master_db(&self.master_db) }
+
+    /// Voice counts, published by the callback. Lock-free on purpose.
+    pub fn counts_now(&self) -> (usize, usize, usize) {
+        (
+            self.voices_pub.load(Ordering::Relaxed) as usize,
+            self.active_pub.load(Ordering::Relaxed) as usize,
+            self.preview_pub.load(Ordering::Relaxed) as usize,
+        )
+    }
+    pub fn resyncs_now(&self) -> u64 { self.resyncs_pub.load(Ordering::Relaxed) }
+    pub fn clipped_now(&self) -> u64 { self.clipped_pub.load(Ordering::Relaxed) }
+    pub fn try_lock_misses(&self) -> u64 { self.try_lock_misses.load(Ordering::Relaxed) }
+
     pub fn stats(&self) -> crate::audio::mixer::MixStats {
         self.inner.lock().unwrap().stats().clone()
     }
     pub fn voice_count(&self) -> usize { self.inner.lock().unwrap().voice_count() }
     /// Show audio only.
-    pub fn timeline_voice_count(&self) -> usize { self.inner.lock().unwrap().timeline_voice_count() }
+    pub fn timeline_voice_count(&self) -> usize {
+        self.voices_pub.load(Ordering::Relaxed) as usize
+    }
     /// Library preview only.
-    pub fn preview_count(&self) -> usize { self.inner.lock().unwrap().preview_count() }
+    pub fn preview_count(&self) -> usize {
+        self.preview_pub.load(Ordering::Relaxed) as usize
+    }
 }
 
 impl MixerHandle for SharedMixer {
@@ -237,17 +289,38 @@ impl MixerHandle for SharedMixer {
         // `try_lock` keeps the audio callback from ever blocking on the UI.
         // If the lock is contended we output silence for this block and let the
         // mixer's position logic absorb it on the next one.
+        let wait_start = std::time::Instant::now();
         match self.inner.try_lock() {
             Ok(mut m) => {
+                // Time spent acquiring is the honest measure of how much the UI is
+                // standing in the audio thread's way.
+                self.lock_wait_max_nanos
+                    .fetch_max(wait_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 // Record the device rate the first time we see it, so voices added
                 // LATER can prebuild their resampler off the audio thread.
                 if m.device_rate() != Some(sample_rate) {
                     let q = m.quality();
                     m.set_device_rate(sample_rate, q);
                 }
-                m.render_at(show_frame, out, channels, sample_rate)
+                let next = m.render_at(show_frame, out, channels, sample_rate);
+                // Republish the counters the UI polls, so `audio_level` never has
+                // to lock the mixer.
+                let voices = m.timeline_voice_count() as u64;
+                let active = m.stats().active_voices as u64;
+                let preview = m.preview_count() as u64;
+                let resyncs = m.stats().resyncs;
+                let clipped = m.stats().clipped_samples;
+                self.voices_pub.store(voices, Ordering::Relaxed);
+                self.active_pub.store(active, Ordering::Relaxed);
+                self.preview_pub.store(preview, Ordering::Relaxed);
+                self.resyncs_pub.store(resyncs, Ordering::Relaxed);
+                self.clipped_pub.store(clipped, Ordering::Relaxed);
+                next
             }
             Err(_) => {
+                // Counted so the UI can show it: every one of these is a block of
+                // silence, which the operator hears as a click.
+                self.try_lock_misses.fetch_add(1, Ordering::Relaxed);
                 for s in out.iter_mut() { *s = 0.0; }
                 show_frame
             }

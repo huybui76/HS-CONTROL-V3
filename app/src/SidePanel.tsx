@@ -547,7 +547,10 @@ function MonitorTab({
         <div className="meter"><div className="fill" style={{ width: `${Math.min(100, (audio?.level ?? 0) * 100)}%` }} /></div>
         <div className="hint" data-testid="audio-diag">
           {audio?.diag
-            ? `${audio.diag.device || 'no device'} · blocks ${audio.diag.blocks} · active ${audio.diag.active ?? 0}`
+            ? `${audio.diag.device || 'no device'} · blocks ${audio.diag.blocks}`
+              + ` · active ${audio.diag.active ?? 0}`
+              + ` · mất lock ${audio.diag.lock_misses ?? 0}`
+              + ` · giữ lock ${(audio.diag.sync_ms ?? 0).toFixed(2)}ms`
             : 'audio not started'}
         </div>
         <div className="rowbtns">

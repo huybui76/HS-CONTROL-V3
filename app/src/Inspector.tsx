@@ -11,6 +11,52 @@ export const parseTc = parseTimeText;
 export { PALETTE_70, normaliseHex };
 
 /**
+ * A text field that follows the document but never fights the typist.
+ *
+ * The old trim inputs were uncontrolled (`defaultValue`): they rendered once and
+ * kept whatever they were mounted with, so dragging a clip edge changed the
+ * document while the sheet still showed the old seconds. Feeding `value` alone is
+ * the opposite failure — a snapshot arrives every 33 ms and would rewrite the
+ * field mid-keystroke. So: show the document while unfocused, hold a draft while
+ * focused, commit on Enter/blur and discard on Esc.
+ */
+function SyncedInput({
+  value, onCommit, className, testid, disabled, title, spellCheck,
+}: {
+  value: string;
+  onCommit: (raw: string) => void;
+  className?: string;
+  testid?: string;
+  disabled?: boolean;
+  title?: string;
+  spellCheck?: boolean;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const shown = draft ?? value;
+  return (
+    <input className={className} data-testid={testid} disabled={disabled} title={title}
+           spellCheck={spellCheck}
+           value={shown}
+           onChange={(e) => setDraft(e.target.value)}
+           onFocus={(e) => { setDraft(e.target.value); e.target.select(); }}
+           onBlur={() => {
+             if (draft === null) return;
+             const raw = draft;
+             setDraft(null);
+             if (raw !== value) onCommit(raw);
+           }}
+           onKeyDown={(e) => {
+             if (e.key === 'Enter') { (e.target as HTMLInputElement).blur(); }
+             else if (e.key === 'Escape') {
+               // Abandon the draft: show the document again, change nothing.
+               setDraft(null);
+               (e.target as HTMLInputElement).blur();
+             }
+           }} />
+  );
+}
+
+/**
  * Cue / instance editor, a compact band under the timeline.
  *
  * Three states, and the difference between them is what the operator may edit:
@@ -39,6 +85,8 @@ interface Props {
   audio?: AudioClipDto | null;
   /** Write one field of an audio clip (source in/out comes from trim). */
   onAudioField?: (id: string, field: string, value: unknown) => void;
+  /** Project frame rate: length and timecode rows must use the real rate. */
+  fps?: number;
   /** Blocks in the current multi-selection, for the colour row. */
   multi?: { ids: string[]; color: string | null };
   /** Recolour every block in `multi` (null clears the override). */
@@ -47,7 +95,7 @@ interface Props {
 }
 
 export default function Inspector({
-  mode, cue, instance, audio, onAudioField, count, outputs, song, multi, onMultiColor, onChanged,
+  mode, cue, instance, audio, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp,
 }: Props) {
   const [err, setErr] = useState('');
   const [name, setName] = useState('');
@@ -64,7 +112,9 @@ export default function Inspector({
   useEffect(() => { setCollapsed(localStorage.getItem('insp.collapsed') === '1'); }, []);
   useEffect(() => { localStorage.setItem('insp.collapsed', collapsed ? '1' : '0'); }, [collapsed]);
 
-  const fps = 30;
+  // The rate is the document's, not a constant: a 25 fps show was showing
+  // lengths and timecodes computed for 30 fps.
+  const fps = Number.isFinite(fpsProp) && (fpsProp ?? 0) > 0 ? fpsProp! : 30;
 
   useEffect(() => {
     if (cue) { setName(cue.name); setAddr(cue.osc_address); setHex(normaliseHex(cue.color) ?? '#46f0b0'); }
@@ -187,7 +237,7 @@ export default function Inspector({
   // moves. Showing the cue rows for it was the bug: the operator selected the music
   // and the panel still claimed to be a cue.
   if (mode === 'audio' && audio) {
-    const durSecs = audio.duration_frames / 30;
+    const durSecs = audio.duration_frames / Math.max(1, fps);
     const inSecs = audio.source_in_secs ?? 0;
     const outSecs = audio.source_out_secs ?? inSecs + durSecs;
     return (
@@ -212,29 +262,31 @@ export default function Inspector({
             <div className="cueinsp-row">
               <span className="cueinsp-lbl">Thời điểm kích hoạt</span>
               <input className="cueinsp-in" data-testid="audio-start" readOnly
-                     value={tc(audio.start_frame, 30)} />
+                     value={tc(audio.start_frame, fps)} />
               <span className="cueinsp-lbl">Độ dài</span>
               <input className="cueinsp-in" data-testid="audio-duration" readOnly
-                     value={tc(audio.duration_frames, 30)} />
+                     value={tc(audio.duration_frames, fps)} />
             </div>
             <div className="cueinsp-row">
               <span className="cueinsp-lbl">TRIM IN</span>
-              <input className="cueinsp-in" data-testid="audio-trim-in"
-                     defaultValue={inSecs.toFixed(2)}
-                     onBlur={(e) => {
-                       const v = Number.parseFloat(e.target.value);
-                       if (Number.isFinite(v)) onAudioField?.(audio.id, 'source_in_secs', Math.max(0, v));
-                     }} />
+              {/* Driven by the document, so dragging an edge moves these numbers
+                  in the same frame the timeline redraws. */}
+              <SyncedInput className="cueinsp-in" testid="audio-trim-in"
+                           value={inSecs.toFixed(2)}
+                           onCommit={(raw) => {
+                             const v = Number.parseFloat(raw);
+                             if (Number.isFinite(v)) onAudioField?.(audio.id, 'source_in_secs', Math.max(0, v));
+                           }} />
               <span className="cueinsp-lbl">TRIM OUT</span>
-              <input className="cueinsp-in" data-testid="audio-trim-out"
-                     defaultValue={outSecs.toFixed(2)}
-                     onBlur={(e) => {
-                       const v = Number.parseFloat(e.target.value);
-                       if (Number.isFinite(v)) {
-                         // Out must stay after in, or the clip would be zero-length.
-                         if (v > inSecs) onAudioField?.(audio.id, 'source_out_secs', v);
-                       }
-                     }} />
+              <SyncedInput className="cueinsp-in" testid="audio-trim-out"
+                           value={outSecs.toFixed(2)}
+                           onCommit={(raw) => {
+                             const v = Number.parseFloat(raw);
+                             // Out must stay after in, or the clip would be zero-length.
+                             if (Number.isFinite(v) && v > inSecs) {
+                               onAudioField?.(audio.id, 'source_out_secs', v);
+                             }
+                           }} />
             </div>
             <div className="cueinsp-row">
               <span className="cueinsp-lbl">Nguồn</span>
@@ -348,29 +400,27 @@ export default function Inspector({
             </div>
             <div className="cueinsp-field cueinsp-grow-time">
               <span className="cueinsp-lbl">Kích hoạt</span>
-              <input className="cueinsp-tc" data-testid="cue-start"
-                     key={`start-${instance?.id ?? cue.id}-${startFrame}`}
-                     defaultValue={hasInstance ? tc(startFrame, fps) : '--:--:--:--'}
-                     disabled={!hasInstance}
-                     title={hasInstance ? 'Sửa lần xuất hiện đang chọn' : 'Chọn một lần xuất hiện trên timeline'}
-                     onBlur={(e) => {
-                       const v = parseTc(e.target.value, fps);
-                       if (v === null || !hasInstance) return;
-                       void write(() => api.setInstanceField(instance!.id, 'start_frame', v));
-                     }} />
+              <SyncedInput className="cueinsp-tc" testid="cue-start"
+                           value={hasInstance ? tc(startFrame, fps) : '--:--:--:--'}
+                           disabled={!hasInstance}
+                           title={hasInstance ? 'Sửa lần xuất hiện đang chọn' : 'Chọn một lần xuất hiện trên timeline'}
+                           onCommit={(raw) => {
+                             const v = parseTc(raw, fps);
+                             if (v === null || !hasInstance) return;
+                             void write(() => api.setInstanceField(instance!.id, 'start_frame', v));
+                           }} />
             </div>
             <div className="cueinsp-field cueinsp-grow-time">
               <span className="cueinsp-lbl">Độ dài</span>
-              <input className="cueinsp-tc" data-testid="cue-duration"
-                     key={`dur-${instance?.id ?? cue.id}-${durFrame}`}
-                     defaultValue={tc(durFrame, fps)}
-                     onBlur={(e) => {
-                       const v = parseTc(e.target.value, fps);
-                       if (v === null) return;
-                       void write(() => hasInstance
-                         ? api.setInstanceField(instance!.id, 'duration_frames', Math.max(1, v))
-                         : api.setCueField(cue.id, 'duration_frames', Math.max(1, v)));
-                     }} />
+              <SyncedInput className="cueinsp-tc" testid="cue-duration"
+                           value={tc(durFrame, fps)}
+                           onCommit={(raw) => {
+                             const v = parseTc(raw, fps);
+                             if (v === null) return;
+                             void write(() => hasInstance
+                               ? api.setInstanceField(instance!.id, 'duration_frames', Math.max(1, v))
+                               : api.setCueField(cue.id, 'duration_frames', Math.max(1, v)));
+                           }} />
             </div>
           </div>
 
@@ -454,15 +504,14 @@ export default function Inspector({
                    onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
             <div className="cueinsp-field">
               <span className="cueinsp-lbl">SMPTE</span>
-              <input className="cueinsp-tc cueinsp-smpte" data-testid="cue-smpte"
-                     key={`smpte-${cue.id}-${cue.smpte_frame ?? 'none'}`}
-                     defaultValue={cue.smpte_frame == null ? '--:--:--:--' : tc(cue.smpte_frame, fps)}
-                     title="Mốc SMPTE riêng của cue. Để trống để chỉ chạy theo timeline."
-                     onBlur={(e) => {
-                       const raw = e.target.value.trim();
-                       const v = raw === '' || raw.startsWith('--') ? null : parseTc(raw, fps);
-                       void setShared('smpte_frame', v);
-                     }} />
+              <SyncedInput className="cueinsp-tc cueinsp-smpte" testid="cue-smpte"
+                           value={cue.smpte_frame == null ? '--:--:--:--' : tc(cue.smpte_frame, fps)}
+                           title="Mốc SMPTE riêng của cue. Để trống để chỉ chạy theo timeline."
+                           onCommit={(rawText) => {
+                             const raw = rawText.trim();
+                             const v = raw === '' || raw.startsWith('--') ? null : parseTc(raw, fps);
+                             void setShared('smpte_frame', v);
+                           }} />
             </div>
             <div className="cueinsp-actions">
               <button className={`cueinsp-ico ${hidden ? 'on' : ''}`}

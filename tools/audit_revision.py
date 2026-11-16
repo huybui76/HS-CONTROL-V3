@@ -28,7 +28,7 @@ MUTATES = re.compile(
 )
 # edit() bumps the revision AND calls engine.replace_project, so a command routed
 # through it is synced on both counts.
-SYNCED = ('edit(&mut g', 'revision', 'touch(&mut g)')
+SYNCED = ('edit(&mut g', 'edit_gesture(&mut g', 'revision', 'touch(&mut g)')
 
 # The engine holds a copy of the project for scheduling. A command that changes
 # cues/rate must refresh it, or the scheduler keeps firing the old document.
@@ -40,10 +40,16 @@ NEEDS_ENGINE = re.compile(
 # `edit()` only counts as engine-synced if its own body actually calls
 # replace_project. Checking for the call site alone let a broken edit() pass.
 _edit_body = re.search(r'fn edit<F>\(.*?\n\}', s, re.S)
-EDIT_SYNCS_ENGINE = bool(_edit_body and 'engine.replace_project' in _edit_body.group(0))
+# A drag closes with `edit_gesture(.., true, ..)`, which shares the same
+# replace_project + revision body; the audit must accept either entry point.
+_gesture_body = re.search(r'fn edit_gesture<F>\(.*?\n\}', s, re.S)
+EDIT_SYNCS_ENGINE = bool(
+    (_edit_body and 'engine.replace_project' in _edit_body.group(0))
+    or (_gesture_body and 'engine.replace_project' in _gesture_body.group(0))
+)
 ENGINE_SYNCED = ('engine.replace_project', 'engine.set_rate')
 if EDIT_SYNCS_ENGINE:
-    ENGINE_SYNCED = ENGINE_SYNCED + ('edit(&mut g',)
+    ENGINE_SYNCED = ENGINE_SYNCED + ('edit(&mut g', 'edit_gesture(&mut g')
 
 bad = []
 bad_engine = []

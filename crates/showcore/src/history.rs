@@ -75,6 +75,18 @@ impl History {
         self.last_edit = Some(now);
     }
 
+    /// Start a fresh gesture, discarding any snapshot still pending.
+    ///
+    /// A drag closes its gesture with an explicit commit. If that command never
+    /// arrives (a lost pointer, a refused edit), the pending snapshot would
+    /// otherwise be adopted by the NEXT unrelated edit and merge two gestures into
+    /// one undo step. Ordinary edits therefore start fresh; only the frames of a
+    /// drag reuse the snapshot already pending.
+    pub fn begin_new_edit(&mut self, before: &Project) {
+        self.pending = Some(Snapshot { project: before.clone() });
+        self.last_edit = Some(Instant::now());
+    }
+
     /// Commit the gesture if the project actually changed.
     ///
     /// Returns true when a new undo entry was pushed.

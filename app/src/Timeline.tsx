@@ -90,7 +90,11 @@ interface Props {
   onPxPerFrame?: (v: number) => void;
   /** Controlled lane height in px. */
   rowHeight?: number;
-  onTrim?: (id: string, edge: 'left' | 'right', frame: number) => void;
+  /**
+   * Trim one edge. `commit` is false for intermediate frames of a drag and true
+   * for the last one, so a whole gesture is a single undo entry.
+   */
+  onTrim?: (id: string, edge: 'left' | 'right', frame: number, commit?: boolean) => void;
   onContextAction?: (action: 'copy' | 'paste' | 'cut' | 'duplicate' | 'delete') => void;
   /** Create a cue and place it at the clicked frame and lane. */
   onAddCueAt?: (frame: number, track: string) => void;
@@ -124,7 +128,7 @@ interface Props {
   /** Armed tool, owned by the App layer. */
   tool?: 'select' | 'cut';
   /** Trim a cue appearance from one edge (audio uses `onTrim`). */
-  onTrimCue?: (id: string, edge: 'left' | 'right', frame: number) => void;
+  onTrimCue?: (id: string, edge: 'left' | 'right', frame: number, commit?: boolean) => void;
 }
 
 export default function Timeline({
@@ -185,7 +189,20 @@ export default function Timeline({
     /** True once the pointer actually moved the item. */
     moved: boolean;
   } | null>(null);
-  const trim = useRef<{ id: string; edge: 'left' | 'right' } | null>(null);
+  /**
+   * An in-flight trim. Commands are coalesced to one per animation frame and the
+   * last frame is sent again on release with `commit: true`, which closes the
+   * undo gesture. Sending a command per pointermove (up to 120/s) locked the
+   * mixer often enough that the audio callback dropped blocks — audible clicks.
+   */
+  const trim = useRef<{
+    id: string; edge: 'left' | 'right';
+    /** Newest frame the pointer asked for, not yet sent. */
+    pending: number | null;
+    /** Frame of the last command actually sent, to skip duplicates. */
+    sent: number | null;
+    raf: number | null;
+  } | null>(null);
   const trimIsCue = useRef(false);
   const [menu, setMenu] = useState<{
     x: number; y: number; lane: number; frame: number;
@@ -1037,7 +1054,9 @@ export default function Timeline({
             const isCue = !!inst;
             const trimTrack = inst?.track ?? clips.find((c) => c.id === act.id)?.track;
             if (lockedLane(trimTrack)) return;
-            trim.current = { id: act.id, edge: act.edge };
+            trim.current = {
+              id: act.id, edge: act.edge, pending: null, sent: null, raf: null,
+            };
             trimIsCue.current = isCue;
             (e.target as HTMLElement).setPointerCapture(e.pointerId);
             return;
@@ -1199,9 +1218,18 @@ export default function Timeline({
           }
           const t = trim.current;
           if (t) {
-            const f = twTrimFrame(e.nativeEvent.offsetX, v);
-            if (trimIsCue.current) onTrimCue?.(t.id, t.edge, f);
-            else onTrim?.(t.id, t.edge, f);
+            t.pending = twTrimFrame(e.nativeEvent.offsetX, v);
+            if (t.raf === null) {
+              t.raf = window.requestAnimationFrame(() => {
+                if (!trim.current) return;
+                trim.current.raf = null;
+                const f = trim.current.pending;
+                if (f === null || f === trim.current.sent) return;
+                trim.current.sent = f;
+                if (trimIsCue.current) onTrimCue?.(t.id, t.edge, f, false);
+                else onTrim?.(t.id, t.edge, f, false);
+              });
+            }
             return;
           }
           const d = drag.current;
@@ -1269,6 +1297,19 @@ export default function Timeline({
             setCursor('default');
             return;
           }
+          // Close an in-flight trim: send the final frame and commit the undo
+          // gesture as one entry. Without this the document would end one frame
+          // behind the pointer and the whole drag would stay a no-op for Ctrl+Z.
+          const t = trim.current;
+          if (t) {
+            if (t.raf !== null) { window.cancelAnimationFrame(t.raf); t.raf = null; }
+            const f = t.pending ?? t.sent;
+            if (f !== null) {
+              if (trimIsCue.current) onTrimCue?.(t.id, t.edge, f, true);
+              else onTrim?.(t.id, t.edge, f, true);
+            }
+          }
+          trim.current = null;
           // Commit the final position once more. The model was updated during the
           // drag, but a move can be refused (overlap, locked target) and then the
           // last accepted frame must still be what the document holds.
@@ -1277,7 +1318,29 @@ export default function Timeline({
             if (d.kind === 'audio') onMoveAudio?.(d.id, d.lastFrame, d.lastTrack);
             else onMoveInstance?.(d.id, d.lastFrame, d.lastTrack);
           }
-          drag.current = null; trim.current = null; pan.current = null;
+          drag.current = null; pan.current = null;
+          phDrag.current = false;
+          setCursor('default');
+        }}
+        onPointerCancel={() => {
+          // A cancelled gesture must still close its undo entry, or the next edit
+          // would silently inherit this one's pre-drag snapshot.
+          const t = trim.current;
+          if (t) {
+            if (t.raf !== null) { window.cancelAnimationFrame(t.raf); t.raf = null; }
+            const f = t.pending ?? t.sent;
+            if (f !== null) {
+              if (trimIsCue.current) onTrimCue?.(t.id, t.edge, f, true);
+              else onTrim?.(t.id, t.edge, f, true);
+            }
+          }
+          trim.current = null;
+          drag.current = null;
+          pan.current = null;
+          groupDrag.current = null;
+          marquee.current = null;
+          setGhosts(null);
+          setBand(null);
           phDrag.current = false;
           setCursor('default');
         }}

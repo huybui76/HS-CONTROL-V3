@@ -142,6 +142,22 @@ const MAX_STEP: usize = 4;
 /// Highest channel count the streaming path handles per channel.
 const MAX_CHANNELS: usize = 8;
 
+/// Clamped master trim in dB, as an atomic f32 bit pattern.
+pub fn store_master_db(cell: &std::sync::atomic::AtomicU32, db: f32) {
+    let clamped = if db.is_finite() { db.clamp(-60.0, 6.0) } else { 0.0 };
+    cell.store(clamped.to_bits(), std::sync::atomic::Ordering::Release);
+}
+
+pub fn load_master_db(cell: &std::sync::atomic::AtomicU32) -> f32 {
+    let db = f32::from_bits(cell.load(std::sync::atomic::Ordering::Acquire));
+    // A torn/garbage bit pattern must never poison the bus.
+    if db.is_finite() { db } else { 0.0 }
+}
+
+pub fn master_gain_of(db: f32) -> f32 {
+    if !db.is_finite() || db <= -60.0 { 0.0 } else { 10f32.powf(db / 20.0) }
+}
+
 pub struct Mixer {
     rate: Rate,
     voices: Vec<Voice>,
@@ -163,8 +179,10 @@ pub struct Mixer {
     slice: Vec<f32>,
     /// Current master limiter gain (1.0 = open). Instant attack, smooth release.
     limiter_gain: f32,
-    /// Master output trim in dB; see `set_master_db`. 
-    master_db: f32,
+    /// Master output trim in dB, shared with the audio callback through an
+    /// atomic so moving the slider never blocks the callback on a mutex and never
+    /// produces a silent block.
+    master_db: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// The song allowed to sound. `None` = nothing from the timeline (paused,
     /// stopped, or between songs), which is what stops both bleed and the
     /// "pause keeps playing" bug.
@@ -196,7 +214,7 @@ impl Mixer {
             device_sr: None,
             alloc_avoided: 0,
             limiter_gain: 1.0,
-            master_db: 0.0,
+            master_db: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0f32.to_bits())),
             audible_song: None,
         }
     }
@@ -220,6 +238,9 @@ impl Mixer {
 
     pub fn stats(&self) -> &MixStats { &self.stats }
     pub fn voice_count(&self) -> usize { self.voices.len() }
+    /// Project rate this mixer uses for clip positions. Read by the schedule to
+    /// tell a trim (mapping preserved) from a move (mapping changed).
+    pub fn rate(&self) -> Rate { self.rate }
 
     /// Select resampler quality. Higher taps cost CPU linearly.
     pub fn set_resample_quality(&mut self, q: Quality) { self.resample_quality = q; }
@@ -406,21 +427,25 @@ impl Mixer {
     /// Current limiter gain, for tests and diagnostics.
     pub fn limiter_gain(&self) -> f32 { self.limiter_gain }
 
+    /// Shared cell holding the master trim, so a caller can change it without
+    /// taking the mixer lock.
+    pub fn master_db_cell(&self) -> std::sync::Arc<std::sync::atomic::AtomicU32> {
+        self.master_db.clone()
+    }
+
     /// Master output gain for the show's music bus, in dB.
     ///
     /// Applied to the summed mix before the limiter, because the operator's slider
     /// is about loudness of the output, not the balance between clips. Stored in dB
     /// so the UI reads the same number the operator typed.
     pub fn set_master_db(&mut self, db: f32) {
-        self.master_db = if db.is_finite() { db.clamp(-60.0, 6.0) } else { 0.0 };
+        store_master_db(&self.master_db, db);
     }
 
-    pub fn master_db(&self) -> f32 { self.master_db }
+    pub fn master_db(&self) -> f32 { load_master_db(&self.master_db) }
 
-    /// Linear multiplier for the current master gain (0 at −60 dB, 1 at 0 dB). */
-    pub fn master_gain(&self) -> f32 {
-        if self.master_db <= -60.0 { 0.0 } else { 10f32.powf(self.master_db / 20.0) }
-    }
+    /// Linear multiplier for the current master gain (0 at −60 dB, 1 at 0 dB).
+    pub fn master_gain(&self) -> f32 { master_gain_of(load_master_db(&self.master_db)) }
 
     /// Peak-limit the mixed block.
     ///

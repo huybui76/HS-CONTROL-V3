@@ -73,6 +73,146 @@ pub struct SyncStats {
     pub removed: usize,
 }
 
+/// One existing voice whose window the document has changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceUpdate {
+    pub id: String,
+    pub start_frame: u64,
+    pub duration_frames: u64,
+    pub source_offset: u64,
+    pub folder: Option<String>,
+    /// Shift applied to the voice's rendered position. A trim that keeps the
+    /// source mapping under the playhead must not look like a seek, so the
+    /// position is moved with the start instead of being zeroed.
+    pub rendered_shift: f64,
+    /// True when the mapping from show time to source time changed, so the
+    /// decoder must re-anchor on the next block.
+    pub reseek: bool,
+}
+
+/// Work split out of `reconcile` so callers can open sources outside a lock.
+#[derive(Debug, Default)]
+pub struct SyncPlan {
+    /// Voice positions to remove, by mixer index. Indices, not ids: two voices can
+    /// share an id, and dropping by id would also drop the survivor.
+    pub drop: Vec<usize>,
+    pub updates: Vec<VoiceUpdate>,
+    pub additions: Vec<VoiceWindow>,
+}
+
+/// How many source frames one show frame covers for a voice.
+fn src_per_show(mixer: &Mixer, rate: u32) -> f64 {
+    rate as f64 / mixer.rate().as_f64().max(1.0)
+}
+
+/// Inspect the mixer and decide what has to change. Read-only: safe to call
+/// under a short lock, with decoder opening done after the lock is released.
+pub fn plan(mixer: &Mixer, windows: &[VoiceWindow]) -> SyncPlan {
+    let mut plan = SyncPlan::default();
+    let ids: Vec<&str> = windows.iter().map(|w| w.clip_id.as_str()).collect();
+
+    // Drop voices whose clip is gone, and collapse accidental duplicates of the
+    // same clip so one file cannot be rendered twice.
+    let mut seen: Vec<String> = Vec::with_capacity(ids.len());
+    for (i, v) in mixer.voices().iter().enumerate() {
+        if v.is_preview() { continue; }
+        if !ids.contains(&v.id.as_str()) {
+            plan.drop.push(i);
+            continue;
+        }
+        if seen.iter().any(|s| s == &v.id) {
+            plan.drop.push(i);
+            continue;
+        }
+        seen.push(v.id.clone());
+    }
+
+    for w in windows {
+        let Some(v) = mixer.voices().iter().find(|v| v.id == w.clip_id) else {
+            plan.additions.push(w.clone());
+            continue;
+        };
+        let rate = v.source.format().sample_rate.max(1);
+        let offset = (w.source_in_secs * rate as f64).round() as u64;
+        let changed = v.start_frame != w.start_frame
+            || v.duration_frames != w.duration_frames
+            || v.source_offset != offset
+            || v.folder != w.folder;
+        if !changed { continue; }
+        // Source position (in source frames) at show frame 0 for this clip. When
+        // it is unchanged, the same show instant reads the same source sample, so
+        // trimming an edge must not re-seek the decoder. A left trim moves both
+        // start and source in by the same amount; a right trim moves neither.
+        let k = src_per_show(mixer, rate);
+        let old_ref = v.source_offset as f64 - v.start_frame as f64 * k;
+        let new_ref = offset as f64 - w.start_frame as f64 * k;
+        let reseek = (new_ref - old_ref).abs() > 1.5;
+        // rendered_frames counts from the clip start, so moving the start moves it
+        // by the opposite amount and the drift the mixer sees stays zero.
+        let rendered_shift = if reseek { 0.0 } else { v.start_frame as f64 - w.start_frame as f64 };
+        plan.updates.push(VoiceUpdate {
+            id: w.clip_id.clone(),
+            start_frame: w.start_frame,
+            duration_frames: w.duration_frames,
+            source_offset: offset,
+            folder: w.folder.clone(),
+            rendered_shift,
+            reseek,
+        });
+    }
+    plan
+}
+
+/// Apply a plan. Sources must be in `plan.additions` order; `None` skips one.
+pub fn apply(
+    mixer: &mut Mixer, plan: &SyncPlan, sources: Vec<Option<Box<dyn AudioSource>>>,
+) -> SyncStats {
+    let mut stats = SyncStats::default();
+    let before = mixer.voice_count();
+    if !plan.drop.is_empty() {
+        let mut i = 0usize;
+        mixer.voices_mut().retain(|_| {
+            let keep = !plan.drop.contains(&i);
+            i += 1;
+            keep
+        });
+    }
+    stats.removed = before - mixer.voice_count();
+
+    for u in &plan.updates {
+        let Some(v) = mixer.voices_mut().iter_mut().find(|v| v.id == u.id) else { continue };
+        v.start_frame = u.start_frame;
+        v.duration_frames = u.duration_frames;
+        v.source_offset = u.source_offset;
+        v.folder = u.folder.clone();
+        if u.reseek {
+            // The clip no longer maps show time to the same source time (a move,
+            // or a new in point): re-anchor on the next block.
+            v.rendered_frames = 0.0;
+            v.src_cursor = f64::NAN;
+            v.hist_frames = 0;
+            v.stream_pos = 0;
+        } else if !v.src_cursor.is_nan() {
+            // Playing voice with the same mapping: keep the decoder and the
+            // resampler history, only move the rendered position with the start.
+            v.rendered_frames += u.rendered_shift;
+        }
+        stats.updated += 1;
+    }
+
+    for (w, source) in plan.additions.iter().zip(sources) {
+        let Some(source) = source else { continue };
+        let rate = source.format().sample_rate.max(1);
+        let mut v = Voice::new(w.clip_id.clone(), source, w.start_frame);
+        v.duration_frames = w.duration_frames;
+        v.source_offset = (w.source_in_secs * rate as f64).round() as u64;
+        v.folder = w.folder.clone();
+        mixer.add_voice(v);
+        stats.added += 1;
+    }
+    stats
+}
+
 /// Make the mixer's timeline voices match `windows`.
 ///
 /// `open` is only called for a window that has no voice yet, so a plain move
@@ -81,56 +221,10 @@ pub fn reconcile<F>(mixer: &mut Mixer, windows: &[VoiceWindow], mut open: F) -> 
 where
     F: FnMut(&VoiceWindow) -> Option<Box<dyn AudioSource>>,
 {
-    let mut stats = SyncStats::default();
-    let ids: Vec<&str> = windows.iter().map(|w| w.clip_id.as_str()).collect();
-
-    // Drop voices whose clip is gone, and collapse accidental duplicates of the
-    // same clip so one file cannot be rendered twice.
-    let mut seen: Vec<String> = Vec::with_capacity(ids.len());
-    let before = mixer.voice_count();
-    mixer.voices_mut().retain(|v| {
-        if v.is_preview() { return true; }
-        if !ids.contains(&v.id.as_str()) { return false; }
-        if seen.iter().any(|s| s == &v.id) { return false; }
-        seen.push(v.id.clone());
-        true
-    });
-    stats.removed = before - mixer.voice_count();
-
-    for w in windows {
-        let wanted_offset = |rate: u32| (w.source_in_secs * rate as f64).round() as u64;
-        if let Some(v) = mixer.voices_mut().iter_mut().find(|v| v.id == w.clip_id) {
-            let rate = v.source.format().sample_rate.max(1);
-            let offset = wanted_offset(rate);
-            let changed = v.start_frame != w.start_frame
-                || v.duration_frames != w.duration_frames
-                || v.source_offset != offset
-                || v.folder != w.folder;
-            if changed {
-                v.start_frame = w.start_frame;
-                v.duration_frames = w.duration_frames;
-                v.source_offset = offset;
-                v.folder = w.folder.clone();
-                // The next render must re-seek: the clip now occupies a different
-                // window, so whatever was already consumed belongs to the old one.
-                v.rendered_frames = 0.0;
-                v.src_cursor = f64::NAN;
-                v.hist_frames = 0;
-                v.stream_pos = 0;
-                stats.updated += 1;
-            }
-            continue;
-        }
-        let Some(source) = open(w) else { continue };
-        let rate = source.format().sample_rate.max(1);
-        let mut v = Voice::new(w.clip_id.clone(), source, w.start_frame);
-        v.duration_frames = w.duration_frames;
-        v.source_offset = wanted_offset(rate);
-        v.folder = w.folder.clone();
-        mixer.add_voice(v);
-        stats.added += 1;
-    }
-    stats
+    let p = plan(mixer, windows);
+    let sources: Vec<Option<Box<dyn AudioSource>>> =
+        p.additions.iter().map(&mut open).collect();
+    apply(mixer, &p, sources)
 }
 
 #[cfg(test)]
@@ -138,6 +232,8 @@ mod tests {
     use super::*;
     use crate::audio::source::SourceFormat;
     use crate::time::Rate;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A source whose samples encode their own position: sample = pos / n.
     /// Rendering it lets a test read the exact source offset that sounded.
@@ -353,5 +449,132 @@ mod tests {
         let only_a = windows_for_song(&p, &main);
         assert_eq!(only_a.len(), 1);
         assert_eq!(only_a[0].clip_id, a);
+    }
+
+    // ---- trim behaviour ---------------------------------------------------
+    //
+    // A trim must not disturb a clip that is already sounding. Only a change in
+    // the show-time → source-time mapping (a move, or a new in point) requires a
+    // re-seek; trimming the far edge never does.
+
+    /// A source that records how often it was seeked.
+    struct CountingSource {
+        n: u64,
+        pos: u64,
+        seeks: Arc<AtomicUsize>,
+        fmt: SourceFormat,
+    }
+
+    impl AudioSource for CountingSource {
+        fn format(&self) -> SourceFormat { self.fmt }
+        fn frame_count(&self) -> u64 { self.n }
+        fn read(&mut self, out: &mut [f32], frames: usize) -> usize {
+            let mut got = 0;
+            for s in out.iter_mut().take(frames) {
+                if self.pos >= self.n { break; }
+                *s = (self.pos as f32 + 0.5) / self.n as f32;
+                self.pos += 1;
+                got += 1;
+            }
+            got
+        }
+        fn seek(&mut self, frame: u64) -> u64 {
+            self.seeks.fetch_add(1, Ordering::SeqCst);
+            self.pos = frame.min(self.n);
+            self.pos
+        }
+        fn finished(&self) -> bool { self.pos >= self.n }
+    }
+
+    fn counting_mixer(windows: &[VoiceWindow]) -> (Mixer, Arc<AtomicUsize>) {
+        let seeks = Arc::new(AtomicUsize::new(0));
+        let mut m = Mixer::new(Rate::FPS_30);
+        let s2 = seeks.clone();
+        reconcile(&mut m, windows, move |_| {
+            Some(Box::new(CountingSource {
+                n: 100_000, pos: 0, seeks: s2.clone(),
+                fmt: SourceFormat { sample_rate: 30, channels: 1 },
+            }) as Box<dyn AudioSource>)
+        });
+        (m, seeks)
+    }
+
+    #[test]
+    fn trimming_the_right_edge_leaves_the_source_mapping_alone() {
+        let p0 = plan(&mixer_with(&[window("c1", 0, 300, 0.0)]), &[window("c1", 0, 200, 0.0)]);
+        assert_eq!(p0.updates.len(), 1);
+        assert!(!p0.updates[0].reseek, "a shorter clip still reads the same samples");
+        assert_eq!(p0.updates[0].rendered_shift, 0.0);
+    }
+
+    #[test]
+    fn a_left_trim_shifts_start_and_source_together_without_a_reseek() {
+        // 10 s in and 300 frames later: the same show instants map to the same
+        // source frames, so the mapping is unchanged (only its window moved).
+        let p1 = plan(&mixer_with(&[window("c1", 0, 300, 0.0)]), &[window("c1", 300, 300, 10.0)]);
+        assert!(!p1.updates[0].reseek, "a left trim must not force a decoder seek");
+        // rendered position moves with the start so the drift stays zero.
+        assert_eq!(p1.updates[0].rendered_shift, -300.0);
+    }
+
+    #[test]
+    fn a_left_trim_while_playing_does_not_seek() {
+        let (mut m, seeks) = counting_mixer(&[window("c1", 0, 3000, 0.0)]);
+        render_frame(&mut m, 100.0);
+        let calls = seeks.load(Ordering::SeqCst);
+        // Trim 20 frames off the left edge: start and in point move together.
+        reconcile(&mut m, &[window("c1", 20, 2980, 20.0 / 30.0)], |_| {
+            panic!("a trim must not reopen the decoder")
+        });
+        render_frame(&mut m, 101.0);
+        assert_eq!(seeks.load(Ordering::SeqCst), calls, "no seek on a left trim");
+    }
+
+    #[test]
+    fn a_right_trim_while_playing_does_not_seek() {
+        let (mut m, seeks) = counting_mixer(&[window("c1", 0, 3000, 0.0)]);
+        render_frame(&mut m, 100.0);
+        let calls = seeks.load(Ordering::SeqCst);
+        reconcile(&mut m, &[window("c1", 0, 2000, 0.0)], |_| None);
+        render_frame(&mut m, 101.0);
+        assert_eq!(seeks.load(Ordering::SeqCst), calls, "no seek on a right trim");
+    }
+
+    #[test]
+    fn a_left_trim_keeps_the_waveform_aligned_under_the_playhead() {
+        let (mut m, _) = counting_mixer(&[window("c1", 0, 3000, 0.0)]);
+        // Anchor at show 100 so src_cursor is real, not NaN.
+        render_frame(&mut m, 100.0);
+        reconcile(&mut m, &[window("c1", 20, 2980, 20.0 / 30.0)], |_| None);
+        // The next show frame maps to the same source sample as before the trim:
+        // 101 frames into the file.
+        let out = render_frame(&mut m, 101.0);
+        let want = (101.0 + 0.5) / 100_000.0;
+        assert!((out[0] - want).abs() < 1e-5,
+                "the left trim must not slide the audio: got {} want {}", out[0], want);
+    }
+
+    #[test]
+    fn moving_a_clip_while_playing_still_reseeks() {
+        let p2 = plan(&mixer_with(&[window("c1", 0, 300, 0.0)]), &[window("c1", 1200, 300, 0.0)]);
+        assert!(p2.updates[0].reseek, "a move changes the mapping and must re-anchor");
+    }
+
+    #[test]
+    fn a_trim_while_stopped_is_applied_without_any_voice_reset_alarm() {
+        let mut m = mixer_with(&[window("c1", 0, 300, 0.0)]);
+        // Never rendered: src_cursor is NaN, so the shift has nothing to move.
+        let stats = reconcile(&mut m, &[window("c1", 30, 270, 1.0)], |_| None);
+        assert_eq!(stats.updated, 1);
+        assert!(m.voices()[0].src_cursor.is_nan());
+        let out = render_frame(&mut m, 30.0);
+        let want = (30.0 + 0.5) / 100_000.0;
+        assert!((out[0] - want).abs() < 1e-5, "got {}", out[0]);
+    }
+
+    #[test]
+    fn a_move_and_a_trim_in_one_edit_reanchor_once() {
+        let p3 = plan(&mixer_with(&[window("c1", 0, 300, 0.0)]), &[window("c1", 500, 250, 2.0)]);
+        assert!(p3.updates[0].reseek, "a move with a new in point is a new mapping");
     }
 }
