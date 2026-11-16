@@ -10,6 +10,13 @@ export const RULER_H = 26;    // reference ruler band
 export const ROW_H = 25;      // reference lane height
 export const AUDIO_LANE = 3;   // A1 is the fourth lane in the reference order
 export const TRIM_PX = 6;
+/**
+ * Narrowest block that still offers trim handles.
+ *
+ * Below this the two 6 px strips would meet in the middle, so the block becomes
+ * move/select only. 20 px leaves an 8 px body between the strips.
+ */
+export const MIN_TRIM_PX = 20;
 export const MIN_CLIP_FRAMES = 1;
 /** Audio lanes are 60% taller than cue/record lanes, so the waveform reads. */
 export const AUDIO_LANE_FACTOR = 1.6;
@@ -97,6 +104,20 @@ export function playheadHit(x: number, y: number, px: number, totalH: number): b
   return y >= bandTop && Math.abs(x - px) <= PLAYHEAD_GRAB_PX;
 }
 
+/**
+ * The grab strip directly under the timecode cards.
+ *
+ * The operator asked for a strip they can see and aim at, not the whole lower half
+ * of the canvas: a 20px band that starts just below the ruler is both easier to hit
+ * and leaves the rest of the timeline to normal selection.
+ */
+export const PLAYHEAD_HEAD_GRAB_PX = 20;
+
+export function playheadHeadHit(x: number, y: number, px: number): boolean {
+  return y >= RULER_H && y <= RULER_H + PLAYHEAD_HEAD_GRAB_PX
+    && Math.abs(x - px) <= PLAYHEAD_GRAB_PX + 2;
+}
+
 export function audioRect(a: AudioClipGeom, v: View): Rect {
   const x0 = xOf(a.startFrame, v);
   const rh = heightOf(a.lane, v);
@@ -122,6 +143,28 @@ export function hitAudio(x: number, y: number, clips: AudioClipGeom[], v: View):
 }
 
 /**
+ * Which trim handle a pointer grabs on a block `width` pixels wide.
+ *
+ * Only the strip INSIDE the block is a handle. Testing a symmetric band around
+ * the drawn edge promised a trim the press then refused, because a block's hit
+ * box stops at its own edge: the cursor appeared outside the block and dragging
+ * there did nothing.
+ *
+ * At `minPx` or narrower the two strips would meet in the middle, so the block
+ * offers no handles at all: a very short cue can still be selected and moved,
+ * but not trimmed.
+ */
+export function trimEdgeAt(
+  x: number, width: number, trimPx = TRIM_PX, minPx = MIN_TRIM_PX,
+): 'left' | 'right' | null {
+  if (minPx <= 0 || !(width >= minPx)) return null;
+  if (x < 0 || x > width) return null;
+  if (x <= trimPx) return 'left';
+  if (x >= width - trimPx) return 'right';
+  return null;
+}
+
+/**
  * What the pointer would do here, for cursor feedback.
  *
  * The operator must be able to see whether the next gesture moves or trims before
@@ -135,10 +178,14 @@ export function cursorFor(
   const a = hitAudio(x, y, clips, v);
   if (a) {
     const r = audioRect(a, v);
-    if (Math.abs(x - r.x0) <= TRIM_PX || Math.abs(x - r.x1) <= TRIM_PX) return 'ew-resize';
-    return 'grab';
+    return trimEdgeAt(x - r.x0, r.x1 - r.x0) ? 'ew-resize' : 'grab';
   }
-  if (hitCue(x, y, cues, v, laneOfCue)) return 'grab';
+  const c = hitCue(x, y, cues, v, laneOfCue);
+  if (c) {
+    const cx = xOf(c.trigger_frame, v);
+    const cw = Math.max(3, c.duration_frames * v.pxPerFrame);
+    return trimEdgeAt(x - cx, cw) ? 'ew-resize' : 'grab';
+  }
   return 'default';
 }
 
@@ -211,14 +258,14 @@ export type PointerAction =
   | { kind: 'clear' }
   | { kind: 'select'; id: string; additive: boolean }
   | { kind: 'trim'; id: string; edge: 'left' | 'right'; additive: boolean }
-  | { kind: 'move'; id: string; fromFrame: number };
+  | { kind: 'move'; id: string; fromFrame: number; additive: boolean };
 
 /**
  * Decide what a pointer-down means.
  *
- * An edge of an AUDIO clip starts a trim. A cue is an instant event, so its edge
- * never trims — that is the rule the specification states and this function is
- * where it is enforced.
+ * Both audio clips and cue blocks trim from their edges: the operator asked to be
+ * able to grab an edge and change the span quickly. A cue is an instant trigger but
+ * it still occupies a duration on the timeline, so its edge is a legitimate handle.
  */
 export function onPointerDown(
   x: number, y: number,
@@ -230,15 +277,21 @@ export function onPointerDown(
   const a = hitAudio(x, y, clips, v);
   if (a) {
     const r = audioRect(a, v);
-    if (Math.abs(x - r.x0) <= TRIM_PX) return { kind: 'trim', id: a.id, edge: 'left', additive };
-    if (Math.abs(x - r.x1) <= TRIM_PX) return { kind: 'trim', id: a.id, edge: 'right', additive };
+    const edge = trimEdgeAt(x - r.x0, r.x1 - r.x0);
+    if (edge) return { kind: 'trim', id: a.id, edge, additive };
     // The body of an audio clip drags the clip; the timeline needs to know this is
     // a move, not a plain selection, or nothing happens on drag.
-    return { kind: 'move', id: a.id, fromFrame: a.startFrame };
+    return { kind: 'move', id: a.id, fromFrame: a.startFrame, additive };
   }
 
   const c = hitCue(x, y, cues, v, laneOfCue);
-  if (c) return { kind: 'select', id: c.id, additive };
+  if (c) {
+    const cx = xOf(c.trigger_frame, v);
+    const cw = Math.max(3, c.duration_frames * v.pxPerFrame);
+    const edge = trimEdgeAt(x - cx, cw);
+    if (edge) return { kind: 'trim', id: c.id, edge, additive };
+    return { kind: 'select', id: c.id, additive };
+  }
 
   return { kind: 'clear' };
 }
@@ -379,4 +432,61 @@ export function clusterLaneDelta(
   if (lo < 0) dl -= lo;
   if (hi > laneCount - 1) dl -= hi - (laneCount - 1);
   return dl;
+}
+
+export interface Span { start: number; end: number }
+
+/**
+ * Shared spans between items that live on the same lane.
+ *
+ * Intersections are merged, so three overlapping cues produce one hatched band
+ * instead of three strips painted on top of each other. Touching edges are not an
+ * overlap: a block that ends exactly where the next starts is back-to-back, not
+ * double-booked.
+ */
+export function overlapSpans(spans: { start: number; dur: number }[]): Span[] {
+  const live = spans
+    .filter((s) => s.dur > 0)
+    .map((s) => ({ start: s.start, end: s.start + s.dur }))
+    .sort((a, b) => a.start - b.start);
+  // One sweep, not every pair: a song can carry thousands of appearances and this
+  // runs on every timeline paint. `reach` is the furthest end seen so far; an
+  // interval that starts before it overlaps the block that reaches there.
+  const raw: Span[] = [];
+  let reach = -Infinity;
+  for (const s of live) {
+    if (s.start < reach) raw.push({ start: s.start, end: Math.min(s.end, reach) });
+    if (s.end > reach) reach = s.end;
+  }
+  const out: Span[] = [];
+  for (const r of raw) {
+    const last = out[out.length - 1];
+    if (last && r.start <= last.end) last.end = Math.max(last.end, r.end);
+    else out.push({ ...r });
+  }
+  return out;
+}
+
+/** How far a wheel may pull the content past the last lane while it springs back. */
+export const WHEEL_BOUNCE_PX = 24;
+
+export interface WheelScroll { pos: number; over: number }
+
+/**
+ * Vertical wheel position, clamped to the content and with a small elastic excess.
+ *
+ * `pos` stays inside `[0, max]` so the lanes can never be scrolled into empty
+ * space; `over` is the visual overshoot the component animates away. A timeline
+ * that fits the viewport does not move at all — no rubber band on content that is
+ * not scrollable.
+ */
+export function wheelScroll(
+  pos: number, delta: number, max: number, bounce = WHEEL_BOUNCE_PX,
+): WheelScroll {
+  const limit = Math.max(0, max);
+  if (limit <= 0) return { pos: 0, over: 0 };
+  const next = pos + delta;
+  if (next < 0) return { pos: 0, over: Math.max(-bounce, next * 0.35) };
+  if (next > limit) return { pos: limit, over: Math.min(bounce, (next - limit) * 0.35) };
+  return { pos: next, over: 0 };
 }

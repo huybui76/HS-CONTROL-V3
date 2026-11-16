@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  AUDIO_LANE, HEADER_W, ROW_H, RULER_H, TRIM_PX,
+  AUDIO_LANE, HEADER_W, ROW_H, RULER_H, TRIM_PX, MIN_TRIM_PX,
   audioRect, dragFrame, hitAudio, onPointerDown, trimFrame, xOf,
   dropTarget, acceptsDrop, cursorFor, laneOf, contextMenuTarget,
   laneHeights, laneTop, heightOf, playheadHit,
   marqueeSelect, normaliseRect, rectsIntersect, cueRect,
-  keepsSelectionOnPress, clusterLaneDelta,
+  keepsSelectionOnPress, clusterLaneDelta, playheadHeadHit,
+  trimEdgeAt, overlapSpans, wheelScroll,
 } from './timelineInteraction.ts';
 import { CUE_DRAG_SENSITIVITY, ITEM_DRAG_SENSITIVITY } from './uiFormat.ts';
 
@@ -40,7 +41,7 @@ test('a click in the middle starts a move, never a trim', () => {
   const mid = (r.x0 + r.x1) / 2;
   const a = onPointerDown(mid, audioY, [clip], [], V, false, laneOfCue);
   // The body of an audio clip is the move handle; a trim only starts on an edge.
-  assert.deepEqual(a, { kind: 'move', id: 'clip-a', fromFrame: 300 });
+  assert.deepEqual(a, { kind: 'move', id: 'clip-a', fromFrame: 300, additive: false });
 });
 
 test('just outside the trim zone starts a move instead of trimming', () => {
@@ -49,11 +50,13 @@ test('just outside the trim zone starts a move instead of trimming', () => {
   assert.equal(a.kind, 'move');
 });
 
-test('a cue is never trimmed, even when clicked exactly on its start', () => {
+test('a cue trims from its start edge, like an audio clip', () => {
+  // The operator asked to grab an edge and change the span; a cue occupies a
+  // duration on the timeline even though it fires instantly.
   const y = RULER_H + 0 * ROW_H + ROW_H / 2;
   const a = onPointerDown(xOf(100, V), y, [], [cue], V, false, laneOfCue);
-  assert.deepEqual(a, { kind: 'select', id: 'c1', additive: false },
-    'a cue is an instant event and has no trim edge');
+  assert.equal(a.kind, 'trim');
+  if (a.kind === 'trim') assert.equal(a.edge, 'left');
 });
 
 test('a click on the ruler seeks', () => {
@@ -71,9 +74,11 @@ test('a click in the header column hits nothing', () => {
   assert.equal(hitAudio(10, audioY, [clip], V), null);
 });
 
-test('additive selection of a cue is reported', () => {
+test('additive selection of a cue is reported from its body, not its edge', () => {
   const y = RULER_H + 0 * ROW_H + ROW_H / 2;
-  const a = onPointerDown(xOf(100, V), y, [], [cue], V, true, laneOfCue);
+  // Mid-block, clear of the trim handles on both ends.
+  const mid = xOf(100, V) + (cue.duration_frames * V.pxPerFrame) / 2;
+  const a = onPointerDown(mid, y, [], [cue], V, true, laneOfCue);
   assert.deepEqual(a, { kind: 'select', id: 'c1', additive: true });
 });
 
@@ -277,6 +282,7 @@ test('a taller lane moves the hit band with it', () => {
     kind: 'move',
     id: 'clip-a',
     fromFrame: 300,
+    additive: false,
   });
 });
 
@@ -346,10 +352,64 @@ test('the body of an audio clip is a move handle, the edges are trim handles', (
                'just inside the body must still be a move, not a trim');
 });
 
-test('a cue shows the grab cursor but never a trim cursor', () => {
+test('a cue shows the trim cursor only on the strip INSIDE each edge', () => {
   const y = RULER_H + 0 * ROW_H + ROW_H / 2;
-  assert.equal(cursorFor(xOf(100, V), y, [], [cue], V, laneOfCue), 'grab');
-  assert.equal(cursorFor(xOf(100, V), y, [], [cue], V, laneOfCue), 'grab');
+  const x0 = xOf(100, V);
+  const x1 = x0 + cue.duration_frames * V.pxPerFrame;
+  assert.equal(cursorFor(x0 + 1, y, [], [cue], V, laneOfCue), 'ew-resize');
+  assert.equal(cursorFor(x1 - 1, y, [], [cue], V, laneOfCue), 'ew-resize');
+  assert.equal(cursorFor(x0 + TRIM_PX + 1, y, [], [cue], V, laneOfCue), 'grab',
+               'the body is still a move');
+});
+
+// The cursor used to appear in a symmetric band around the drawn edge, but the
+// block's hit box stops at that edge, so the press was refused. Only the strip
+// inside the block may promise a trim.
+test('outside the block edge there is no trim cursor and no trim', () => {
+  const y = RULER_H + ROW_H / 2;
+  const x0 = xOf(100, V);
+  assert.equal(cursorFor(x0 - 3, y, [], [cue], V, laneOfCue), 'default');
+  assert.deepEqual(onPointerDown(x0 - 3, y, [], [cue], V, false, laneOfCue), { kind: 'clear' });
+});
+
+test(`a block narrower than ${MIN_TRIM_PX} px offers no trim handles`, () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const tiny = { id: 't1', trigger_frame: 100, duration_frames: 4 };  // 16 px
+  const y = RULER_H + ROW_H / 2;
+  const x0 = xOf(100, v);
+  assert.equal(cursorFor(x0 + 1, y, [], [tiny], v, laneOfCue), 'grab');
+  assert.deepEqual(
+    onPointerDown(x0 + 1, y, [], [tiny], v, false, laneOfCue),
+    { kind: 'select', id: 't1', additive: false });
+});
+
+test(`${MIN_TRIM_PX} px is the narrowest block that still trims`, () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const at = { id: 'a20', trigger_frame: 100, duration_frames: 5 };    // exactly 20 px
+  const y = RULER_H + ROW_H / 2;
+  const x0 = xOf(100, v);
+  assert.deepEqual(
+    onPointerDown(x0 + 1, y, [], [at], v, false, laneOfCue),
+    { kind: 'trim', id: 'a20', edge: 'left', additive: false });
+});
+
+test('a narrow audio clip moves instead of trimming', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0 };
+  const tiny = { id: 'tiny', startFrame: 300, durationFrames: 4, lane: 3 };
+  const y = RULER_H + AUDIO_LANE * ROW_H + ROW_H / 2;
+  const a = onPointerDown(xOf(300, v) + 1, y, [tiny], [], v, false, laneOfCue);
+  assert.equal(a.kind, 'move');
+});
+
+test('trimEdgeAt reports left, right, body and no-handle cases', () => {
+  assert.equal(trimEdgeAt(0, 100), 'left');
+  assert.equal(trimEdgeAt(TRIM_PX, 100), 'left');
+  assert.equal(trimEdgeAt(TRIM_PX + 1, 100), null);
+  assert.equal(trimEdgeAt(100 - TRIM_PX, 100), 'right');
+  assert.equal(trimEdgeAt(100, 100), 'right');
+  assert.equal(trimEdgeAt(10, MIN_TRIM_PX - 1), null);
+  assert.equal(trimEdgeAt(-1, 100), null, 'outside the block is never a handle');
+  assert.equal(trimEdgeAt(101, 100), null);
 });
 
 test('the ruler shows a text cursor because it seeks', () => {
@@ -637,4 +697,79 @@ test('a cluster keeps its lane spacing and clamps at the edges', () => {
   // And a group at the bottom stays at the bottom.
   const db = clusterLaneDelta(3, 3, [2, 3], 4);
   assert.deepEqual([2, 3].map((l) => l + db), [2, 3]);
+});
+
+test('the playhead has a head grab strip right under the ruler', () => {
+  // 20px tall, and only near the line.
+  assert.equal(playheadHeadHit(100, RULER_H + 5, 100), true);
+  assert.equal(playheadHeadHit(100, RULER_H + 19, 100), true);
+  assert.equal(playheadHeadHit(100, RULER_H + 25, 100), false, 'below the strip');
+  assert.equal(playheadHeadHit(100, RULER_H - 3, 100), false, 'the ruler still seeks');
+  assert.equal(playheadHeadHit(130, RULER_H + 5, 100), false, 'far from the line');
+});
+
+test('a cue trims from its edges and selects from its body', () => {
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 32 };
+  const cue = { id: 'c1', trigger_frame: 10, duration_frames: 20, track: 'v1' };
+  const laneOfCue = () => 2;
+  const y = RULER_H + 2 * 32 + 10;
+  // Left edge, right edge, body.
+  assert.equal(onPointerDown(HEADER_W + 40, y, [], [cue], v, false, laneOfCue).kind, 'trim');
+  assert.equal(onPointerDown(HEADER_W + 40 + 80, y, [], [cue], v, false, laneOfCue).kind, 'trim');
+  assert.equal(onPointerDown(HEADER_W + 40 + 40, y, [], [cue], v, false, laneOfCue).kind, 'select');
+});
+
+test('pressing an audio body reports a move that carries the additive flag', () => {
+  const clip = { id: 'a1', startFrame: 0, durationFrames: 300, lane: 3 };
+  const v = { pxPerFrame: 4, scrollFrames: 0, rowH: 32 };
+  const y = RULER_H + 3 * 32 + 10;
+  const plain = onPointerDown(HEADER_W + 200, y, [clip], [], v, false, () => -1);
+  assert.equal(plain.kind, 'move');
+  if (plain.kind === 'move') assert.equal(plain.additive, false);
+  const shift = onPointerDown(HEADER_W + 200, y, [clip], [], v, true, () => -1);
+  if (shift.kind === 'move') assert.equal(shift.additive, true);
+});
+
+// ---- overlap hatching ------------------------------------------------------
+
+test('overlapSpans returns exactly the shared span', () => {
+  assert.deepEqual(
+    overlapSpans([{ start: 10, dur: 10 }, { start: 15, dur: 10 }]),
+    [{ start: 15, end: 20 }]);
+});
+
+test('blocks that only touch are back-to-back, not overlapping', () => {
+  assert.deepEqual(overlapSpans([{ start: 10, dur: 5 }, { start: 15, dur: 5 }]), []);
+  assert.deepEqual(overlapSpans([{ start: 0, dur: 0 }, { start: 0, dur: 5 }]), []);
+});
+
+test('three overlapping spans merge into one hatched band', () => {
+  const out = overlapSpans([
+    { start: 0, dur: 10 }, { start: 5, dur: 10 }, { start: 8, dur: 10 },
+  ]);
+  assert.deepEqual(out, [{ start: 5, end: 15 }]);
+});
+
+test('separate pairs stay separate', () => {
+  const out = overlapSpans([
+    { start: 0, dur: 10 }, { start: 5, dur: 2 },
+    { start: 40, dur: 10 }, { start: 45, dur: 3 },
+  ]);
+  assert.deepEqual(out, [{ start: 5, end: 7 }, { start: 45, end: 48 }]);
+});
+
+// ---- vertical wheel clamping ----------------------------------------------
+
+test('wheelScroll clamps at both ends with a bounded elastic excess', () => {
+  const small = wheelScroll(0, -6, 200);
+  assert.equal(small.pos, 0);
+  assert.ok(Math.abs(small.over - -2.1) < 1e-9, 'a small excess is proportional');
+  assert.deepEqual(wheelScroll(0, -100, 200), { pos: 0, over: -24 });
+  assert.deepEqual(wheelScroll(50, 30, 200), { pos: 80, over: 0 });
+  assert.deepEqual(wheelScroll(200, 100, 200), { pos: 200, over: 24 });
+});
+
+test('a timeline that fits the viewport neither scrolls nor bounces', () => {
+  assert.deepEqual(wheelScroll(0, 500, 0), { pos: 0, over: 0 });
+  assert.deepEqual(wheelScroll(0, -500, -20), { pos: 0, over: 0 });
 });

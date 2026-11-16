@@ -414,6 +414,12 @@ fn clip_dtos(g: &Inner) -> Vec<ClipDto> {
             .and_then(|m| g.project.media.iter().find(|x| &x.id == m))
             .map(|m| m.name.clone())
             .unwrap_or_default(),
+        // The whole-file length: the waveform is stored per media, so drawing a
+        // trimmed clip needs to know what fraction of the file it covers.
+        media_duration_secs: c.media_id.as_ref()
+            .and_then(|m| g.project.media.iter().find(|x| &x.id == m))
+            .map(|m| m.duration_secs)
+            .unwrap_or(0.0),
     }).collect();
     list.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
     list
@@ -623,6 +629,7 @@ struct ClipDto {
     source_in_secs: f64,
     source_out_secs: Option<f64>,
     name: String,
+    media_duration_secs: f64,
 }
 
 #[derive(serde::Serialize)]
@@ -1523,9 +1530,13 @@ fn mini_toggle(app: tauri::AppHandle, show: Option<bool>) -> bool {
     let url = tauri::WebviewUrl::App("mini.html".into());
     let built = tauri::WebviewWindowBuilder::new(&app, "mini", url)
         .title("Show Control · Mini")
-        .inner_size(520.0, 300.0)
-        .min_inner_size(420.0, 240.0)
-        .always_on_top(true)
+        // Sized for a second screen beside Resolume, and resizable: the view scales
+        // from one unit, so the operator can make it as large as their layout allows.
+        .inner_size(900.0, 620.0)
+        .min_inner_size(640.0, 440.0)
+        // Pinned only when the operator asks: a show window that steals focus is
+        // worse than one that can be covered.
+        .always_on_top(false)
         .resizable(true)
         .devtools(true)
         .build();
@@ -1551,7 +1562,9 @@ fn mini_set_pinned(app: tauri::AppHandle, pinned: bool) {
 /// must clear the flag first — otherwise "Close anyway" would veto itself and
 /// the app could never be quit.
 /// Trim one edge of a clip. Model operation, then engine resync.
-#[tauri::command]
+/// Superseded by `trim_any`, which handles cue appearances as well. Kept for the
+/// audio-only path used by tests.
+#[allow(dead_code)]
 fn trim_clip(st: State<AppState>, id: String, edge: String, frame: u64) -> Result<(), String> {
     let mut g = st.lock();
     let fps = g.project.rate.as_f64();
@@ -1575,6 +1588,130 @@ fn trim_clip(st: State<AppState>, id: String, edge: String, frame: u64) -> Resul
         Ok(())
     })?;
     Ok(())
+}
+
+/// Trim either a cue appearance or an audio clip.
+///
+/// One command for both: the App layer knows an id but not which table it lives in,
+/// and the operator's gesture ("grab the edge") is identical. Cue appearances are
+/// trimmed in the document; audio clips go through `edit::trim_clip`, which also
+/// moves the source in/out point.
+#[tauri::command]
+fn trim_any(st: State<AppState>, id: String, edge: String, frame: u64) -> Result<(), String> {
+    let mut g = st.lock();
+    let e = if edge == "left" { showcore::edit::Edge::Left } else { showcore::edit::Edge::Right };
+    let fps = g.project.rate.as_f64();
+
+    if g.project.instances.contains_key(&id) {
+        if !g.project.can_edit_instance(&id) { return Err("lane is locked".into()); }
+        edit(&mut g, |p| {
+            let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
+            let old_end = inst.start_frame.saturating_add(inst.duration_frames);
+            if e == showcore::edit::Edge::Left {
+                // Moving the left edge changes start and duration together so the
+                // right edge stays where the operator left it.
+                let new_start = frame.min(old_end.saturating_sub(1));
+                inst.duration_frames = old_end - new_start;
+                inst.start_frame = new_start;
+            } else {
+                inst.duration_frames = frame.saturating_sub(inst.start_frame).max(1);
+            }
+            Ok(())
+        })?;
+        return Ok(());
+    }
+
+    if g.project.clips.contains_key(&id) {
+        if let Some(c) = g.project.clips.get(&id) {
+            let song = c.folder_id.as_deref().unwrap_or(g.project.active_folder_id.as_str());
+            if g.project.lane_locked_in(song, &c.track) { return Err("lane is locked".into()); }
+        }
+        let res = showcore::edit::trim_clip(&g.project, &id, e, frame, fps)
+            .map_err(|err| err.to_string())?;
+        edit(&mut g, |p| {
+            let song = res.clip.folder_id.clone().unwrap_or_else(|| p.active_folder_id.clone());
+            if let Some(other) = p.audio_collides_in(
+                &song, &res.clip.track, res.clip.start_frame, res.clip.duration_frames, Some(&id)) {
+                return Err(format!("chồng lấn với clip {}", other.id));
+            }
+            p.clips.insert(id.clone(), res.clip.clone());
+            Ok(())
+        })?;
+        return Ok(());
+    }
+
+    Err(format!("no block {id}"))
+}
+
+/// Set a field on an audio clip from the inspector.
+///
+/// Only the source in/out is exposed: those are what the operator types to trim
+/// precisely after dragging an edge. Length follows the source span, so a clip
+/// cannot claim a duration its media does not have.
+#[tauri::command]
+fn set_audio_field(
+    st: State<AppState>, id: String, field: String, value: f64,
+) -> Result<(), String> {
+    let mut g = st.lock();
+    let fps = g.project.rate.as_f64();
+    if !value.is_finite() { return Err("giá trị không hợp lệ".into()); }
+    let clip = g.project.clips.get(&id).ok_or_else(|| format!("no clip {id}"))?.clone();
+    let song = clip.folder_id.as_deref().unwrap_or(g.project.active_folder_id.as_str()).to_string();
+    if g.project.lane_locked_in(&song, &clip.track) { return Err("lane is locked".into()); }
+    edit(&mut g, |p| {
+        let c = p.clips.get_mut(&id).ok_or_else(|| format!("no clip {id}"))?;
+        match field.as_str() {
+            "source_in_secs" => {
+                let out = c.source_out_secs
+                    .unwrap_or(c.source_in_secs + c.duration_frames as f64 / fps);
+                let new_in = value.max(0.0);
+                if new_in >= out { return Err("TRIM IN phải trước TRIM OUT".into()); }
+                c.source_in_secs = new_in;
+                c.duration_frames = (((out - new_in) * fps).round() as u64).max(1);
+            }
+            "source_out_secs" => {
+                if value <= c.source_in_secs { return Err("TRIM OUT phải sau TRIM IN".into()); }
+                c.source_out_secs = Some(value);
+                c.duration_frames =
+                    (((value - c.source_in_secs) * fps).round() as u64).max(1);
+            }
+            other => return Err(format!("không sửa được trường {other}")),
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Cut a block at `frame`, keeping only what comes BEFORE it.
+///
+/// "Cut the part after" was the operator's choice: the block becomes shorter and
+/// the tail is gone, rather than being split into a second block they would then
+/// have to delete.
+#[tauri::command]
+fn cut_after(st: State<AppState>, id: String, frame: u64) -> Result<(), String> {
+    let mut g = st.lock();
+    let fps = g.project.rate.as_f64();
+    if g.project.instances.contains_key(&id) {
+        if !g.project.can_edit_instance(&id) { return Err("lane is locked".into()); }
+        edit(&mut g, |p| {
+            let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
+            if frame <= inst.start_frame { return Err("điểm cắt nằm trước block".into()); }
+            inst.duration_frames = (frame - inst.start_frame).max(1);
+            Ok(())
+        })?;
+        return Ok(());
+    }
+    if g.project.clips.contains_key(&id) {
+        if let Some(c) = g.project.clips.get(&id) {
+            let song = c.folder_id.as_deref().unwrap_or(g.project.active_folder_id.as_str());
+            if g.project.lane_locked_in(song, &c.track) { return Err("lane is locked".into()); }
+        }
+        let res = showcore::edit::trim_clip(&g.project, &id, showcore::edit::Edge::Right, frame, fps)
+            .map_err(|err| err.to_string())?;
+        edit(&mut g, |p| { p.clips.insert(id.clone(), res.clip.clone()); Ok(()) })?;
+        return Ok(());
+    }
+    Err(format!("no block {id}"))
 }
 
 /// Copy the given clips into the app clipboard.
@@ -1982,6 +2119,20 @@ fn delete_project_file(st: State<AppState>) -> Result<String, String> {
     // for a new one instead of writing into a trashed folder.
     g.package = None;
     Ok(name)
+}
+
+/// Set the music bus trim, in dB. The mixer clamps to [-60, +6].
+#[tauri::command]
+fn set_master_db(st: State<AppState>, db: f32) -> f32 {
+    let g = st.lock();
+    let mut mixer = g.mixer_handle.inner_mut();
+    mixer.set_master_db(db);
+    mixer.master_db()
+}
+
+#[tauri::command]
+fn get_master_db(st: State<AppState>) -> f32 {
+    st.lock().mixer_handle.inner_mut().master_db()
 }
 
 /// Save (when needed) and quit.
@@ -2842,14 +2993,15 @@ pub fn run() {
             midi_ports, midi_arm, midi_disarm, midi_record, midi_status,
             monitor_log, clear_monitor,
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
-            save_project, load_project, delete_project_file, save_and_quit, diagnostics,
+            save_project, load_project, delete_project_file, save_and_quit,
+            set_master_db, get_master_db, trim_any, cut_after, set_audio_field, diagnostics,
             transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
             preview_play, preview_stop, preview_speed,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
-            add_folder, trim_clip, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
+            add_folder, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
         ])
         .setup(|app| {

@@ -1,6 +1,8 @@
 :root{
   /* palette sampled from the reference screenshots */
-  --bg:#0a0b12;        /* page  rgb(10,11,18) */
+  /* Page background, deepened to match the mini window's darker surface without
+     going so dark that the #17161b panels stop reading as raised. */
+  --bg:#0d1118;        /* page  rgb(13,17,24) */
   --panel:#17161b;     /* panel rgb(23,22,27) - warm grey-violet */
   --panel2:#12121a;    /* inset wells */
   --bar:#36383a;       /* menu bar rgb(54,56,58) - lighter than the panel */
@@ -68,7 +70,15 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .tlhud>span{white-space:nowrap}
 .tlhud button{font-size:10px;padding:2px 7px;border:1px solid var(--line);background:#1c2128;
               color:var(--fg);border-radius:3px;cursor:pointer}
-.tl-scroll{flex:1 1 0;min-height:0;overflow:auto;position:relative}
+/* Scrollbars appear only when the lanes or the song actually overflow: an
+   always-present bar read as "there is more" even when the whole song fit. */
+.tl-scroll{flex:1 1 0;min-height:0;overflow:auto;position:relative;scrollbar-width:thin;
+  scrollbar-color:#3a4557 #0a0d12}
+.tl-scroll::-webkit-scrollbar{width:9px;height:9px}
+.tl-scroll::-webkit-scrollbar-thumb{background:#3a4557;border-radius:5px}
+.tl-scroll::-webkit-scrollbar-thumb:hover{background:#4b5a71}
+.tl-scroll::-webkit-scrollbar-track{background:#0a0d12}
+.tl-scroll::-webkit-scrollbar-corner{background:#0a0d12}
 .timeline canvas{display:block;flex:none}
 
 .inspector h3{margin:12px 0 5px;font-size:10px;letter-spacing:1px;color:var(--dim);font-weight:600}
@@ -165,32 +175,233 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   color:var(--fg);border-radius:4px;padding:3px 6px}
 .projbar .df{color:var(--amber);font-size:10px;font-weight:700;letter-spacing:.5px}
 .projbar .perr{color:var(--red);font-size:10px;margin-left:6px}
-/* mini show-control window */
-.mini{display:flex;flex-direction:column;height:100vh;background:#0d1117;
-      padding:8px 10px;gap:6px;user-select:none}
-.mini-head{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--dim)}
-.mini-title{font-weight:600;color:var(--fg)}
-.mini-head button{width:22px;height:20px;border:1px solid var(--line);background:#1c2128;
-  color:var(--dim);border-radius:4px;cursor:pointer;font-size:11px;line-height:1}
-.mini-head button.on{color:var(--amber);border-color:var(--amber)}
-.mini-tc{font:600 40px ui-monospace;color:var(--green);text-align:center;
-         font-variant-numeric:tabular-nums;letter-spacing:1px;line-height:1.1}
-.mini-state{text-align:center;font-size:10px;letter-spacing:2px;color:var(--dim);
-            text-transform:uppercase}
-.mini-cues{display:flex;gap:6px;font-size:10px}
-.mini-cue{flex:1;background:#11161d;border:1px solid var(--line);border-radius:5px;
-          padding:4px 6px;cursor:pointer;min-width:0}
-.mini-cue .lbl{display:block;color:var(--dim);font-size:8px;letter-spacing:1px}
-.mini-cue .val{display:block;color:var(--fg);overflow:hidden;text-overflow:ellipsis;
-               white-space:nowrap;font-size:11px}
-.mini-cue.next .val{color:var(--green)}
-.mini-cue.rem{cursor:default}
-.mini-transport{display:flex;gap:6px;margin-top:auto}
-.mini-transport button{flex:1;height:38px;border:1px solid var(--line);background:#1c2128;
-  color:var(--fg);border-radius:6px;cursor:pointer;font-size:14px}
-.mini-transport button:hover{border-color:var(--blue)}
-.mini-transport button.active{border-color:var(--green);color:var(--green)}
-.mini-err{color:var(--red);font-size:10px}
+/* ---------- mini show-control window ----------
+   Every size below is a multiple of `--u`, the scale unit the component derives
+   from the window width, so resizing the window scales the whole operator view
+   rather than only its empty space. */
+.mini{display:flex;flex-direction:column;height:100vh;background:#080b10;
+      padding:calc(8px * var(--u, 1));gap:calc(7px * var(--u, 1));
+      user-select:none;overflow:hidden;color:#dbe3ee}
+.mini *{box-sizing:border-box}
+
+/* row 1: the three timecode cards */
+.m2-tcrow{display:flex;gap:calc(8px * var(--u, 1));flex:none}
+.m2-card{flex:1;min-width:0;display:flex;flex-direction:column;gap:calc(2px * var(--u, 1));
+  background:#0b1424;border:calc(2px * var(--u, 1)) solid #2f4a7d;
+  border-radius:calc(6px * var(--u, 1));padding:calc(5px * var(--u, 1)) calc(9px * var(--u, 1))}
+.m2-card .lbl{font:800 calc(9px * var(--u, 1))/1 -apple-system;letter-spacing:calc(1.2px * var(--u, 1));
+  color:#9fc0ff;white-space:nowrap}
+.m2-card .big{font:800 calc(34px * var(--u, 1))/1 ui-monospace;color:#8fb4ff;
+  letter-spacing:-0.5px;white-space:nowrap;overflow:hidden;
+  font-variant-numeric:tabular-nums}
+.m2-card.next .big{font-size:calc(23px * var(--u, 1));display:flex;align-items:center;
+  gap:calc(9px * var(--u, 1));min-width:0}
+.m2-card.next .big .nm{font:800 calc(16px * var(--u, 1)) -apple-system;color:#9fe0ff;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.m2-card.rem{border-color:#2f7d52;background:#0a1a13}
+.m2-card.rem .lbl{color:#9be8bd}
+.m2-card.rem .big{color:#3ddc84}
+
+/* row 2: LTC, audio trace, transport, mode, pin */
+.m2-row2{display:flex;gap:calc(8px * var(--u, 1));align-items:stretch;flex:none}
+.m2-ltc{width:calc(160px * var(--u, 1));flex:none;display:flex;flex-direction:column;
+  justify-content:center;gap:calc(3px * var(--u, 1));background:#0b1424;
+  border:1px solid #2b3446;border-radius:calc(6px * var(--u, 1));
+  padding:calc(5px * var(--u, 1)) calc(9px * var(--u, 1))}
+.m2-ltc .lbl{font:800 calc(8px * var(--u, 1))/1 -apple-system;
+  letter-spacing:calc(1.2px * var(--u, 1));color:#9aa7ba;white-space:nowrap}
+.m2-ltc .v{display:flex;align-items:center;gap:calc(6px * var(--u, 1));
+  font:800 calc(12px * var(--u, 1)) -apple-system;color:#cfd9e6;white-space:nowrap}
+.m2-ltc .v i{width:calc(9px * var(--u, 1));height:calc(9px * var(--u, 1));border-radius:50%;
+  border:calc(2px * var(--u, 1)) solid #6b7688;flex:none}
+.m2-ltc .v.on{color:#3ddc84}
+.m2-ltc .v.on i{background:#3ddc84;border-color:#3ddc84;
+  box-shadow:0 0 calc(8px * var(--u, 1)) rgba(61,220,132,.6)}
+
+.m2-audio{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:space-between;
+  background:#05080c;border:1px solid #2b3446;border-radius:calc(6px * var(--u, 1));
+  padding:calc(3px * var(--u, 1)) calc(9px * var(--u, 1));overflow:hidden}
+.m2-audio .lbl{font:800 calc(9px * var(--u, 1))/1 -apple-system;
+  letter-spacing:calc(1px * var(--u, 1));color:#e0a92e;white-space:nowrap}
+.m2-audio canvas{width:100%;height:calc(26px * var(--u, 1));display:block}
+
+.m2-tp{display:flex;gap:calc(6px * var(--u, 1));flex:none}
+.m2-tp button{width:calc(46px * var(--u, 1));border:1px solid #39445a;
+  border-radius:calc(6px * var(--u, 1));background:#131924;color:#e2e9f3;
+  font-size:calc(15px * var(--u, 1));line-height:1;display:grid;place-items:center;
+  cursor:pointer;font-family:inherit}
+.m2-tp button:hover{background:#1b2331;border-color:#55658a}
+/* Same colour language as the main transport: blue start, green playing,
+   amber paused, red stop, plus a one-shot flash on press. */
+/* Same rule as the main window: ⏮ and ■ are transparent with a faint frame, ▶ and
+   ❚❚ hold their state colour. Keeping one rule in both windows is what makes the
+   two transports read as one control. */
+.m2-tp button.home,.m2-tp button.stop{background:transparent;border-color:#39445a;color:#8b96a8}
+.m2-tp button.home:hover,.m2-tp button.stop:hover{background:#1b2331;border-color:#55658a;color:#e2e9f3}
+.m2-tp button.play.on{background:#12452b;border-color:#3ddc84;color:#7cf0ae}
+.m2-tp button.pause.on{background:#40300f;border-color:#e0a93e;color:#ffd58a}
+.m2-tp button.hit-home{background:#4f92f0;border-color:#7cb0ff}
+.m2-tp button.hit-play{background:#22a35a;border-color:#3ddc84;color:#fff}
+.m2-tp button.hit-pause{background:#d9a244;border-color:#ffd58a;color:#120c02}
+.m2-tp button.hit-stop{background:#ff5d5d;border-color:#ff9b95}
+
+.m2-state{width:calc(104px * var(--u, 1));flex:none;display:grid;place-items:center;
+  cursor:pointer;border-radius:calc(6px * var(--u, 1));
+  font:900 calc(13px * var(--u, 1)) -apple-system;letter-spacing:calc(1.8px * var(--u, 1));
+  border:calc(2px * var(--u, 1)) solid rgba(61,220,132,.55);
+  background:rgba(61,220,132,.08);color:#57e59b}
+.m2-state.safe{border-color:rgba(240,179,46,.55);background:rgba(240,179,46,.08);color:#f0b32e}
+
+.m2-pin{width:calc(42px * var(--u, 1));flex:none;display:grid;place-items:center;cursor:pointer;
+  border:1px solid #39445a;border-radius:calc(6px * var(--u, 1));background:#131924;
+  color:#7d8698;font-size:calc(15px * var(--u, 1));padding:0}
+.m2-pin.on{border-color:#ff5d5d;background:#2a1218;color:#ff8a8a}
+
+/* row 3: Bài (two rows, scrolls) + tools */
+.m2-row3{display:flex;gap:calc(8px * var(--u, 1));align-items:flex-start;flex:none}
+/* Six per row; a seventh wraps to a second row and the strip scrolls vertically.
+   That is two rows visible at a time, as approved. */
+.m2-songs{flex:1;min-width:0;max-height:calc(78px * var(--u, 1));overflow-y:auto;overflow-x:hidden;
+  display:flex;flex-wrap:wrap;gap:calc(6px * var(--u, 1));padding-right:calc(2px * var(--u, 1))}
+.m2-songs::-webkit-scrollbar{width:calc(6px * var(--u, 1))}
+.m2-songs::-webkit-scrollbar-thumb{background:#2f3a4d;border-radius:3px}
+/* The BOX grew, not the type: a taller button is easier to hit under pressure and
+   still shows six per row. Six share the row width, so the operator sees exactly
+   six and scrolls horizontally for the rest. */
+.m2-song{background:linear-gradient(180deg,#2b4478,#22375f);
+  border:calc(2px * var(--u, 1)) solid #3f6fe0;border-radius:calc(6px * var(--u, 1));
+  padding:calc(7px * var(--u, 1)) calc(11px * var(--u, 1));
+  font:800 calc(13px * var(--u, 1)) -apple-system;color:#eaf1ff;cursor:pointer;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  flex:0 0 calc(16.666% - 5px);
+  min-width:0;text-align:center}
+.m2-song:hover{border-color:#5b8cf5;background:linear-gradient(180deg,#33518c,#27406e)}
+.m2-song.sel{border-color:#9cc0ff;
+  box-shadow:0 0 0 1px rgba(156,192,255,.5),0 0 calc(10px * var(--u, 1)) rgba(77,124,242,.3)}
+
+.m2-tools{flex:none;display:grid;grid-template-columns:repeat(3, calc(28px * var(--u, 1)));
+  gap:calc(4px * var(--u, 1))}
+.m2-tools button{height:calc(24px * var(--u, 1));border:1px solid #39445a;
+  border-radius:calc(4px * var(--u, 1));background:#131924;color:#b9c4d4;
+  font-size:calc(11px * var(--u, 1));line-height:1;display:grid;place-items:center;
+  cursor:pointer;padding:0;font-family:inherit}
+.m2-tools button:hover:not(:disabled){background:#1b2331;border-color:#55658a;color:#e2e9f3}
+.m2-tools button:disabled{opacity:.35;cursor:default}
+.m2-tools button.danger:hover:not(:disabled){border-color:#ff5d5d;background:#2a1218;color:#ff9b95}
+
+/* timeline */
+/* The card fills the window, but the LANES keep a fixed height: the leftover space
+   becomes empty track, which is how a timeline reads. Stretching the lanes instead
+   made five rows 130 px tall and unusable. */
+.m2-tl{margin-top:calc(7px * var(--u, 1));background:#05080c;border:1px solid #232c3b;
+  border-radius:calc(6px * var(--u, 1));overflow:hidden;flex:1 1 0;min-height:0;
+  display:flex;flex-direction:column}
+.m2-tlhead{display:flex;align-items:center;gap:calc(8px * var(--u, 1));
+  padding:calc(4px * var(--u, 1)) calc(9px * var(--u, 1));border-bottom:1px solid #232c3b;flex:none}
+/* +40% per the operator's request: 15px -> 21px, with the row growing to fit. */
+.m2-tlhead .nm{font:900 calc(21px * var(--u, 1)) -apple-system;color:#5b8def;
+  letter-spacing:-0.2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.m2-tlhead .sp{margin-left:auto;display:flex;align-items:center;gap:calc(4px * var(--u, 1));
+  position:relative;flex:none}
+.m2-zbtn{height:calc(22px * var(--u, 1));padding:0 calc(9px * var(--u, 1));
+  display:inline-flex;align-items:center;gap:calc(4px * var(--u, 1));
+  border:1px solid #33405a;border-radius:calc(4px * var(--u, 1));background:#0f151f;
+  color:#c3cfe0;font:800 calc(10px * var(--u, 1)) -apple-system;cursor:pointer}
+.m2-zbtn:hover{border-color:#4d5f7e;background:#161e2b}
+.m2-zmenu{position:absolute;top:calc(26px * var(--u, 1));right:0;z-index:20;background:#161e2b;
+  border:1px solid #33405a;border-radius:calc(5px * var(--u, 1));
+  padding:calc(3px * var(--u, 1));display:flex;flex-direction:column;
+  gap:calc(2px * var(--u, 1));min-width:calc(96px * var(--u, 1))}
+.m2-zmenu button{border:0;background:transparent;text-align:left;color:#c3cfe0;cursor:pointer;
+  font:700 calc(10.5px * var(--u, 1)) -apple-system;
+  padding:calc(3px * var(--u, 1)) calc(7px * var(--u, 1));
+  border-radius:calc(3px * var(--u, 1))}
+.m2-zmenu button:hover{background:#243a5e;color:#cfe0ff}
+
+.m2-board{position:relative;overflow:hidden;flex:1 1 0;min-height:0;
+  display:flex;flex-direction:column}
+/* Empty track below the last lane, so the card ends at a lane edge, not mid-air. */
+.m2-rest{flex:1 1 0;min-height:0;position:relative;overflow:hidden}
+.m2-rest .gridline{position:absolute;top:0;bottom:0;width:1px;
+  background:rgba(120,145,180,.10)}
+.m2-ruler{display:flex;height:calc(22px * var(--u, 1));border-bottom:1px solid #232c3b;flex:none}
+.m2-ruler .rh{width:calc(60px * var(--u, 1));flex:none;border-right:1px solid #232c3b}
+.m2-ruler .rt{position:relative;flex:1;overflow:hidden}
+.m2-ruler .tlab{position:absolute;top:calc(3px * var(--u, 1));
+  font:700 calc(11px * var(--u, 1)) ui-monospace;color:#8e9bad;
+  padding-left:calc(5px * var(--u, 1));white-space:nowrap}
+
+/* Lanes keep a steady height and the board scrolls when there are more than fit.
+   Stretching them to fill the window made five lanes each 130px tall, which pushed
+   the cue blocks so far apart that comparing them was impossible. */
+/* In the mini the lanes take the remaining height: with only five lanes a fixed
+   30px each left two thirds of the window as empty background. */
+.m2-lanes{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow-y:auto}
+.m2-lane{display:flex;border-top:1px solid #2b3446;position:relative;
+  flex:1 1 0;min-height:calc(26px * var(--u, 1))}
+
+.m2-lane:first-of-type{border-top:0}
+.m2-lane .ln{width:calc(60px * var(--u, 1));flex:none;display:flex;align-items:center;
+  gap:calc(5px * var(--u, 1));padding-left:calc(9px * var(--u, 1));
+  border-right:1px solid #232c3b;font:900 calc(12.5px * var(--u, 1)) -apple-system;
+  letter-spacing:calc(.3px * var(--u, 1))}
+.m2-lane .ln .lk{font-size:calc(10px * var(--u, 1))}
+.m2-lane .tr{flex:1;position:relative;overflow:hidden}
+.m2-lane .gridline{position:absolute;top:0;bottom:0;width:1px;
+  background:rgba(120,145,180,.13);pointer-events:none}
+.m2-lane .gridline.major{background:rgba(120,145,180,.24)}
+
+.m2-blk{position:absolute;top:calc(4px * var(--u, 1));bottom:calc(4px * var(--u, 1));
+  border-radius:calc(4px * var(--u, 1));padding:calc(1px * var(--u, 1)) calc(8px * var(--u, 1));
+  display:flex;flex-direction:column;justify-content:center;overflow:hidden;
+  cursor:grab;color:#20130a;touch-action:none}
+.m2-blk .n{font:800 calc(12.5px * var(--u, 1)) -apple-system;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.m2-blk .d{font:700 calc(9.5px * var(--u, 1)) -apple-system;color:rgba(32,19,10,.72);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.m2-blk.sel{box-shadow:inset 0 0 0 calc(2px * var(--u, 1)) #fff,
+  0 0 calc(8px * var(--u, 1)) rgba(255,255,255,.35)}
+.m2-blk.dragging{opacity:.6;cursor:grabbing}
+.m2-blk.locked{background:linear-gradient(180deg,#8a5a24,#6a4418);color:#e8d2b0;cursor:default}
+.m2-blk.locked .d{color:rgba(232,210,176,.7)}
+
+/* Music on the audio lane: same idea as the main timeline's clip, at mini scale.
+   The bars are SVG so panning and zooming never needs a canvas repaint. */
+.m2-clip{position:absolute;top:calc(3px * var(--u, 1));bottom:calc(3px * var(--u, 1));
+  border-radius:calc(3px * var(--u, 1));overflow:hidden;
+  background:rgba(70,240,176,.12);border:1px solid rgba(140,220,255,.5);
+  color:#cfe3f0;pointer-events:none}
+.m2-clip .n{position:absolute;left:calc(5px * var(--u, 1));top:calc(1px * var(--u, 1));
+  z-index:2;max-width:calc(100% - 10px);overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;font:800 calc(9.5px * var(--u, 1)) -apple-system;color:#d6e7f4}
+.m2-wave{position:absolute;top:0;bottom:0;width:100%;height:100%;z-index:1;opacity:.8}
+.m2-wave rect{fill:rgba(150,225,255,.75)}
+
+/* Locked lane: dim the whole row, with the lock centred over the blocks. */
+.m2-lock{position:absolute;left:calc(60px * var(--u, 1));right:0;top:0;bottom:0;z-index:5;
+  display:flex;align-items:center;justify-content:center;gap:calc(5px * var(--u, 1));
+  background:rgba(6,10,16,.55);color:#f0b32e;cursor:not-allowed;
+  font:800 calc(9px * var(--u, 1)) -apple-system;letter-spacing:calc(1px * var(--u, 1))}
+.m2-lane.locked .ln{background:rgba(240,179,46,.08);color:#d9b46a}
+
+/* Horizontal scroll for spans narrower than the song. */
+.m2-hbar{flex:none;position:relative;height:calc(9px * var(--u, 1));cursor:pointer;
+  margin:calc(2px * var(--u, 1)) calc(8px * var(--u, 1)) calc(5px * var(--u, 1))
+         calc(60px * var(--u, 1));
+  background:#0a1018;border:1px solid #1b2432;border-radius:99px;touch-action:none}
+.m2-hthumb{position:absolute;top:0;bottom:0;min-width:calc(16px * var(--u, 1));
+  background:#415871;border-radius:99px;cursor:grab}
+.m2-hthumb:hover{background:#4d6885}
+
+.m2-ph{position:absolute;top:0;width:calc(2px * var(--u, 1));background:#ff4d4d;
+  z-index:6;pointer-events:none}
+.m2-ph:before{content:"";position:absolute;top:0;left:calc(-3.5px * var(--u, 1));
+  border-left:calc(4.5px * var(--u, 1)) solid transparent;
+  border-right:calc(4.5px * var(--u, 1)) solid transparent;
+  border-top:calc(7px * var(--u, 1)) solid #ff4d4d}
+
+.m2-err{color:#ff9b95;font-size:calc(10px * var(--u, 1));flex:none}
+
 .ltc-tc{font:600 20px ui-monospace;color:var(--green);font-variant-numeric:tabular-nums;
         background:#0d1117;border:1px solid var(--line);border-radius:4px;
         padding:5px 8px;text-align:center;letter-spacing:1px}
@@ -394,6 +605,17 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .cueinsp-head h3{margin:0;font-size:10px;letter-spacing:1.5px;color:#a9a6b2;font-weight:700;
   white-space:nowrap}
 .cueinsp-vbar{width:3px;height:12px;border-radius:2px;background:#4a7bf0;flex:none}
+/* Audio clips get a green accent so the panel never looks like a cue sheet. */
+.cueinsp-vbar.audio{background:#46f0b0}
+.mode-badge{font:800 7.5px ui-monospace;letter-spacing:.9px;padding:1px 5px;border-radius:3px;
+  margin-left:6px;border:1px solid rgba(88,166,255,.4);background:rgba(88,166,255,.12);
+  color:#9fc6ff}
+.mode-badge.audio{border-color:rgba(70,240,176,.45);background:rgba(70,240,176,.12);color:#46f0b0}
+.cueinsp-in{height:22px;min-width:96px;border:1px solid #2d2e35;border-radius:4px;
+  background:#0d0c11;color:#e6e3ee;font:600 10px ui-monospace;padding:0 7px}
+.cueinsp-in:focus{border-color:#3b6ee0;outline:none}
+.cueinsp-in.grow{flex:1 1 auto;min-width:0}
+.cueinsp-in[readonly]{color:#b9c4d4;background:#0b0a10}
 .cueinsp .spacer{flex:1}
 .mode-badge{background:#1d2a3d;color:#9fd0f5;border-radius:3px;padding:1px 5px;
   font-size:8px;letter-spacing:.6px;margin-left:3px;vertical-align:1px}
@@ -713,9 +935,24 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   background:#1a1d24;border:1px solid #2c3038;border-radius:3px;color:#cfd6df;
   font-size:12px;cursor:pointer;flex:0 0 auto;padding:0}
 .tb2:hover{background:#22262e}
-.tb2.stop{background:#e0483f;border-color:#e0483f;color:#fff}
+/* Transport buttons carry their meaning in colour: blue = go to start,
+   green = playing, amber = paused, red = stop. Each one also flashes once on
+   press (`.hit`) so a click is acknowledged even when it changes nothing. */
+/* ⏮ and ■ are idle most of the show, so they carry no fill: a transparent button
+   with a faint frame and its glyph. They flash their colour only while pressed,
+   which keeps the eye on ▶ and ❚❚ — the two buttons that report state. */
+.tb2.home,.tb2.stop{background:transparent;border-color:#2a2f38;color:#9aa3b2}
+.tb2.home:hover,.tb2.stop:hover{background:#1f242c;border-color:#3a4150;color:#cfd6df}
+.tb2.play.on{background:#12452b;border-color:#3ddc84;color:#7cf0ae}
+.tb2.pause.on{background:#40300f;border-color:#e0a93e;color:#ffd58a}
+.tb2.hit{transition:none}
+.tb2.hit-home{background:#4f92f0;border-color:#7cb0ff}
+.tb2.hit-play{background:#22a35a;border-color:#3ddc84;color:#fff}
+.tb2.hit-pause{background:#d9a244;border-color:#ffd58a;color:#120c02}
+.tb2.hit-stop{background:#ff5d5d;border-color:#ff9b95}
 .tb2.blue{background:#4fb8f5;border-color:#4fb8f5;color:#0a2233}
-.tb2.dark{background:#22262e}
+.tb2.dark{background:#1a1d24}
+.tb2.cut{background:#c4701c;border-color:#ff963a;color:#fff}
 .pill3{display:flex;align-items:center;gap:6px;height:32px;padding:0 11px;
   border-radius:3px;font-size:11px;font-weight:700;white-space:nowrap;flex:0 0 auto}
 .pill3.auto{background:#46f0b0;color:#06231a}
@@ -733,8 +970,10 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .field3 select option{background:#12151b;color:#d5dae1}
 
 /* the two zoom sliders: icon - track + */
-.tvbar{flex:1 1 0;min-width:0;display:flex;align-items:center;gap:4px;height:32px;
-  padding:0 5px;background:#141820;border:1px solid #2a3038;border-radius:4px}
+/* Compact control strip: fixed 120px rails instead of tracks that stretch to the
+   full width of the toolbar. Two sliders and the bus trim fit in ~560 px. */
+.tvbar{flex:0 0 auto;display:flex;align-items:center;gap:4px;height:32px;
+  padding:0 7px;background:#141820;border:1px solid #2a3038;border-radius:4px}
 .tv-ico{width:22px;height:22px;display:flex;align-items:center;justify-content:center;
   flex:0 0 auto;font-size:13px;line-height:1;user-select:none}
 .tv-ico.h{color:#6cc8f0}
@@ -744,18 +983,35 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   color:#a9b1bb;font-size:13px;line-height:1;cursor:pointer;padding:0;font-family:inherit}
 .step2:hover{background:#262c36;color:#fff}
 .step2:active{background:#303844}
-.track2{position:relative;flex:1 1 0;min-width:50px;height:18px;background:#0e1116;
-  border:1px solid #2b313a;border-radius:3px;cursor:pointer;touch-action:none}
+/* Shorter rails, and only the volume one keeps a number: the operator asked for a
+   compact strip, and px/f and px are technical values they rarely read. */
+.track2{position:relative;flex:0 0 78px;width:78px;height:10px;background:#0e1116;
+  border:1px solid #2b313a;border-radius:5px;cursor:pointer;touch-action:none}
 .track2 .fill{position:absolute;left:0;top:0;bottom:0;border-radius:2px 0 0 2px;pointer-events:none}
-.track2 .fill.h{background:linear-gradient(90deg,#173a4a,#2b7d9e)}
-.track2 .fill.v{background:linear-gradient(90deg,#2e2840,#5c4a80)}
-.track2 .thumb{position:absolute;top:-2px;width:7px;height:20px;border-radius:2px;
-  transform:translateX(-3.5px);pointer-events:none}
-.track2 .thumb.h{background:#6cc8f0;box-shadow:0 0 6px rgba(108,200,240,.6)}
-.track2 .thumb.v{background:#b39ae8;box-shadow:0 0 6px rgba(179,154,232,.6)}
+.track2 .fill.h{background:#4fc3f7}
+.track2 .fill.v{background:#b39ae8}
+.track2 .thumb{position:absolute;top:-3px;width:14px;height:14px;border-radius:50%;
+  background:#e8eef7;border:2px solid #4fc3f7;transform:translateX(-50%);pointer-events:none}
+.track2 .thumb.h{border-color:#4fc3f7}
+.track2 .thumb.v{border-color:#b39ae8}
+.track2 .thumb.vol{border-color:#46f0b0}
+.track2 .fill{padding:0;border-radius:7px}
+.track2 .fill.h{background:#4fc3f7}
+.track2 .fill.v{background:#b39ae8}
+.track2 .fill.vol{background:#46f0b0}
+.track2.vol{flex:0 0 92px;width:92px}
+.track2 .thumb.h{background:#e8eef7;border:2px solid #4fc3f7}
+.track2 .thumb.v{background:#e8eef7;border:2px solid #b39ae8}
 .track2 .ticks{position:absolute;inset:0;pointer-events:none;border-radius:2px;
   background-image:repeating-linear-gradient(90deg,rgba(255,255,255,.06) 0 1px,transparent 1px 10px)}
 .sep2{width:1px;height:18px;background:#2a3038;flex:0 0 auto;margin:0 2px}
+.tvsep{width:1px;height:18px;background:#2a3038;flex:0 0 auto;margin:0 3px}
+/* The two zoom values are hidden; only the volume percentage is shown. */
+.tv-val{display:none}
+.tv-val.vol{display:inline-block;min-width:36px;text-align:right;
+  font:700 9.5px ui-monospace;color:#8b96a8;flex:0 0 auto}
+.tv-val.vol{min-width:48px}
+.tv-ico.vol{color:#46f0b0;font-size:11px}
 
 .row2r{display:flex;align-items:center;gap:5px;flex:0 0 auto}
 .mini2{display:flex;align-items:center;gap:6px;height:32px;padding:0 10px;background:#171a20;
@@ -798,8 +1054,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .topbars .row2 > .field3,
 .topbars .row2 > .tb2,
 .topbars .row2 > .mini2{flex-shrink:0}
-.topbars .row2 .tvbar{flex:1 1 auto;min-width:260px}
-.topbars .row2 .track2{min-width:70px}
+.topbars .row2 .tvbar{flex:0 0 auto}
 @media (max-width: 1180px){
   .topbars .row2 > .field3{display:none}
 }
@@ -898,6 +1153,17 @@ body.hs-dragging * {
    preview rather than as another cue. */
 .tl-ghost{position:absolute;border:1px dashed rgba(255,255,255,.75);
   background:rgba(255,255,255,.07);border-radius:3px;pointer-events:none;z-index:39}
+
+/* Timeline tool switch, pinned over the canvas. The razor must be visible while it
+   is armed: a mouse that cuts without the operator seeing the state is a hazard. */
+/* Bottom-right so the razor never covers the ruler labels the operator reads. */
+.tl-tools{position:absolute;right:12px;bottom:12px;display:flex;gap:3px;z-index:30}
+.tl-tools button{width:24px;height:22px;display:grid;place-items:center;padding:0;
+  border:1px solid #3a414b;border-radius:4px;background:#1b2029;color:#c9d1d9;
+  font-size:11px;cursor:pointer}
+.tl-tools button:hover{background:#252b35;border-color:#4a5260}
+.tl-tools button.on{border-color:#3b6ee0;background:#16233a;color:#9fc6ff}
+.tl-tools button.on.cut{border-color:#ff963a;background:#3a2410;color:#ffb066}
 
 .tl-marquee{position:absolute;border:1px solid #58a6ff;background:rgba(88,166,255,.14);
   box-shadow:inset 0 0 0 1px rgba(88,166,255,.25);border-radius:2px;

@@ -33,7 +33,17 @@ export default function App() {
   const [toolPanel, setToolPanel] = useState<ToolPanel>(null);
   // Timeline view settings live here so the toolbar and the canvas agree on them.
   const [pxPerFrame, setPxPerFrame] = useState(4);
-  const [rowHeight, setRowHeight] = useState(25);
+  // Lane height persists: it is the operator's viewing preference, not document
+  // data, and a reset to 25px on every launch made the timeline look broken.
+  const [rowHeight, setRowHeight] = useState(() => {
+    const v = Number(localStorage.getItem('hs.rowHeight'));
+    return Number.isFinite(v) && v >= 20 && v <= 120 ? v : 45;
+  });
+  useEffect(() => { localStorage.setItem('hs.rowHeight', String(rowHeight)); }, [rowHeight]);
+  /** Music bus trim as a percentage of unity; the core stores dB. */
+  const [masterPct, setMasterPct] = useState(100);
+  /** Armed timeline tool, shared by the toolbar and the timeline itself. */
+  const [tool, setTool] = useState<'select' | 'cut'>('select');
   const { widths: sidebar, beginResize, reset: resetSidebar } = useSidebarWidths();
   /**
    * Which right-side tab is showing, and whether the sidebar is hidden.
@@ -123,6 +133,12 @@ export default function App() {
         }));
       }).catch((e) => setStatus(`startup snapshot failed: ${e}`));
     }
+    // Read the bus trim once: the mixer owns it, and reopening the window must not
+    // show a stale 0 dB while the music plays at last night's level.
+    api.getMasterDb()
+      .then((db) => { if (alive) setMasterPct(db <= -60 ? 0 : Math.round(100 * 10 ** (db / 20))); })
+      .catch(() => {});
+
     const id = setInterval(pull, 33);
     pull();
     return () => { alive = false; clearInterval(id); };
@@ -167,6 +183,22 @@ export default function App() {
     const ids = new Set(f?.children ?? []);
     return snap.cues.filter((c) => ids.has(c.id) || c.folder_id === activeSong);
   }, [snap.cues, snap.folders, activeSong]);
+
+  /**
+   * Music bus trim, in percent of unity.
+   *
+   * The operator reads a percentage but the mixer works in dB, so the conversion is
+   * here and the core stores dB. Written straight to the mixer: the value has to
+   * take effect while the show runs, and it is not part of the document, so it must
+   * not create an undo step.
+   */
+  const setMasterPctPct = (pct: number) => {
+    const clamped = Math.max(0, Math.min(110, Math.round(pct)));
+    setMasterPct(clamped);
+    if (!api.isTauri) return;
+    const db = clamped === 0 ? -60 : 20 * Math.log10(clamped / 100);
+    void api.setMasterDb(db).catch(() => { /* the mixer clamps */ });
+  };
 
   const play = () => act(async () => {
     if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'playing' })); return; }
@@ -549,8 +581,22 @@ export default function App() {
         void deleteSelection();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    // V / C arm the timeline tool. Ignored while typing, so a cue name containing
+  // "v" does not silently switch the pointer to select mode.
+  const onToolKey = (e: KeyboardEvent) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const el = e.target as HTMLElement | null;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
+    const k = e.key.toLowerCase();
+    if (k === 'v') { e.preventDefault(); setTool('select'); }
+    else if (k === 'c') { e.preventDefault(); setTool('cut'); }
+  };
+  window.addEventListener('keydown', onToolKey);
+  window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onToolKey);
+    };
   });
 
   // ---- what the inspector is looking at ------------------------------------
@@ -588,8 +634,12 @@ export default function App() {
       const only = instances.find((i) => i.cue_id === cue.id);
       return { kind: 'cue' as const, cue, count, instance: only };
     }
+    // An audio clip is selectable too, and its properties are different from a cue's:
+    // the panel switches to a music sheet rather than showing cue fields for it.
+    const clip = snap.clips.find((c) => c.id === id);
+    if (clip) return { kind: 'audio' as const, clip };
     return { kind: 'none' as const };
-  }, [selected, selectedInstances, snap.cues, instances]);
+  }, [selected, selectedInstances, snap.cues, snap.clips, instances]);
 
   const nextCue = useMemo(() => {
     const up = [...songInstances]
@@ -614,6 +664,10 @@ export default function App() {
         onPxPerFrame={setPxPerFrame}
         rowHeight={rowHeight}
         onRowHeight={setRowHeight}
+        masterPct={masterPct}
+        onMasterPct={setMasterPctPct}
+        tool={tool}
+        onTool={setTool}
         onAddCue={() => addCue()}
         onCopy={() => void doCopy()}
         onCut={() => void doCut()}
@@ -740,9 +794,6 @@ export default function App() {
             <button data-testid="add-lane-v" title="thêm line video" onClick={() => addLane('video')}>+V</button>
             <button data-testid="add-lane-a" title="thêm line audio" onClick={() => addLane('audio')}>+A</button>
             <button data-testid="add-lane-r" title="thêm line record" onClick={() => addLane('record')}>+R</button>
-            <span className="lanebar-hint">
-              {activeLanes.map((l) => `${l.name}${l.locked ? ' 🔒' : ''}`).join(' · ')}
-            </span>
             <span className="lanebar-hint lanebar-tip">khoá/xoá ngay trong cột line</span>
           </div>
 
@@ -763,8 +814,25 @@ export default function App() {
               rowHeight={rowHeight}
               onTrim={async (id, edge, frame) => {
                 if (!api.isTauri) return;
-                try { await api.trimClip(id, edge, frame); await refreshCues(); }
-                catch (e2) { setStatus(`trim failed: ${e2}`); }
+                try {
+                  await api.trimAny(id, edge, frame);
+                  await refreshCues();
+                } catch (e2) { setStatus(`trim failed: ${e2}`); }
+              }}
+              onTrimCue={async (id, edge, frame) => {
+                if (!api.isTauri) return;
+                try {
+                  await api.trimAny(id, edge, frame);
+                  await refreshCues();
+                } catch (e2) { setStatus(`trim failed: ${e2}`); }
+              }}
+              tool={tool}
+              onCutAfter={async (id, frame) => {
+                if (!api.isTauri) return;
+                try {
+                  await api.cutAfter(id, frame);
+                  await refreshCues();
+                } catch (e2) { setStatus(`cut failed: ${e2}`); }
               }}
               onContextAction={(a) => {
                 if (a === 'copy') void doCopy();
@@ -802,7 +870,15 @@ export default function App() {
 
           {/* Inspector lives under the timeline, per the specification. */}
           <Inspector
-            cue={inspected.kind === 'none' || inspected.kind === 'multi' ? null : inspected.cue ?? null}
+            cue={inspected.kind === 'cue' || inspected.kind === 'instance'
+              ? inspected.cue ?? null : null}
+            audio={inspected.kind === 'audio' ? inspected.clip : null}
+            onAudioField={(id, field, value) => {
+              if (!api.isTauri) return;
+              void api.setAudioField(id, field, Number(value))
+                .then(() => refreshCues())
+                .catch((e) => setStatus(`không sửa được: ${e}`));
+            }}
             instance={inspected.kind === 'instance' ? inspected.instance : null}
             mode={inspected.kind}
             multi={inspected.kind === 'multi' ? { ids: inspected.ids, color: inspected.color } : undefined}

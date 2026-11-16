@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, type Snapshot } from './api';
 import ProjectBar from './ProjectBar';
+import { pressWithFlash } from './pressFlash';
 import {
   MAX_PX_PER_FRAME, MAX_ROW_H, MIN_PX_PER_FRAME, MIN_ROW_H,
   ROW_STEP, STEP_FACTOR, clamp, posToPx, posToRowH, pxToPos, round2, rowHToPos,
@@ -20,6 +21,12 @@ interface Props {
   onPxPerFrame: (v: number) => void;
   rowHeight: number;
   onRowHeight: (v: number) => void;
+  /** Music bus trim, as a percentage of unity (0 = silence, 100 = 0 dB, 110 = +6 dB). */
+  masterPct: number;
+  onMasterPct: (pct: number) => void;
+  /** Armed timeline tool. */
+  tool: 'select' | 'cut';
+  onTool: (t: 'select' | 'cut') => void;
   onAddCue: () => void;
   onCopy: () => void;
   onCut: () => void;
@@ -268,22 +275,35 @@ export default function MenuBar(p: Props) {
       {/* ---------------- row 2: toolbar ---------------- */}
       <div className="row2">
         <div className="transport2">
-          <button className="tb2" title="về đầu (Home)" onClick={() => p.onNudge(-1e9)}>⏮</button>
-          <button className="tb2" title="phát (Space)" onClick={p.onPlay}>▶</button>
-          <button className="tb2" title="tạm dừng" onClick={p.onPause}>❚❚</button>
-          <button className="tb2 stop" title="dừng" onClick={p.onStop}>■</button>
-          <button className="tb2" title="+1 giây" onClick={() => p.onNudge(1)}>⏭</button>
+          <button className="tb2 home" title="về đầu (Home)"
+                  onClick={(e) => pressWithFlash(e.currentTarget, 'home', () => p.onNudge(-1e9))}>⏮</button>
+          <button className={`tb2 play${p.snap.state === 'playing' ? ' on' : ''}`}
+                  title="phát (Space)"
+                  onClick={(e) => pressWithFlash(e.currentTarget, 'play', p.onPlay)}>▶</button>
+          <button className={`tb2 pause${p.snap.state === 'paused' ? ' on' : ''}`}
+                  title="tạm dừng"
+                  onClick={(e) => pressWithFlash(e.currentTarget, 'pause', p.onPause)}>❚❚</button>
+          <button className="tb2 stop" title="dừng"
+                  onClick={(e) => pressWithFlash(e.currentTarget, 'stop', p.onStop)}>■</button>
         </div>
 
         <span className="pill3 off" title="chưa có chức năng">⚡ AUTO TRIGGER</span>
         <span className="pill3 off" title="LTC hiện điều khiển ở panel bên phải">◪ LTC</span>
-        <button className="tb2 blue" title="con trỏ: chọn / kéo">➤</button>
-        <button className="tb2 dark" title="kéo cạnh clip để cắt">✂</button>
+        {/* The two tools, driven from here as well as from the timeline itself.
+            V and C are the shortcuts; the buttons show which one is armed. */}
+        <button className={`tb2 ${p.tool === 'select' ? 'blue' : 'dark'}`}
+                data-testid="tool-select" title="chọn / kéo (V)"
+                onClick={() => p.onTool('select')}>➤</button>
+        <button className={`tb2 ${p.tool === 'cut' ? 'cut' : 'dark'}`}
+                data-testid="tool-cut" title="cắt: bấm vào block để bỏ phần sau (C)"
+                onClick={() => p.onTool('cut')}>✂</button>
         <span className="field3" title="offset của bài đang sửa">
           OFFSET <b>{frameText(songOffset, p.fps)}</b>
         </span>
 
         <div className="tvbar">
+          {/* Two compact sliders and the music-bus trim. The rails are fixed at 120px
+              so the toolbar does not grow into a full-width control strip. */}
           <span className="tv-ico h" title="thu phóng ngang (pixel mỗi frame)">⇔</span>
           <button className="step2" title="thu nhỏ"
                   onClick={() => p.onPxPerFrame(clamp(p.pxPerFrame / STEP_FACTOR, MIN_PX_PER_FRAME, MAX_PX_PER_FRAME))}>−</button>
@@ -306,16 +326,15 @@ export default function MenuBar(p: Props) {
                  el.addEventListener('pointerup', up);
                }}>
             <span className="fill h" style={{ width: `${pxToPos(p.pxPerFrame)}%` }} />
-            <span className="ticks" />
             <span className="thumb h" style={{ left: `${pxToPos(p.pxPerFrame)}%` }} />
           </div>
           <button className="step2" title="phóng to"
                   onClick={() => p.onPxPerFrame(clamp(p.pxPerFrame * STEP_FACTOR, MIN_PX_PER_FRAME, MAX_PX_PER_FRAME))}>+</button>
+          <span className="tv-val">{round2(p.pxPerFrame).toFixed(2)} px/f</span>
 
-          <span className="sep2" />
-
-          <span className="tv-ico v" title="chiều cao mỗi track">⇕</span>
-          <button className="step2" title="thấp hơn"
+          <span className="tvsep" />
+          <span className="tv-ico v" title="thu phóng dọc (chiều cao làn)">⇕</span>
+          <button className="step2" title="làn thấp hơn"
                   onClick={() => p.onRowHeight(clamp(p.rowHeight - ROW_STEP, MIN_ROW_H, MAX_ROW_H))}>−</button>
           <div className="track2" data-testid="zoom-v"
                onPointerDown={(e) => {
@@ -335,14 +354,38 @@ export default function MenuBar(p: Props) {
                  el.addEventListener('pointermove', move);
                  el.addEventListener('pointerup', up);
                }}>
-            <span className="fill v"
-                  style={{ width: `${rowHToPos(p.rowHeight)}%` }} />
-            <span className="ticks" />
-            <span className="thumb v"
-                  style={{ left: `${rowHToPos(p.rowHeight)}%` }} />
+            <span className="fill v" style={{ width: `${rowHToPos(p.rowHeight)}%` }} />
+            <span className="thumb v" style={{ left: `${rowHToPos(p.rowHeight)}%` }} />
           </div>
-          <button className="step2" title="cao hơn"
+          <button className="step2" title="làn cao hơn"
                   onClick={() => p.onRowHeight(clamp(p.rowHeight + ROW_STEP, MIN_ROW_H, MAX_ROW_H))}>+</button>
+          <span className="tv-val">{Math.round(p.rowHeight)} px</span>
+
+          <span className="tvsep" />
+          <span className="tv-ico vol" title="âm lượng nhạc ra">♪</span>
+          <div className="track2 vol" data-testid="master-gain"
+               onPointerDown={(e) => {
+                 const el = e.currentTarget;
+                 const set = (ev: { clientX: number }) => {
+                   const r = el.getBoundingClientRect();
+                   const pos = Math.max(0, Math.min(100, ((ev.clientX - r.left) / r.width) * 100));
+                   // Percentage of unity: 0 % = silence, 100 % = 0 dB, 110 % = +6 dB.
+                   p.onMasterPct(Math.round(pos * 1.1));
+                 };
+                 el.setPointerCapture(e.pointerId);
+                 set(e);
+                 const move = (ev: PointerEvent) => set(ev);
+                 const up = () => {
+                   el.removeEventListener('pointermove', move);
+                   el.removeEventListener('pointerup', up);
+                 };
+                 el.addEventListener('pointermove', move);
+                 el.addEventListener('pointerup', up);
+               }}>
+            <span className="fill vol" style={{ width: `${(p.masterPct / 110) * 100}%` }} />
+            <span className="thumb vol" style={{ left: `${(p.masterPct / 110) * 100}%` }} />
+          </div>
+          <span className="tv-val vol">{p.masterPct === 0 ? '0%' : `${p.masterPct}%`}</span>
         </div>
 
         <div className="row2r">

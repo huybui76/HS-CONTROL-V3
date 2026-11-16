@@ -36,6 +36,8 @@ export interface AudioClipDto {
   id: string; folder_id?: string | null; media_id?: string | null;
   track: string; start_frame: number; duration_frames: number;
   source_in_secs: number; source_out_secs?: number | null; name: string;
+  /** Full length of the source file, so a peak index can be mapped to seconds. */
+  media_duration_secs?: number;
 }
 
 /** One timeline lane. Created at runtime by +V / +A / +R. */
@@ -293,11 +295,17 @@ export const api = {
   setInstancesColor: (ids: string[], color: string | null) =>
     call<number>('set_instances_color', { ids, color }),
   moveFolderTo: (id: string, index: number) => call<void>('move_folder_to', { id, index }),
-  trimClip: (id: string, edge: 'left' | 'right', frame: number) =>
-    call<void>('trim_clip', { id, edge, frame }),
   clipsCopy: (ids: string[]) => call<number>('clips_copy', { ids }),
   clipsPaste: (frame: number) => call<string[]>('clips_paste', { frame }),
   clipsCut: (ids: string[]) => call<number>('clips_cut', { ids }),
+  /** Trim a cue appearance or an audio clip from one edge. */
+  /** Set a numeric field on an audio clip (source in/out). */
+  setAudioField: (id: string, field: string, value: number) =>
+    call<void>('set_audio_field', { id, field, value }),
+  trimAny: (id: string, edge: 'left' | 'right', frame: number) =>
+    call<void>('trim_any', { id, edge, frame }),
+  /** Cut a block at `frame`, keeping only what is before it. */
+  cutAfter: (id: string, frame: number) => call<void>('cut_after', { id, frame }),
   clipsDuplicate: (ids: string[]) => call<string[]>('clips_duplicate', { ids }),
   clipsDelete: (ids: string[]) => call<void>('clips_delete', { ids }),
   clipboardSize: () => call<number>('clipboard_size'),
@@ -359,6 +367,9 @@ export const api = {
   recoveryAvailable: () => call<boolean>('recovery_available'),
   recoverFromAutosave: () => call<void>('recover_from_autosave'),
   quitNow: () => call<void>('quit_now'),
+  /** Music bus trim in dB; the mixer clamps to [−60, +6] and returns what it applied. */
+  setMasterDb: (db: number) => call<number>('set_master_db', { db }),
+  getMasterDb: () => call<number>('get_master_db'),
   ltcDevices: () => call<LtcDevice[]>('ltc_devices'),
   ltcStart: (device: string, chase?: boolean) =>
     call<{ device: string; sample_rate: number; channels: number }>('ltc_start', { device, chase }),

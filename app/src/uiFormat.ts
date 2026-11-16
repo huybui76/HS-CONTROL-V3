@@ -147,3 +147,24 @@ export const ITEM_DRAG_SENSITIVITY = 0.3;
 
 /** Old name kept for callers and tests that speak in terms of cue drags. */
 export const CUE_DRAG_SENSITIVITY = ITEM_DRAG_SENSITIVITY;
+
+/**
+ * Which peak bin to draw for a point inside an audio block.
+ *
+ * Peaks are stored per MEDIA file, but a block shows one source window of it
+ * (`source_in` … `source_out`). Mapping through that window is what makes a trimmed
+ * clip show the part it actually plays instead of the whole file squeezed into the
+ * new width — the "waveform never updates when I trim" bug.
+ *
+ * `t` is 0..1 across the block, `srcIn`/`srcSpan` are in seconds, `mediaSecs` is the
+ * file length and `bins` the peak count.
+ */
+export function peakBinForClip(
+  t: number, srcIn: number, srcSpan: number, mediaSecs: number, bins: number,
+): number {
+  if (bins <= 0) return 0;
+  const media = mediaSecs > 0 ? mediaSecs : srcIn + srcSpan;
+  const secs = srcIn + Math.max(0, Math.min(1, t)) * Math.max(0, srcSpan);
+  const idx = Math.floor((secs / Math.max(1e-9, media)) * bins);
+  return Math.max(0, Math.min(bins - 1, idx));
+}

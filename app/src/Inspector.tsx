@@ -5,6 +5,7 @@ import {
 import { frameLabel as tc, parseTimeText } from './uiFormat';
 import { PALETTE_70, normaliseHex } from './cuePalette';
 import { describeOscTarget } from './oscTarget';
+import type { AudioClipDto } from './api';
 
 export const parseTc = parseTimeText;
 export { PALETTE_70, normaliseHex };
@@ -22,7 +23,7 @@ export { PALETTE_70, normaliseHex };
  *   instance  one appearance is selected: everything above plus its own start,
  *             length, hide flag and delete.
  */
-export type InspectorMode = 'none' | 'cue' | 'instance' | 'multi';
+export type InspectorMode = 'none' | 'cue' | 'instance' | 'audio' | 'multi';
 
 interface Props {
   mode: InspectorMode;
@@ -34,6 +35,10 @@ interface Props {
   outputs: OscOutputInfo[];
   /** The switches of the song being edited, and a way to set them. */
   song: { id: string; oscInEnabled: boolean; autoTrigger: boolean } | null;
+  /** The audio clip whose properties are being edited, when one is selected. */
+  audio?: AudioClipDto | null;
+  /** Write one field of an audio clip (source in/out comes from trim). */
+  onAudioField?: (id: string, field: string, value: unknown) => void;
   /** Blocks in the current multi-selection, for the colour row. */
   multi?: { ids: string[]; color: string | null };
   /** Recolour every block in `multi` (null clears the override). */
@@ -42,7 +47,7 @@ interface Props {
 }
 
 export default function Inspector({
-  mode, cue, instance, count, outputs, song, multi, onMultiColor, onChanged,
+  mode, cue, instance, audio, onAudioField, count, outputs, song, multi, onMultiColor, onChanged,
 }: Props) {
   const [err, setErr] = useState('');
   const [name, setName] = useState('');
@@ -175,6 +180,73 @@ export default function Inspector({
   const durFrame = instance?.duration_frames ?? cue?.duration_frames ?? 0;
   const track = instance?.track ?? '';
   const curMode = mode === 'instance' ? (instance?.mode ?? cue?.mode ?? 'trigger') : (cue?.mode ?? 'trigger');
+
+  // ---- an audio clip: its own sheet, not a cue's -------------------------
+  //
+  // A music clip has a name, a start and a length, plus the source in/out that trim
+  // moves. Showing the cue rows for it was the bug: the operator selected the music
+  // and the panel still claimed to be a cue.
+  if (mode === 'audio' && audio) {
+    const durSecs = audio.duration_frames / 30;
+    const inSecs = audio.source_in_secs ?? 0;
+    const outSecs = audio.source_out_secs ?? inSecs + durSecs;
+    return (
+      <section className="cueinsp" data-testid="inspector" data-mode="audio">
+        <div className="cueinsp-head">
+          <span className="cueinsp-vbar audio" />
+          <h3>THUỘC TÍNH CUE <span className="mode-badge audio">NHẠC</span></h3>
+          <span className="spacer" />
+          <button className="cueinsp-ghost" data-testid="insp-collapse"
+                  onClick={() => setCollapsed((v) => !v)}>
+            {collapsed ? '▾ mở' : '▴ thu gọn'}
+          </button>
+        </div>
+
+        {!collapsed && (
+          <div className="cueinsp-rows">
+            <div className="cueinsp-row">
+              <span className="cueinsp-lbl">Tên clip nhạc</span>
+              <input className="cueinsp-in grow" data-testid="audio-name" readOnly
+                     value={audio.name || '(chưa đặt tên)'} />
+            </div>
+            <div className="cueinsp-row">
+              <span className="cueinsp-lbl">Thời điểm kích hoạt</span>
+              <input className="cueinsp-in" data-testid="audio-start" readOnly
+                     value={tc(audio.start_frame, 30)} />
+              <span className="cueinsp-lbl">Độ dài</span>
+              <input className="cueinsp-in" data-testid="audio-duration" readOnly
+                     value={tc(audio.duration_frames, 30)} />
+            </div>
+            <div className="cueinsp-row">
+              <span className="cueinsp-lbl">TRIM IN</span>
+              <input className="cueinsp-in" data-testid="audio-trim-in"
+                     defaultValue={inSecs.toFixed(2)}
+                     onBlur={(e) => {
+                       const v = Number.parseFloat(e.target.value);
+                       if (Number.isFinite(v)) onAudioField?.(audio.id, 'source_in_secs', Math.max(0, v));
+                     }} />
+              <span className="cueinsp-lbl">TRIM OUT</span>
+              <input className="cueinsp-in" data-testid="audio-trim-out"
+                     defaultValue={outSecs.toFixed(2)}
+                     onBlur={(e) => {
+                       const v = Number.parseFloat(e.target.value);
+                       if (Number.isFinite(v)) {
+                         // Out must stay after in, or the clip would be zero-length.
+                         if (v > inSecs) onAudioField?.(audio.id, 'source_out_secs', v);
+                       }
+                     }} />
+            </div>
+            <div className="cueinsp-row">
+              <span className="cueinsp-lbl">Nguồn</span>
+              <span className="cueinsp-dtext">
+                {audio.media_id ? `media ${audio.media_id.slice(0, 8)}` : '—'}
+              </span>
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  }
 
   // ---- several blocks selected: recolour the group ------------------------
   //

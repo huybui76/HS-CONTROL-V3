@@ -163,6 +163,8 @@ pub struct Mixer {
     slice: Vec<f32>,
     /// Current master limiter gain (1.0 = open). Instant attack, smooth release.
     limiter_gain: f32,
+    /// Master output trim in dB; see `set_master_db`. 
+    master_db: f32,
     /// The song allowed to sound. `None` = nothing from the timeline (paused,
     /// stopped, or between songs), which is what stops both bleed and the
     /// "pause keeps playing" bug.
@@ -194,6 +196,7 @@ impl Mixer {
             device_sr: None,
             alloc_avoided: 0,
             limiter_gain: 1.0,
+            master_db: 0.0,
             audible_song: None,
         }
     }
@@ -387,6 +390,7 @@ impl Mixer {
             self.slice = slice;
             // Limit the SUM, never the individual voices: per-clip gain and trim
             // are the operator's decisions and must not be altered.
+            self.apply_master_gain(out);
             self.apply_master_limiter(out, device_sr);
             return show_frame + span_show;
         }
@@ -394,6 +398,7 @@ impl Mixer {
         self.slice = slice;
 
         self.render_flat(show_frame, out, channels, device_sr);
+        self.apply_master_gain(out);
         self.apply_master_limiter(out, device_sr);
         show_frame + span_show
     }
@@ -401,11 +406,34 @@ impl Mixer {
     /// Current limiter gain, for tests and diagnostics.
     pub fn limiter_gain(&self) -> f32 { self.limiter_gain }
 
+    /// Master output gain for the show's music bus, in dB.
+    ///
+    /// Applied to the summed mix before the limiter, because the operator's slider
+    /// is about loudness of the output, not the balance between clips. Stored in dB
+    /// so the UI reads the same number the operator typed.
+    pub fn set_master_db(&mut self, db: f32) {
+        self.master_db = if db.is_finite() { db.clamp(-60.0, 6.0) } else { 0.0 };
+    }
+
+    pub fn master_db(&self) -> f32 { self.master_db }
+
+    /// Linear multiplier for the current master gain (0 at −60 dB, 1 at 0 dB). */
+    pub fn master_gain(&self) -> f32 {
+        if self.master_db <= -60.0 { 0.0 } else { 10f32.powf(self.master_db / 20.0) }
+    }
+
     /// Peak-limit the mixed block.
     ///
     /// Instant attack (a peak above the ceiling is brought down within the same
     /// sample, so nothing clips) and exponential release, which is what keeps the
     /// result continuous instead of adding the crackle a hard clamp produces.
+    /// Apply the operator's master trim to the summed mix.
+    fn apply_master_gain(&self, out: &mut [f32]) {
+        let g = self.master_gain();
+        if (g - 1.0).abs() < 1e-6 { return; }
+        for s in out.iter_mut() { *s *= g; }
+    }
+
     fn apply_master_limiter(&mut self, out: &mut [f32], device_sr: u32) {
         let release = 1.0 - (-1.0f32 / (LIMITER_RELEASE_SECS * device_sr.max(1) as f32)).exp();
         let mut gain = self.limiter_gain;
@@ -1093,6 +1121,47 @@ mod preview_policy_tests {
                 "listening to the library during a live show could mask a cue");
         assert!(preview_allowed(TransportState::Stopped));
         assert!(preview_allowed(TransportState::Paused));
+    }
+}
+
+#[cfg(test)]
+mod master_gain_tests {
+    use super::*;
+
+    fn mixer() -> Mixer { Mixer::new(Rate::new(30, 1)) }
+
+    #[test]
+    fn unity_by_default() {
+        let m = mixer();
+        assert_eq!(m.master_db(), 0.0);
+        assert!((m.master_gain() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn minus_six_db_is_half_amplitude() {
+        let mut m = mixer();
+        m.set_master_db(-6.0);
+        assert!((m.master_gain() - 0.5012).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_floor_is_silence_and_the_ceiling_is_clamped() {
+        let mut m = mixer();
+        m.set_master_db(-999.0);
+        assert_eq!(m.master_db(), -60.0);
+        assert_eq!(m.master_gain(), 0.0);
+        m.set_master_db(99.0);
+        assert_eq!(m.master_db(), 6.0);
+        assert!(m.master_gain() > 1.9);
+    }
+
+    #[test]
+    fn a_non_finite_value_falls_back_to_unity_instead_of_poisoning_the_bus() {
+        let mut m = mixer();
+        m.set_master_db(f32::NAN);
+        assert_eq!(m.master_db(), 0.0);
+        m.set_master_db(f32::INFINITY);
+        assert_eq!(m.master_db(), 0.0);
     }
 }
 
