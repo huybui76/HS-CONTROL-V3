@@ -1,6 +1,8 @@
 //! Tauri shell. Contains NO timing logic: it translates commands into core
 //! intents and reads snapshots back. The core owns time.
 
+mod convert;
+
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 
@@ -2701,6 +2703,80 @@ fn diagnostics(st: State<AppState>) -> serde_json::Value {
     })
 }
 
+// ---- Convert nhạc ---------------------------------------------------------
+//
+// Thin wrappers only: the transcode logic, the argument mapping and the safety
+// rules live in `convert.rs`, which is tested on its own and never touches the
+// show's audio path.
+
+#[tauri::command]
+async fn ffmpeg_status() -> convert::FfmpegStatus {
+    tauri::async_runtime::spawn_blocking(convert::status_cmd)
+        .await
+        .unwrap_or_else(|e| convert::FfmpegStatus {
+            ok: false,
+            version: String::new(),
+            source: format!("lỗi: {e}"),
+            formats: Vec::new(),
+            ffmpeg: String::new(),
+            ffprobe: String::new(),
+        })
+}
+
+/// Probe files and folders. Probing shells out to ffprobe per file, so it runs off
+/// the async runtime's threads: a folder with hundreds of files must never block
+/// the UI's IPC.
+#[tauri::command]
+async fn convert_probe(
+    st: State<'_, convert::ConvertState>, paths: Vec<String>, recursive: Option<bool>,
+) -> Result<Vec<convert::ProbedFile>, String> {
+    let state = st.inner().clone();
+    let recursive = recursive.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || convert::probe_cmd(&state, paths, recursive))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn convert_files(st: State<convert::ConvertState>) -> Vec<convert::ProbedFile> {
+    convert::files_cmd(&st)
+}
+
+#[tauri::command]
+fn convert_clear(st: State<convert::ConvertState>, ids: Vec<String>) {
+    convert::clear_cmd(&st, ids);
+}
+
+#[tauri::command]
+async fn convert_start(
+    app: tauri::AppHandle, st: State<'_, convert::ConvertState>,
+    options: convert::ConvertOptions, file_ids: Vec<String>,
+) -> Result<usize, String> {
+    // Starting is quick (it only spawns threads), but the writability probe and the
+    // encoder check touch the filesystem, so keep them off the UI thread.
+    let state = st.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        convert::start_cmd(app, &state, options, file_ids)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn convert_pause(st: State<convert::ConvertState>) {
+    convert::pause_cmd(&st);
+}
+
+#[tauri::command]
+fn convert_resume(st: State<convert::ConvertState>) {
+    convert::resume_cmd(&st);
+}
+
+#[tauri::command]
+fn convert_cancel(st: State<convert::ConvertState>) {
+    convert::cancel_cmd(&st);
+}
+
 /// Intercept a window close. A dirty project is never discarded silently: the
 /// window is kept open and the frontend is told to run its own unsaved guard.
 fn handle_close_request(window: &tauri::Window, event: &tauri::WindowEvent) {
@@ -3067,6 +3143,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(convert::ConvertState::default())
         .manage(st)
         .on_window_event(handle_close_request)
 
@@ -3092,7 +3169,9 @@ pub fn run() {
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
             add_folder, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
-            ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status
+            ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status,
+            ffmpeg_status, convert_probe, convert_files, convert_clear,
+            convert_start, convert_pause, convert_resume, convert_cancel
         ])
         .setup(|app| {
             place_window_top_left(&app.handle());
@@ -3102,14 +3181,25 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             eprintln!("[runevent] {:?}", std::mem::discriminant(&event));
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                let st: tauri::State<AppState> = app.state();
-                let dirty = { st.lock().dirty };
-                eprintln!("[exit] ExitRequested seen, dirty = {dirty}");
-                if dirty {
-                    eprintln!("[exit] vetoed: project is dirty");
-                    api.prevent_exit();
+            match event {
+                tauri::RunEvent::ExitRequested { api, .. } => {
+                    let st: tauri::State<AppState> = app.state();
+                    let dirty = { st.lock().dirty };
+                    eprintln!("[exit] ExitRequested seen, dirty = {dirty}");
+                    if dirty {
+                        eprintln!("[exit] vetoed: project is dirty");
+                        api.prevent_exit();
+                    }
                 }
+                // The app is really going away: an orphaned ffmpeg would keep
+                // encoding after the window closed, and its `.part` file would be
+                // left behind with no thread alive to delete it.
+                tauri::RunEvent::Exit => {
+                    if let Some(cs) = app.try_state::<convert::ConvertState>() {
+                        convert::shutdown(&cs);
+                    }
+                }
+                _ => {}
             }
         });
 }

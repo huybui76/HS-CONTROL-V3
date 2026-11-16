@@ -10,6 +10,7 @@ import SidePanel, { type SideTab } from './SidePanel';
 import LtcPanel from './LtcPanel';
 import LeftColumn, { type LeftView } from './LeftColumn';
 import Inspector from './Inspector';
+import ConvertPanel from './ConvertPanel';
 import CueListDrawer from './CueListDrawer';
 import MenuBar, { type ToolPanel } from './MenuBar';
 import { useSidebarWidths, SIDEBAR_DEFAULT } from './useSidebarWidths';
@@ -558,6 +559,34 @@ export default function App() {
     };
   }, []);
 
+  /**
+   * The unsaved-changes guard for a window close.
+   *
+   * This used to live inside ProjectBar, which is only mounted while the File
+   * menu is open: closing the window with the menu shut vetoed the exit and then
+   * nothing happened. The listener has to exist for the whole session.
+   */
+  useEffect(() => {
+    if (!api.isTauri) return;
+    let un: (() => void) | undefined;
+    (async () => {
+      const { listen } = await import('@tauri-apps/api/event');
+      un = await listen('close-requested-dirty', async () => {
+        try {
+          const { ask } = await import('@tauri-apps/plugin-dialog');
+          const ok = await ask(
+            'Project có thay đổi chưa lưu. Vẫn đóng và mất các thay đổi đó?',
+            {
+              title: 'Đóng app', kind: 'warning',
+              okLabel: 'Đóng, bỏ thay đổi', cancelLabel: 'Huỷ',
+            });
+          if (ok) await api.quitNow();
+        } catch { /* dialog plugin unavailable: stay open rather than lose work */ }
+      });
+    })().catch(() => { /* event API unavailable */ });
+    return () => { un?.(); };
+  }, []);
+
   // keyboard: mirrors the reference's verified shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -700,15 +729,18 @@ export default function App() {
         onStatus={setStatus}
       />
 
-      {toolPanel && (
+      {toolPanel === 'conv' && (
+        <ConvertPanel onClose={() => setToolPanel(null)} onStatus={setStatus} />
+      )}
+      {toolPanel === 'osc' && (
         <div className="toolpanel" data-testid="tool-panel">
           <header>
             <span className="dot-blue" />
-            <h4>{toolPanel === 'osc' ? 'GIÁM SÁT OSC' : 'CONVERT NHẠC'}</h4>
+            <h4>GIÁM SÁT OSC</h4>
             <div className="tp-tabs">
               <button className={toolPanel === 'osc' ? 'on' : ''}
                       data-testid="tp-osc" onClick={() => setToolPanel('osc')}>Giám sát OSC</button>
-              <button className={toolPanel === 'conv' ? 'on' : ''}
+              <button className=""
                       data-testid="tp-conv" onClick={() => setToolPanel('conv')}>Convert nhạc</button>
             </div>
             <button className="tp-x" data-testid="tp-close"
@@ -716,9 +748,7 @@ export default function App() {
           </header>
           <div className="tp-body">
             <b>PANEL TRỐNG</b>
-            <span>{toolPanel === 'osc'
-              ? 'chưa có chức năng — sẽ nối vào sau'
-              : 'chưa có chức năng — chuyển định dạng file audio'}</span>
+            <span>chưa có chức năng — sẽ nối vào sau</span>
           </div>
         </div>
       )}

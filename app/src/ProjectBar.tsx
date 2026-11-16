@@ -44,23 +44,8 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
     return () => clearInterval(id);
   }, [refresh]);
 
-  // The window close is intercepted in Rust when the project is dirty. The same
-  // guard the buttons use runs here, so quitting cannot silently discard work.
-  useEffect(() => {
-    if (!api.isTauri) return;
-    let unlisten: (() => void) | undefined;
-    (async () => {
-      const { listen } = await import('@tauri-apps/api/event');
-      unlisten = await listen('close-requested-dirty', async () => {
-        const ok = await confirmAsync(
-          'Project có thay đổi chưa lưu. Vẫn đóng và mất các thay đổi đó?',
-          'Đóng, bỏ thay đổi', 'Huỷ'
-        );
-        if (ok) { await api.quitNow(); }
-      });
-    })().catch(() => { /* event API unavailable */ });
-    return () => { unlisten?.(); };
-  }, []);
+  // The window-close guard for a dirty project lives in App: this component only
+  // exists while the File menu is open, so a listener here missed every close.
 
   /**
    * Ask for a project path.

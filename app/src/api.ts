@@ -204,6 +204,63 @@ export interface MonitorLine {
   dir?: 'in' | 'out';
 }
 
+// ---- Convert nhạc ---------------------------------------------------------
+
+export type ConvertFormat = 'wav' | 'aiff' | 'flac' | 'mp3' | 'm4a' | 'ogg' | 'opus';
+export type ConvertConflict = 'rename' | 'overwrite' | 'skip';
+export type ConvertStatus =
+  | 'waiting' | 'running' | 'done' | 'error' | 'skipped' | 'cancelled';
+
+export interface ConvertFile {
+  id: string;
+  path: string;
+  relative_path: string;
+  format: string;
+  duration_sec: number;
+  sample_rate: number;
+  channels: number;
+  bit_depth: number | null;
+  size_bytes: number;
+  error: string | null;
+}
+
+export interface FfmpegStatus {
+  ok: boolean;
+  version: string;
+  source: 'sidecar' | 'system' | 'none' | string;
+  /** Containers the installed FFmpeg can actually write. */
+  formats: string[];
+  ffmpeg: string;
+  ffprobe: string;
+}
+
+export interface ConvertOptions {
+  format: ConvertFormat;
+  quality: string;
+  out_dir: string;
+  keep_structure: boolean;
+  keep_metadata: boolean;
+  on_conflict: ConvertConflict;
+  reveal_when_done: boolean;
+}
+
+export interface ConvertProgress {
+  file_id: string;
+  status: ConvertStatus;
+  percent: number;
+  overall_done: number;
+  overall_total: number;
+  message?: string | null;
+}
+
+export interface ConvertFinished {
+  done: number;
+  error: number;
+  skipped: number;
+  cancelled: number;
+  out_dir: string;
+}
+
 const isTauri = typeof (globalThis as any).__TAURI_INTERNALS__ !== 'undefined';
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -405,5 +462,18 @@ export const api = {
   deleteProjectFile: () => call<string>('delete_project_file'),
   /** Save (if dirty) and quit the app. */
   saveAndQuit: () => call<void>('save_and_quit'),
+  // Convert nhạc. Every call is independent of the show: no project, mixer or
+  // timeline state is touched.
+  ffmpegStatus: () => call<FfmpegStatus>('ffmpeg_status'),
+  /** `recursive: false` adds only the top-level files of a folder. */
+  convertProbe: (paths: string[], recursive = true) =>
+    call<ConvertFile[]>('convert_probe', { paths, recursive }),
+  convertFiles: () => call<ConvertFile[]>('convert_files'),
+  convertClear: (ids: string[]) => call<void>('convert_clear', { ids }),
+  convertStart: (options: ConvertOptions, fileIds: string[]) =>
+    call<number>('convert_start', { options, fileIds }),
+  convertPause: () => call<void>('convert_pause'),
+  convertResume: () => call<void>('convert_resume'),
+  convertCancel: () => call<void>('convert_cancel'),
   load: (path: string) => call<void>('load_project', { path }),
 };
