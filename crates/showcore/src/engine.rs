@@ -339,12 +339,19 @@ impl PlaybackEngine {
     /// Drain inbound OSC *and apply the mapping*. This is the call the tick loop
     /// uses; `pump_osc_input` only logs, which is what the diagnostics view wants.
     pub fn pump_osc_and_apply(&mut self, max: usize) -> usize {
-        let n = self.pump_osc_input(max);
-        if n == 0 { return 0; }
-        let start = self.osc_in_log.len().saturating_sub(n);
-        let events: Vec<OscEvent> = self.osc_in_log[start..].to_vec();
+        let events = self.pump_osc_events(max);
+        self.apply_osc_events(&events)
+    }
+
+    /// Run the binding map and the AUTO TRIGGER pass over events already drained.
+    ///
+    /// Split from the pump so the host can inspect the same messages (learning an
+    /// address, creating a cue for a clip heard for the first time) without
+    /// draining the listener twice.
+    pub fn apply_osc_events(&mut self, events: &[OscEvent]) -> usize {
+        if events.is_empty() { return 0; }
         let mut fired = 0usize;
-        for ev in &events {
+        for ev in events {
             match self.osc_map.apply(ev) {
                 MapResult::Fired(m) => {
                     self.perform_remote(&m.action, m.at_secs);
@@ -353,7 +360,20 @@ impl PlaybackEngine {
                 MapResult::Suppressed { .. } | MapResult::Unmapped => {}
             }
         }
-        fired + self.auto_trigger_from(&events)
+        fired + self.auto_trigger_from(events)
+    }
+
+    /// Drain the listener and hand back exactly the events that arrived.
+    ///
+    /// The host needs the messages themselves — to learn an address, to create a
+    /// cue for a clip heard for the first time — not just the count. Callers that
+    /// also want the mapping and auto-trigger passes use `pump_osc_and_apply`
+    /// instead, which drains through this method.
+    pub fn pump_osc_events(&mut self, max: usize) -> Vec<OscEvent> {
+        let n = self.pump_osc_input(max);
+        if n == 0 { return Vec::new(); }
+        let start = self.osc_in_log.len().saturating_sub(n);
+        self.osc_in_log[start..].to_vec()
     }
 
     /// Fire cues whose OSC address was just received.

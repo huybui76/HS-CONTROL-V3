@@ -106,6 +106,39 @@ pub struct Inner {
     pub audible_published: Option<Option<String>>,
     /// Wall time the last `sync_timeline_audio` held the mixer lock, in µs.
     pub last_sync_us: f64,
+    /// The one armed OSC learn, if any.
+    pub learn: showcore::learn::OscLearn,
+    /// Resolume's composition map, re-read at most every few seconds.
+    pub resolume: Option<(std::time::Instant, showcore::resolume_map::CompositionMap)>,
+}
+
+impl Inner {
+    /// Resolume's clip table, re-reading the `.avc` only when it could have
+    /// changed. A show keeps this on a hot path (every learn and every inbound
+    /// connect), so it must not stat and parse on every call.
+    fn resolume_map(&mut self, force: bool) -> showcore::resolume_map::CompositionMap {
+        let stale = match &self.resolume {
+            Some((at, _)) => force || at.elapsed() > std::time::Duration::from_secs(2),
+            None => true,
+        };
+        if stale {
+            self.resolume = Some((std::time::Instant::now(), showcore::resolume_map::load(None)));
+        }
+        self.resolume.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+    }
+
+    /// Publish a document mutation that happened outside `edit()`.
+    ///
+    /// Recording and learning are performance data: they are not undoable, so they
+    /// must not push a snapshot — but they still have to reach the scheduler, the
+    /// dirty flag and the UI.
+    fn touch_performance(&mut self) {
+        self.project.revision = self.project.revision.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        let snap = self.project.clone();
+        self.engine.replace_project(snap);
+    }
 }
 
 impl AppState {
@@ -204,6 +237,26 @@ impl Inner {
     }
 }
 
+/// True when a `connect 1` (or float 1.0) arrived on a clip or column address.
+fn connect_arg_one(ev: &showcore::osc_in::OscEvent) -> Option<i32> {
+    let a = ev.address.trim();
+    if !a.starts_with("/composition/") || !a.ends_with("/connect") { return None; }
+    match ev.args.first()? {
+        showcore::osc_in::OscArgValue::Int(v) if *v == 1 => Some(1),
+        showcore::osc_in::OscArgValue::Float(v) if (*v - 1.0).abs() < 0.005 => Some(1),
+        _ => None,
+    }
+}
+
+/// Faders and wheels are continuous; keys and program changes are not.
+fn keys_is_continuous(key: &showcore::model::MidiControlKey) -> bool {
+    matches!(
+        key.kind,
+        showcore::model::MidiControlKind::ControlChange
+            | showcore::model::MidiControlKind::PitchBend
+    )
+}
+
 /// The master tick loop. This is the ONLY place the scheduler advances.
 /// It runs on a dedicated thread so playback is independent of the UI event
 /// loop: minimising or hiding the window cannot stall the show.
@@ -227,52 +280,142 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                         .collect();
                     // Only advance the show while actually playing; a paused or
                     // stopped transport must not consume scheduler passes.
-                    // drain inbound OSC every tick; non-blocking
-                    g.engine.pump_osc_and_apply(64);
+                    // Inbound OSC. Drained once, then inspected twice: the host
+                    // needs the raw messages (to learn an address, to create a cue
+                    // for a clip heard for the first time) and the engine needs
+                    // them for the binding map and AUTO TRIGGER.
+                    let frame_now = g.engine.playhead(&g.project.active_folder_id);
+                    let osc_events = g.engine.pump_osc_events(64);
+                    if !osc_events.is_empty() {
+                        let mut touched = false;
+                        for ev in &osc_events {
+                            // Learn: does this message belong to the armed cue?
+                            let result = g.learn.feed(showcore::learn::LearnInput::Osc {
+                                event: ev, frame: frame_now,
+                            });
+                            match result {
+                                showcore::learn::LearnResult::Bound { cue_id, address, args } => {
+                                    if let Some(cue) = g.project.cues.get_mut(&cue_id) {
+                                        cue.osc_address = address.clone();
+                                        cue.default_args = args;
+                                    }
+                                    // Clip name and length come from Resolume's own
+                                    // composition file, which is where the reference
+                                    // gets its "6.999 s".
+                                    let map = g.resolume_map(false);
+                                    let nominal = g.project.rate.nominal().max(1) as f64;
+                                    let clip = showcore::resolume_map::clip_for_address(&map.clips, &address)
+                                        .cloned();
+                                    if let (Some(cue), Some(clip)) = (g.project.cues.get_mut(&cue_id), clip) {
+                                        cue.clip_name = Some(clip.name.clone());
+                                        if clip.duration_secs > 0.0 {
+                                            cue.video_length_frames =
+                                                Some((clip.duration_secs * nominal).round() as u64);
+                                            cue.length_source = showcore::model::LengthSource::Resolume;
+                                        }
+                                    }
+                                    touched = true;
+                                }
+                                showcore::learn::LearnResult::PianoHint { cue_id } => {
+                                    if let Some(cue) = g.project.cues.get_mut(&cue_id) {
+                                        if !cue.piano_choice_made {
+                                            cue.default_mode = showcore::CueMode::Hold;
+                                            cue.piano_detected = true;
+                                            touched = true;
+                                        }
+                                    }
+                                }
+                                showcore::learn::LearnResult::Idle => {}
+                            }
+
+                            // The first time a connect address is heard, it becomes
+                            // a real cue in the song's list. Deduped by address, so
+                            // an echo adds nothing.
+                            if let Some(v) = connect_arg_one(ev) {
+                                let _ = v;
+                                let name = showcore::resolume_map::clip_for_address(
+                                        &g.resolume_map(false).clips, ev.address.trim())
+                                    .map(|c| c.name.clone());
+                                let song = g.project.active_folder_id.clone();
+                                if let Some(id) = g.project.cue_for_inbound_connect(
+                                    &song, ev.address.trim(), name.as_deref()) {
+                                    // Fill in the clip length the first time only.
+                                    let map = g.resolume_map(false);
+                                    let nominal = g.project.rate.nominal().max(1) as f64;
+                                    let clip = showcore::resolume_map::clip_for_address(
+                                        &map.clips, ev.address.trim()).cloned();
+                                    if let (Some(cue), Some(clip)) = (g.project.cues.get_mut(&id), clip) {
+                                        if cue.clip_name.is_none() { cue.clip_name = Some(clip.name.clone()); }
+                                        if cue.video_length_frames.is_none() && clip.duration_secs > 0.0 {
+                                            cue.video_length_frames =
+                                                Some((clip.duration_secs * nominal).round() as u64);
+                                            cue.length_source = showcore::model::LengthSource::Resolume;
+                                        }
+                                    }
+                                    touched = true;
+                                }
+                            }
+                        }
+                        // AUTO TRIGGER and the binding map still see every message.
+                        g.engine.apply_osc_events(&osc_events);
+                        if touched { g.touch_performance(); }
+                    }
+
                     // MIDI capture. Events are drained on the tick thread (never on
                     // the `midir` callback) so the document is only touched here,
-                    // under the one lock, and a capture lands on the timeline in the
+                    // under the one lock, and a block lands on the timeline in the
                     // same frame it was played.
                     if g.engine.midi_listener_active() {
                         let frame = g.engine.playhead(&g.project.active_folder_id);
                         let song = g.project.active_folder_id.clone();
                         let evs = g.engine.pump_midi_input(256);
-                        if g.engine.midi_recording() && !evs.is_empty() {
-                            // Temporary adapter: the recorder now hands back
-                            // gestures, and turning them into real cues lands in
-                            // the next step. Until then a press is still drawn as a
-                            // capture of the fixed default length.
-                            let mut made: Vec<showcore::model::midi_capture::MidiCapture> = Vec::new();
-                            for ev in &evs {
-                                let gestures = g.engine.record_midi_event(ev, frame);
-                                for gs in gestures {
-                                    if gs.phase != showcore::record::GesturePhase::Press { continue; }
-                                    let lane = match g.project.midi_lane_for(&song, &gs.key) {
-                                        Ok(l) => l, Err(_) => continue,
-                                    };
-                                    made.push(showcore::model::midi_capture::MidiCapture {
-                                        id: format!("mc-{}-{}", gs.key.number, gs.start_frame),
-                                        lane_id: lane,
-                                        folder_id: song.clone(),
-                                        start_frame: gs.start_frame,
-                                        duration_frames: gs.duration_frames.max(1),
-                                        value_start: gs.value_start,
-                                        value_end: gs.value_end,
-                                        channel: gs.channel,
-                                        kind: gs.kind,
-                                        recorded_at_frame: gs.start_frame,
+                        let mut touched = false;
+                        for ev in &evs {
+                                // A press arms learn for a cue that has no address, so
+                                // the operator never has to aim first: press the key,
+                                // click the clip. A cue that is already mapped is left
+                                // alone, which is what stops a re-press from remapping.
+                                if ev.on {
+                                    let key = ev.key();
+                                    let unbound = g.project.cues.values().find(|c| {
+                                        c.folder_id.as_deref() == Some(song.as_str())
+                                            && c.midi_key.as_ref() == Some(&key)
+                                            && c.osc_address.trim().is_empty()
+                                    }).map(|c| c.id.clone());
+                                    if let Some(id) = unbound {
+                                        let kind = if keys_is_continuous(&key) {
+                                            showcore::learn::LearnKind::Cc
+                                        } else {
+                                            showcore::learn::LearnKind::Note
+                                        };
+                                        g.learn.arm(&id, Some(key.clone()), kind);
+                                    }
+                                    let _ = g.learn.feed(showcore::learn::LearnInput::Midi {
+                                        note_on: ev.on,
+                                        kind: ev.kind,
+                                        key: &ev.key(),
+                                        value: ev.value,
+                                        frame,
                                     });
                                 }
-                            }
-                            if !made.is_empty() {
-                                for c in made { g.project.add_midi_capture(c); }
-                                g.project.revision = g.project.revision.wrapping_add(1);
-                                g.revision = g.revision.wrapping_add(1);
-                                g.dirty = true;
-                                let snap = g.project.clone();
-                                g.engine.replace_project(snap);
+                                if g.engine.midi_recording() {
+                                    for gs in g.engine.record_midi_event(ev, frame) {
+                                        if showcore::midi_record::apply(&mut g.project, &song, &gs).is_ok() {
+                                            touched = true;
+                                        }
+                                    }
+                                }
+                        }
+                        // A fader that stops moving must still close its block.
+                        if g.engine.midi_recording() {
+                            let gestures = g.engine.tick_midi_recorder(frame);
+                            for gs in gestures {
+                                if showcore::midi_record::apply(&mut g.project, &song, &gs).is_ok() {
+                                    g.touch_performance();
+                                }
                             }
                         }
+                        if touched { g.touch_performance(); }
                     }
                     if let Some(b) = &g.audio_bridge {
                         b.publish(g.engine.clock_position_for_audio());
@@ -451,6 +594,18 @@ fn cue_dtos(g: &Inner) -> Vec<CueDto> {
         cue_enabled: c.enabled,
         smpte_frame: c.smpte_frame,
         osc_out_ids: c.osc_out_ids.clone(),
+        midi_key: c.midi_key.as_ref().map(|k| format!(
+            "{} · ch{} · {} {}", k.port, k.channel, k.kind.as_str(), k.number)),
+        midi_track: c.midi_track.clone(),
+        video_length_frames: c.video_length_frames,
+        clip_name: c.clip_name.clone(),
+        length_source: match c.length_source {
+            showcore::model::LengthSource::Default => "default",
+            showcore::model::LengthSource::Resolume => "resolume",
+            showcore::model::LengthSource::Manual => "manual",
+        },
+        piano: c.default_mode == showcore::CueMode::Hold,
+        recorded_cue: c.midi_key.is_some(),
     }).collect()
 }
 
@@ -470,6 +625,8 @@ fn instance_dtos(g: &Inner) -> Vec<InstanceDto> {
         protocol: i.protocol.as_str(),
         hidden: i.hidden,
         color: i.color.clone(),
+        envelope: i.envelope.iter().map(|p| EnvPointDto { at: p.at, value_milli: p.value_milli }).collect(),
+        recorded: i.recorded,
     }).collect();
     list.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
     list
@@ -620,6 +777,17 @@ struct InstanceDto {
     /// Per-block colour override. Absent means "follow the cue".
     #[serde(skip_serializing_if = "Option::is_none")]
     color: Option<String>,
+    /// The block's envelope, in thousandths of `0..=1000`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    envelope: Vec<EnvPointDto>,
+    /// True for a block a MIDI gesture created. Not covered by undo.
+    recorded: bool,
+}
+
+#[derive(serde::Serialize)]
+struct EnvPointDto {
+    at: u64,
+    value_milli: u16,
 }
 
 #[derive(serde::Serialize)]
@@ -640,6 +808,39 @@ struct CueDto {
     smpte_frame: Option<u64>,
     /// Selected OSC outputs by id; `null` = legacy "every enabled output".
     osc_out_ids: Option<Vec<String>>,
+    /// The MIDI control this cue was recorded from, as `port · ch · kind · number`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    midi_key: Option<String>,
+    /// The record row (`r{N}`) this cue owns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    midi_track: Option<String>,
+    /// Clip length from Resolume's composition file, in frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video_length_frames: Option<u64>,
+    /// Clip name from the same file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clip_name: Option<String>,
+    /// Where the length came from: `default`, `resolume` or `manual`.
+    length_source: &'static str,
+    /// True when this cue is in Piano mode.
+    piano: bool,
+    /// True when this cue is a recorded (performance) cue, outside undo.
+    recorded_cue: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ResolumeClipDto {
+    layer: u16,
+    column: u16,
+    name: String,
+    duration_secs: f64,
+}
+
+#[derive(serde::Serialize)]
+struct ResolumeMapDto {
+    file: Option<String>,
+    clips: Vec<ResolumeClipDto>,
+    error: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -1092,7 +1293,7 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                 apply_cue_field(c, &field, value)?;
             }
             // private to this appearance
-            "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "hidden" | "protocol" | "color" => {
+            "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "hidden" | "protocol" | "color" | "envelope" => {
                 let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
                 match field.as_str() {
                     "start_frame" => inst.start_frame = value.as_u64().unwrap_or(0),
@@ -1106,6 +1307,13 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                     "protocol" => inst.protocol = parse_protocol(value.as_str().unwrap_or("osc")),
                     // An empty value clears the override, so the block follows the
                     // cue's colour again.
+                    "envelope" => {
+                        let pts: Vec<showcore::model::EnvPoint> = serde_json::from_value(value)
+                            .map_err(|e| format!("bad envelope: {e}"))?;
+                        inst.envelope = pts.into_iter()
+                            .map(|p| showcore::model::EnvPoint::clamped(p.at, p.value_milli))
+                            .collect();
+                    }
                     "color" => {
                         let v = value.as_str().unwrap_or_default().trim().to_string();
                         inst.color = if v.is_empty() { None } else {
@@ -1163,7 +1371,11 @@ fn apply_cue_field(c: &mut Cue, field: &str, value: serde_json::Value) -> Result
         "default_enabled" | "enabled" => c.default_enabled = value.as_bool().unwrap_or(true),
         "default_duration_frames" | "duration_frames" =>
             c.default_duration_frames = value.as_u64().unwrap_or(1).max(1),
-        "default_mode" | "mode" => c.default_mode = parse_mode(value.as_str().unwrap_or("trigger")),
+        "default_mode" | "mode" => {
+            c.default_mode = parse_mode(value.as_str().unwrap_or("trigger"));
+            // An explicit choice is final: Piano detection must not overwrite it.
+            c.piano_choice_made = true;
+        }
         "default_protocol" | "protocol" =>
             c.default_protocol = parse_protocol(value.as_str().unwrap_or("osc")),
         "default_args" | "args" =>
@@ -1177,6 +1389,22 @@ fn apply_cue_field(c: &mut Cue, field: &str, value: serde_json::Value) -> Result
                 serde_json::Value::Null => None,
                 v => Some(v.as_u64().ok_or_else(|| format!("bad smpte frame {v:?}"))?),
             };
+        }
+        // Clip length typed by the operator. Metadata only: it never changes how
+        // long a block is, and it records that the number is theirs, not Resolume's.
+        "video_length_frames" => {
+            c.video_length_frames = match value {
+                serde_json::Value::Null => None,
+                v => Some(v.as_u64().ok_or_else(|| format!("bad video length {v:?}"))?),
+            };
+            c.length_source = if c.video_length_frames.is_some() {
+                showcore::model::LengthSource::Manual
+            } else {
+                showcore::model::LengthSource::Default
+            };
+        }
+        "clip_name" => {
+            c.clip_name = value.as_str().filter(|s| !s.trim().is_empty()).map(|s| s.to_string());
         }
         // Per-cue output routing. An explicit empty list means "nowhere", which is
         // a real operator choice and must not decay back to "everything".
@@ -2946,31 +3174,141 @@ fn midi_disarm(st: State<AppState>) -> Result<(), String> {
     let song = g.project.active_folder_id.clone();
     let gestures = g.engine.flush_midi_recording(frame);
     g.engine.stop_midi_listener();
-    let mut next = g.project.midi_captures.len();
-    edit(&mut g, |p| {
-        for gs in gestures {
-            if gs.phase != showcore::record::GesturePhase::Release { continue; }
-            let lane = match p.midi_lane_for(&song, &gs.key) {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            next += 1;
-            p.midi_captures.push(showcore::model::midi_capture::MidiCapture {
-                id: format!("mc-disarm-{next}"),
-                lane_id: lane,
-                folder_id: song.clone(),
-                start_frame: gs.start_frame,
-                duration_frames: gs.duration_frames.max(1),
-                value_start: gs.value_start,
-                value_end: gs.value_end,
-                channel: gs.channel,
-                kind: gs.kind,
-                recorded_at_frame: gs.start_frame,
-            });
+    let mut touched = false;
+    for gs in gestures {
+        if showcore::midi_record::apply(&mut g.project, &song, &gs).is_ok() {
+            touched = true;
         }
-        p.revision += 1;
+    }
+    if touched { g.touch_performance(); }
+    Ok(())
+}
+
+/// Resolume's clip table, read from its composition file.
+///
+/// `file` and `error` are both reported: a missing directory is a normal state on a
+/// machine that has never run Resolume, and the Inspector must be able to say so
+/// rather than silently showing zero clips.
+#[tauri::command]
+fn resolume_map(st: State<AppState>) -> ResolumeMapDto {
+    let mut g = st.lock();
+    let map = g.resolume_map(true);
+    ResolumeMapDto {
+        file: map.file.as_ref().map(|p| p.display().to_string()),
+        clips: map.clips.iter().map(|c| ResolumeClipDto {
+            layer: c.layer + 1,
+            column: c.column + 1,
+            name: c.name.clone(),
+            duration_secs: c.duration_secs,
+        }).collect(),
+        error: map.error.clone(),
+    }
+}
+
+/// Fill a cue's clip name and length from Resolume's composition file.
+///
+/// "Lấy từ Resolume": nice-to-have, never required. A cue with no address, or an
+/// address no clip matches, reports why and changes nothing.
+#[tauri::command]
+fn resolume_apply_clip(st: State<AppState>, cue_id: String) -> Result<(), String> {
+    let mut g = st.lock();
+    let address = g.project.cues.get(&cue_id)
+        .map(|c| c.osc_address.clone())
+        .ok_or_else(|| format!("no cue {cue_id}"))?;
+    if address.trim().is_empty() {
+        return Err("cue chưa có địa chỉ OSC".into());
+    }
+    let map = g.resolume_map(true);
+    let clip = showcore::resolume_map::clip_for_address(&map.clips, &address)
+        .cloned()
+        .ok_or_else(|| match &map.error {
+            Some(e) => format!("không đọc được Resolume: {e}"),
+            None => format!("không tìm thấy clip cho {address}"),
+        })?;
+    let nominal = g.project.rate.nominal().max(1) as f64;
+    let frames = (clip.duration_secs * nominal).round() as u64;
+    edit(&mut g, |p| {
+        let cue = p.cues.get_mut(&cue_id).ok_or_else(|| format!("no cue {cue_id}"))?;
+        cue.clip_name = Some(clip.name.clone());
+        if clip.duration_secs > 0.0 {
+            cue.video_length_frames = Some(frames);
+            cue.length_source = showcore::model::LengthSource::Resolume;
+        }
         Ok(())
     })
+}
+
+/// Arm ("on") or clear ("off") OSC learning for one cue.
+///
+/// Arming a second cue replaces the first: two open windows would let one key's
+/// address bind to another key, which is the failure the short window exists for.
+#[tauri::command]
+fn midi_learn_arm(st: State<AppState>, cue_id: String, on: bool) -> Result<(), String> {
+    let mut g = st.lock();
+    if !on {
+        g.learn.disarm();
+        return Ok(());
+    }
+    let cue = g.project.cues.get(&cue_id).ok_or_else(|| format!("no cue {cue_id}"))?;
+    let key = cue.midi_key.clone();
+    let kind = match key.as_ref().map(|k| k.kind) {
+        Some(showcore::model::MidiControlKind::ControlChange)
+        | Some(showcore::model::MidiControlKind::PitchBend) => showcore::learn::LearnKind::Cc,
+        Some(_) => showcore::learn::LearnKind::Note,
+        // A plain cue: "Bấm = bản OSC" — no MIDI press needed, take the next connect.
+        None => showcore::learn::LearnKind::OscOnly,
+    };
+    g.learn.arm(&cue_id, key, kind);
+    Ok(())
+}
+
+/// The cue currently learning, if any.
+#[tauri::command]
+fn midi_learn_status(st: State<AppState>) -> Option<String> {
+    let g = st.lock();
+    g.learn.armed_cue().map(|s| s.to_string())
+}
+
+/// Set how long a learn window stays open, in milliseconds (80–600).
+#[tauri::command]
+fn set_learn_window_ms(st: State<AppState>, ms: u64) -> Result<(), String> {
+    let mut g = st.lock();
+    g.project.midi.learn_window_ms = ms.clamp(80, 600);
+    let window = g.project.midi.learn_window_ms;
+    g.learn.set_window_ms(window);
+    g.dirty = true;
+    Ok(())
+}
+
+/// Merge duplicate cues: same address, same start, **not** recorded by MIDI.
+///
+/// Two keys may legitimately share one Resolume address, each on its own row, so a
+/// cue with a `midi_key` is never touched. This only collapses the true duplicates
+/// a show accumulates — the same cue appearing twice at one instant.
+#[tauri::command]
+fn dedupe_cues(st: State<AppState>) -> Result<usize, String> {
+    let mut g = st.lock();
+    let mut removed = 0usize;
+    edit(&mut g, |p| {
+        let mut seen: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
+        let mut doomed: Vec<String> = Vec::new();
+        let mut keys: Vec<_> = p.instances.values().cloned().collect();
+        keys.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
+        for inst in &keys {
+            let Some(cue) = p.cues.get(&inst.cue_id) else { continue };
+            if cue.midi_key.is_some() { continue; }
+            let address = cue.osc_address.trim().to_string();
+            if address.is_empty() { continue; }
+            if !seen.insert((address, inst.start_frame)) {
+                doomed.push(inst.id.clone());
+            }
+        }
+        removed = doomed.len();
+        for id in doomed { p.remove_instance(&id); }
+        if removed > 0 { p.revision += 1; }
+        Ok(())
+    })?;
+    Ok(removed)
 }
 
 /// Turn capture on or off ("● Ghi" / "■ Dừng").
@@ -2981,39 +3319,26 @@ fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
         if !g.engine.midi_listener_active() {
             return Err("chưa bật cổng MIDI".into());
         }
+        // "One second" is the project's rate, never a literal 30 frames.
+        let one_second = g.project.rate.nominal().max(1) as u64;
+        g.engine.set_midi_default_frames(one_second);
         g.engine.set_midi_recording(true);
         return Ok(());
     }
     let frame = g.engine.clock().frame();
     let song = g.project.active_folder_id.clone();
-    let mut project = g.project.clone();
-    let mut next = project.midi_lanes.len();
     let gestures = g.engine.flush_midi_recording(frame);
     g.engine.set_midi_recording(false);
-    edit(&mut g, |p| {
-        for gs in gestures {
-            if gs.phase != showcore::record::GesturePhase::Release { continue; }
-            let lane = match p.midi_lane_for(&song, &gs.key) {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            next += 1;
-            p.midi_captures.push(showcore::model::midi_capture::MidiCapture {
-                id: format!("mc-flush-{next}"),
-                lane_id: lane,
-                folder_id: song.clone(),
-                start_frame: gs.start_frame,
-                duration_frames: gs.duration_frames.max(1),
-                value_start: gs.value_start,
-                value_end: gs.value_end,
-                channel: gs.channel,
-                kind: gs.kind,
-                recorded_at_frame: gs.start_frame,
-            });
+    // Closing notes are part of the take: applied outside `edit()` like every other
+    // recording, so undo can neither delete nor resurrect them.
+    let mut touched = false;
+    for gs in gestures {
+        if showcore::midi_record::apply(&mut g.project, &song, &gs).is_ok() {
+            touched = true;
         }
-        p.revision += 1;
-        Ok(())
-    })
+    }
+    if touched { g.touch_performance(); }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3166,7 +3491,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0 }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::time::Rate::FPS_30.nominal()), resolume: None }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {
@@ -3192,6 +3517,8 @@ pub fn run() {
             move_cue_to, move_folder_to, nudge_instances, set_instances_color,
             add_osc_output, set_osc_output_field, remove_osc_output, ping_osc_output,
             midi_ports, midi_arm, midi_disarm, midi_record, midi_status,
+            resolume_map, resolume_apply_clip, midi_learn_arm, midi_learn_status,
+            set_learn_window_ms, dedupe_cues,
             monitor_log, clear_monitor,
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
             save_project, load_project, delete_project_file, save_and_quit,

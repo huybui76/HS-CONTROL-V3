@@ -17,6 +17,19 @@ export interface Cue {
   smpte_frame?: number | null;
   /** Outputs this cue routes to, by id. `null` = every enabled output. */
   osc_out_ids?: string[] | null;
+  /** The MIDI control this cue was recorded from, when it is a recorded cue. */
+  midi_key?: string | null;
+  /** The record row (`r{N}`) this cue owns. */
+  midi_track?: string | null;
+  /** Clip length from Resolume's composition file, in frames. Metadata only. */
+  video_length_frames?: number | null;
+  clip_name?: string | null;
+  /** Where `video_length_frames` came from. */
+  length_source?: 'default' | 'resolume' | 'manual';
+  /** True when the cue is in Piano mode. */
+  piano?: boolean;
+  /** True when this is performance data: not covered by undo. */
+  recorded_cue?: boolean;
 }
 
 /** One appearance of a cue on a song's timeline. */
@@ -29,6 +42,23 @@ export interface CueInstance {
   hidden?: boolean;
   /** Per-block colour override; absent means "follow the cue". */
   color?: string | null;
+  /** Float envelope breakpoints, `value_milli` in 0..1000. */
+  envelope?: EnvPointDto[];
+  /** True for a block a MIDI gesture created. Not covered by undo. */
+  recorded?: boolean;
+}
+
+/** One breakpoint of a float envelope: frames from the block start, 0..1000. */
+export interface EnvPointDto { at: number; value_milli: number }
+
+/** One clip in Resolume's composition file. */
+export interface ResolumeClipDto {
+  layer: number; column: number; name: string; duration_secs: number;
+}
+
+/** Resolume's composition map, plus why it is empty when it is. */
+export interface ResolumeMapDto {
+  file: string | null; clips: ResolumeClipDto[]; error: string | null;
 }
 
 /** One appearance of an audio file on a song's timeline. */
@@ -394,6 +424,21 @@ export const api = {
   midiDisarm: () => call<void>('midi_disarm'),
   setMidiRecord: (on: boolean) => call<void>('midi_record', { on }),
   midiStatus: () => call<MidiStatus>('midi_status'),
+  /** Arm (or clear) OSC learning for one cue. Only one may be armed. */
+  midiLearnArm: (cueId: string, on: boolean) =>
+    call<void>('midi_learn_arm', { cueId, on }),
+  midiLearnStatus: () => call<string | null>('midi_learn_status'),
+  /** Learn window in milliseconds; clamped to 80–600 by the backend. */
+  setLearnWindowMs: (ms: number) => call<void>('set_learn_window_ms', { ms }),
+
+  // ---- Resolume composition file ------------------------------------------
+  /** Clip names and durations read from Resolume's `.avc`. */
+  resolumeMap: () => call<ResolumeMapDto>('resolume_map'),
+  /** "Lấy từ Resolume": fill a cue's clip name and length from the file. */
+  resolumeApplyClip: (cueId: string) =>
+    call<void>('resolume_apply_clip', { cueId }),
+  /** Merge true duplicate cues. Never touches a recorded cue. */
+  dedupeCues: () => call<number>('dedupe_cues'),
 
   // ---- monitor -----------------------------------------------------------
   monitorLog: (midi: boolean, osc: boolean, limit = 200) => call<{ lines: MonitorLine[]; midi_total: number; osc_total: number }>('monitor_log', { midi, osc, limit }),
