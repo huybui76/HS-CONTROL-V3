@@ -1464,3 +1464,38 @@ body.hs-dragging * {
 .cv-prow{display:flex;align-items:center;justify-content:space-between;gap:6px;
   font:700 10.4px ui-monospace,monospace;letter-spacing:.7px;color:#6f8298}
 .cv-prow .cv-sel{max-width:143px;font-size:10.7px}
+
+/* ---------- MIDI REC bar (above the timeline) ---------- */
+/* The record controls live next to the rows they create: pressing a key must show
+   its block land on its own row, so the button cannot be in a sidebar tab. */
+.midirecbar{display:flex;align-items:center;gap:5px;padding:4px 8px;flex:0 0 auto;
+  border-bottom:1px solid var(--line);background:#16130f;overflow:hidden}
+.mr-label{font:800 8px -apple-system,sans-serif;letter-spacing:1.4px;color:#8a6a2a;margin-right:2px}
+.mr-btn{height:21px;padding:0 8px;border:1px solid #4a3a1c;background:#241b10;color:#e8d3a3;
+  border-radius:4px;font:700 9px -apple-system,sans-serif;cursor:pointer;white-space:nowrap}
+.mr-btn:hover:not(:disabled){background:#2f2415;border-color:#6d5424;color:#ffe9b8}
+.mr-btn:disabled{opacity:.4;cursor:default}
+.mr-btn.rec{background:#f2d06f;border-color:#8a6a2a;color:#20160a}
+.mr-btn.rec.on{background:#f2495a;border-color:#7d1f27;color:#fff}
+.mr-btn.on{background:#2c5c46;border-color:#46f0b0;color:#c8ffe6}
+.mr-btn.plus{min-width:26px;padding:0 5px}
+.mr-chip{height:21px;display:inline-flex;align-items:center;padding:0 7px;
+  border:1px solid #3a2f1e;border-radius:4px;font:700 8px ui-monospace;color:#9a8a6a}
+.mr-spacer{flex:1}
+.mr-read{font:600 8.5px ui-monospace;color:#7e705a;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;max-width:40%}
+
+/* ---------- inspector: MIDI rows + envelope ---------- */
+.cueinsp-key{font:600 10.5px ui-monospace;color:#e3d3f7}
+.cueinsp-midi .cueinsp-dtext em{font-style:normal;color:#9aa0a6}
+.cueinsp-env{align-items:flex-start}
+.envwrap{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.envhint{font:600 8px ui-monospace;color:#6b7280}
+.envsvg{background:#0f0e13;border:1px solid var(--line);border-radius:4px;display:block}
+.envempty{font:600 8.5px -apple-system,sans-serif;color:#6b7280;padding:2px 4px}
+
+/* ---------- cue list badges ---------- */
+.lc-tag{display:inline-block;margin-left:4px;padding:0 3px;border-radius:2px;
+  font:700 6.5px ui-monospace;letter-spacing:.4px;vertical-align:1px;font-style:normal}
+.lc-tag.midi{border:1px solid #4a3670;color:#dcc2f4;background:#1a1224}
+.lc-tag.osc{border:1px solid #2f6bd8;color:#a8ccff;background:#152036}

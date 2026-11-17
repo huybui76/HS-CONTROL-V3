@@ -13,6 +13,7 @@ import Inspector from './Inspector';
 import ConvertPanel from './ConvertPanel';
 import CueListDrawer from './CueListDrawer';
 import MenuBar, { type ToolPanel } from './MenuBar';
+import MidiRecBar from './MidiRecBar';
 import { useSidebarWidths, SIDEBAR_DEFAULT } from './useSidebarWidths';
 
 // Fallback only: the authoritative rate comes from the core snapshot.
@@ -59,12 +60,30 @@ export default function App() {
   const [sideHidden, setSideHidden] = useState(() => localStorage.getItem('side.hidden') === '1');
   useEffect(() => { localStorage.setItem('side.tab', sideTab); }, [sideTab]);
   useEffect(() => { localStorage.setItem('side.hidden', sideHidden ? '1' : '0'); }, [sideHidden]);
+  /** Live MIDI input status, polled while the bar is visible. */
+  const [midiLive, setMidiLive] = useState<{ ports: string[]; recording: boolean; learning: string | null }>(
+    { ports: [], recording: false, learning: null });
   const [machine] = useState(() =>
     typeof navigator !== 'undefined' ? (navigator.platform || 'macOS') : 'macOS');
   const fps = useMemo(() => {
     const n = Number(snap.rate);
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
   }, [snap.rate]);
+  useEffect(() => {
+    if (!api.isTauri) return;
+    let alive = true;
+    const tick = () => {
+      void Promise.all([api.midiStatus(), api.midiLearnStatus()])
+        .then(([st, learning]) => {
+          if (!alive) return;
+          setMidiLive({ ports: st?.ports ?? [], recording: !!st?.recording, learning: learning ?? null });
+        })
+        .catch(() => { /* the core may be restarting */ });
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => { alive = false; window.clearInterval(id); };
+  }, []);
   const snapRef = useRef(snap);
   const cueRev = useRef(-1);
   const fpsRef = useRef(fps);
@@ -831,6 +850,29 @@ export default function App() {
             <span className="hint" data-testid="status">{status}</span>
           </div>
 
+          <MidiRecBar
+            snap={snap}
+            armedPorts={midiLive.ports}
+            recording={midiLive.recording}
+            learning={midiLive.learning}
+            selectedCueId={[...selected].find((id) => snap.cues.some((c) => c.id === id)) ?? null}
+            onRecord={(on) => {
+              void api.setMidiRecord(on)
+                .then(() => setMidiLive((m) => ({ ...m, recording: on })))
+                .catch((e) => setStatus(`không ghi được: ${e}`));
+            }}
+            onLearn={(cueId) => {
+              if (!cueId) return;
+              void api.midiLearnArm(cueId, true)
+                .then(() => setMidiLive((m) => ({ ...m, learning: cueId })))
+                .catch((e) => setStatus(`không học được: ${e}`));
+            }}
+            onScanResolume={() => { /* the bar re-reads the map itself */ }}
+            onDedupe={() => { void refreshCues(); }}
+            onAddRecordLane={() => addLane('record')}
+            onStatus={setStatus}
+          />
+
           {/* Lane toolbar: create lanes, and show which song they belong to. */}
           <div className="lanebar" data-testid="lane-toolbar">
             <span className="lanebar-label">LINE</span>
@@ -902,13 +944,6 @@ export default function App() {
                   .then(refreshCues)
                   .catch((e2) => setStatus(`không di chuyển được: ${e2}`));
               }}
-              midi={(snap.midi_captures ?? []).filter((m) => m.folder_id === activeSong)}
-              midiLaneTracks={(() => {
-                const ids = new Map((snap.midi_lanes ?? []).map((l) => [l.id, l.track]));
-                const out: Record<string, string> = {};
-                for (const [k, v] of ids) out[k] = v;
-                return out;
-              })()}
               lanes={activeLanes}
               onRemoveLane={(id) => removeLane(id)}
               onToggleLaneLock={(id, locked) => toggleLaneLock(id, locked)}

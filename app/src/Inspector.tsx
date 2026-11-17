@@ -5,7 +5,8 @@ import {
 import { frameLabel as tc, parseTimeText } from './uiFormat';
 import { PALETTE_70, normaliseHex } from './cuePalette';
 import { describeOscTarget } from './oscTarget';
-import type { AudioClipDto } from './api';
+import type { AudioClipDto, EnvPointDto } from './api';
+import EnvelopeEditor from './EnvelopeEditor';
 
 export const parseTc = parseTimeText;
 export { PALETTE_70, normaliseHex };
@@ -477,6 +478,60 @@ export default function Inspector({
               </span>
             )}
           </div>
+
+          {/* Row 2c — a recorded cue: what control it came from, how it learns, and
+              where its clip length comes from. Only for performance cues, because
+              an ordinary hand-made cue has none of this. */}
+          {cue.recorded_cue && (
+            <div className="cueinsp-row cueinsp-midi" data-testid="cue-midi-row">
+              <div className="cueinsp-field cueinsp-grow-name">
+                <span className="cueinsp-lbl">Phím MIDI</span>
+                <span className="cueinsp-key" data-testid="cue-midi-key">{cue.midi_key ?? '—'}</span>
+              </div>
+              <button className="cueinsp-ghost" data-testid="cue-learn"
+                      onClick={() => { void api.midiLearnArm(cue.id, true).then(onChanged); }}>
+                Học
+              </button>
+              <div className="cueinsp-field cueinsp-grow-name">
+                <span className="cueinsp-lbl">
+                  Độ dài video
+                  <i className="cueinsp-q" title="Đọc từ file composition của Resolume. Chỉ là thông tin: nó không đổi độ dài khối.">?</i>
+                </span>
+                <span className="cueinsp-dtext" data-testid="cue-video-length">
+                  {cue.video_length_frames != null
+                    ? `${(cue.video_length_frames / fps).toFixed(3)} s`
+                    : '—'}
+                  {cue.clip_name ? <em> · {cue.clip_name}</em> : null}
+                </span>
+              </div>
+              <button className="mini-btn" data-testid="cue-take-length"
+                      title="Lấy tên và độ dài clip từ Resolume"
+                      onClick={() => {
+                        void api.resolumeApplyClip(cue.id)
+                          .then(onChanged)
+                          .catch((e) => setErr(String(e)));
+                      }}>Lấy từ Resolume</button>
+              <span className="cueinsp-dtext muted" data-testid="cue-rec-note">
+                bản ghi MIDI — không nằm trong undo
+              </span>
+            </div>
+          )}
+
+          {/* Row 2d — the envelope of a recorded fader. A curve is the whole point
+              of recording a continuous control, so it is edited in place. */}
+          {instance && instance.mode === 'float' && (
+            <div className="cueinsp-row cueinsp-env" data-testid="cue-envelope-row">
+              <span className="cueinsp-lbl">Đường cong (0–1)</span>
+              <EnvelopeEditor
+                points={(instance.envelope ?? []) as EnvPointDto[]}
+                durationFrames={instance.duration_frames}
+                fps={fps}
+                onChange={(pts) => {
+                  void write(() => api.setInstanceField(instance.id, 'envelope', pts));
+                }}
+              />
+            </div>
+          )}
 
           {/* Row 3 — colour, SMPTE, hide */}
           <div className="cueinsp-row">

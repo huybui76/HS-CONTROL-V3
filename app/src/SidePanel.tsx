@@ -468,6 +468,32 @@ function MidiTab({
         })}
         {midi?.error && <div className="hint bad">{midi.error}</div>}
       </section>
+
+      <section className="sidecard" data-testid="midi-learn-settings">
+        <header><h4>HỌC ĐỊA CHỈ OSC</h4></header>
+        <div className="hint">
+          Sau khi bấm phím, app chờ Resolume báo địa chỉ trong khoảng này rồi gán vào
+          cue. Ngắn để phím kế tiếp không “ăn” mất địa chỉ của phím trước.
+        </div>
+        <label className="frow" style={{ alignItems: 'center' }}>
+          <span style={{ font: '700 8px ui-monospace', color: '#8b8a94' }}>CỬA SỔ HỌC</span>
+          <input
+            data-testid="learn-window-ms"
+            type="number" min={80} max={600} step={10}
+            defaultValue={200}
+            style={{ width: 68, height: 22 }}
+            onBlur={(e) => {
+              const v = Number(e.target.value);
+              if (!Number.isFinite(v)) return;
+              void api.setLearnWindowMs(Math.min(600, Math.max(80, v)))
+                .then(() => { e.target.value = String(Math.min(600, Math.max(80, v))); })
+                .catch(() => { /* the core clamps too */ });
+            }}
+            onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
+          />
+          <span style={{ font: '700 8px ui-monospace', color: '#6b7280' }}>ms</span>
+        </label>
+      </section>
     </>
   );
 }

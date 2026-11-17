@@ -446,7 +446,11 @@ export default function LeftColumn({
                                  onPointerCancel={endSort}>⠿</i>
                               <i className="lc-bar" style={{ background: c.color || cueColor(i) }} />
                               <div className="lc-txt">
-                                <b>{c.name}</b>
+                                <b>
+                                  {c.name}
+                                  {c.recorded_cue && <i className="lc-tag midi" title="cue ghi từ phím MIDI">MIDI</i>}
+                                  {!c.recorded_cue && c.osc_address && <i className="lc-tag osc" title="cue tạo từ OSC">OSC</i>}
+                                </b>
                                 <small>{c.osc_address || 'chưa điền địa chỉ OSC'}</small>
                               </div>
                               <span className="lc-mult" title="số lần trên timeline của bài này"

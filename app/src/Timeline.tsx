@@ -72,11 +72,6 @@ interface Props {
   cues: Cue[];
   instances: CueInstance[];
   clips: AudioClipDto[];
-  /** Recorded MIDI gestures. These are not audio clips: they live in their own
-   *  table so a record lane can be drawn without pretending to be a file. */
-  midi?: { id: string; lane_id: string; folder_id: string; start_frame: number;
-           duration_frames: number; value_start: number; value_end: number;
-           channel: number; kind: string }[];
   /** media id -> reduced peaks; absent when the decode has not finished. */
   peaks?: Record<string, [number, number][]>;
   frame: number;
@@ -111,8 +106,6 @@ interface Props {
    * working (tests, the mini window).
    */
   lanes?: LaneInfo[];
-  /** Lane id for each MIDI capture lane, so a capture finds its row. */
-  midiLaneTracks?: Record<string, string>;
   /** Show/hide a delete + lock affordance on each lane header. */
   onRemoveLane?: (id: string) => void;
   onToggleLaneLock?: (id: string, locked: boolean) => void;
@@ -134,12 +127,12 @@ interface Props {
 }
 
 export default function Timeline({
-  cues, instances, clips, midi = [], peaks = {}, frame, fps, isPlayingSong = true, selected, onSelect, onSeek,
+  cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, selected, onSelect, onSeek,
 
 
   clipboardCount = 0, pxPerFrame: pxProp, onPxPerFrame, rowHeight: rowProp, onTrim,
   onTrimCue, onCutAfter, tool: toolProp, onContextAction, onAddCueAt, onMoveInstance, onDropCue, onDropAudio,
-  lanes, midiLaneTracks = {}, onRemoveLane, onToggleLaneLock, onMoveAudio, onNudgeGroup,
+  lanes, onRemoveLane, onToggleLaneLock, onMoveAudio, onNudgeGroup,
 }: Props) {
   const cv = useRef<HTMLCanvasElement | null>(null);
   const [pxLocal, setPxLocal] = useState(4);
@@ -408,6 +401,10 @@ export default function Timeline({
       const muted = cueOff || inst.hidden === true || !inst.enabled;
       // A block may override the cue's colour, which is what makes a selected
       // group recolourable one block at a time.
+      // A recorded block whose cue has no address yet is drawn hatched with a
+      // "chưa gán" tag: the block exists and will fire nothing, which must be
+      // visible without opening the inspector.
+      const unbound = inst.recorded === true && !(cue.osc_address ?? '').trim();
       const colour = muted ? '#3a4048' : (inst.color || cue.color || '#46f0b0');
       ctx.globalAlpha = muted ? 0.55 : 0.95;
       // Light-to-dark wash with white lettering, as approved in the preview.
@@ -417,10 +414,11 @@ export default function Timeline({
       ctx.fillStyle = fill;
       ctx.fillRect(x, y + 4, w, h - 8);
       // Hatching is the visual grammar for "this block exists but sends nothing".
-      if (inst.hidden === true && w > 6) {
+      if ((inst.hidden === true || unbound) && w > 6) {
+        const stripe = unbound ? 'rgba(255,150,58,.55)' : 'rgba(255,215,102,.5)';
         ctx.save();
         ctx.beginPath(); ctx.rect(x, y + 4, w, h - 8); ctx.clip();
-        ctx.strokeStyle = 'rgba(255,215,102,.5)';
+        ctx.strokeStyle = stripe;
         ctx.lineWidth = 1;
         for (let hx = x - h; hx < x + w; hx += 6) {
           ctx.beginPath(); ctx.moveTo(hx, y + h - 4); ctx.lineTo(hx + h, y + 4); ctx.stroke();
@@ -470,6 +468,19 @@ export default function Timeline({
       if (inst.mode !== 'trigger') {
         ctx.fillStyle = inst.mode === 'hold' ? '#d29922' : '#58a6ff';
         ctx.fillRect(x, y + 4, 3, h - 8);
+      }
+      if (inst.recorded && w > 16) {
+        // `P` is Piano (the block's length is the real hold); `○` marks a block
+        // with no address, so the operator sees what will not send.
+        const tag = inst.mode === 'hold' ? 'P' : (unbound ? '○' : null);
+        if (tag) {
+          ctx.save();
+          ctx.font = '700 8px ui-monospace';
+          ctx.textAlign = 'right';
+          ctx.fillStyle = unbound ? '#ff963a' : '#d29922';
+          ctx.fillText(tag, x + w - 4, y + 13);
+          ctx.restore();
+        }
       }
     }
 
@@ -655,42 +666,6 @@ export default function Timeline({
       const hx = Math.round(xOf(dropHint.frame)) + 0.5;
       ctx.strokeStyle = dropHint.ok ? '#ff963a' : '#f85149';
       ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx, hy + hh); ctx.stroke();
-    }
-
-    // MIDI captures. Draw a block per gesture on its record lane, with a small
-    // vertical stroke whose height shows the value, so a fader ramp is readable
-    // at a glance without opening the MIDI tab.
-    for (const m of midi) {
-      const track = midiLaneTracks[m.lane_id];
-      if (!track) continue;
-      const lane = laneOfTrack(track);
-      const y = twLaneTop(lane, view);
-      const h = twHeightOf(lane, view);
-      const x = xOf(m.start_frame);
-      const w = Math.max(2, m.duration_frames * pxPerFrame);
-      if (x + w < HEADER_W || x > size.w) continue;
-      const isSel = selected.has(m.id);
-      const colour = m.kind === 'cc' ? '#f2d06f'
-        : m.kind === 'pitch_bend' ? '#8f6fe0'
-        : m.kind === 'program_change' ? '#57b8e8'
-        : '#46f0b0';
-      ctx.globalAlpha = 0.85;
-      ctx.fillStyle = colour;
-      ctx.fillRect(x, y + h * 0.28, w, h * 0.44);
-      ctx.globalAlpha = 1;
-      // The value at each end: a ramp is two heights, a note is on/off.
-      const vh = (v: number) => (h - 10) * (Math.max(0, Math.min(127, v)) / 127);
-      ctx.strokeStyle = colour;
-      ctx.beginPath();
-      ctx.moveTo(x, y + h - 5 - vh(m.value_start));
-      ctx.lineTo(x + w, y + h - 5 - vh(m.value_end));
-      ctx.stroke();
-      if (isSel) {
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x + 1, y + 5, Math.max(1, w - 2), h - 10);
-        ctx.lineWidth = 1;
-      }
     }
 
     // playhead: red when this song is the one playing, grey otherwise.
