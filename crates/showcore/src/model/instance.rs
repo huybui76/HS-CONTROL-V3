@@ -22,6 +22,32 @@ pub type InstanceId = String;
 
 fn default_true() -> bool { true }
 
+/// One breakpoint of a float envelope: a frame offset from the block start and a
+/// value in thousandths (`0..=1000`).
+///
+/// Integers rather than `f32` on purpose: the value has to survive an
+/// `Eq`-comparing scheduler action and a JSON round-trip byte-identically, and a
+/// 0.001 step is finer than any OSC fader resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvPoint {
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub value_milli: u16,
+}
+
+impl EnvPoint {
+    /// A point with its value clamped into `0..=1000`.
+    pub fn clamped(at: u64, value_milli: u16) -> Self {
+        EnvPoint { at, value_milli: value_milli.min(1000) }
+    }
+
+    /// The value as the float an OSC message carries.
+    pub fn value_f32(&self) -> f32 {
+        self.value_milli as f32 / 1000.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CueInstance {
     pub id: InstanceId,
@@ -56,6 +82,14 @@ pub struct CueInstance {
     /// green once and red once — the reason this lives here rather than on the cue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Breakpoints in `0..=1000`, offsets in frames from `start_frame`. Only a
+    /// Float block uses it; empty means "send the args once", the old behaviour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub envelope: Vec<EnvPoint>,
+    /// True when a MIDI gesture created this block. Recorded blocks are not part
+    /// of undo snapshots, so Ctrl+Z can neither delete nor resurrect them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recorded: bool,
 }
 
 impl CueInstance {
@@ -78,6 +112,8 @@ impl CueInstance {
             protocol: cue.default_protocol,
             hidden: false,
             color: None,
+            envelope: Vec::new(),
+            recorded: false,
         }
     }
 

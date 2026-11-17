@@ -140,6 +140,13 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
         value["schema_version"] = serde_json::json!(4);
     }
 
+    // v5 -> v6: recorded MIDI captures became real cues. The conversion itself is
+    // a model operation (`Project::migrate_midi_captures`) because it needs the
+    // typed document, not a JSON tree; this step only records the version.
+    if found < 6 {
+        value["schema_version"] = serde_json::json!(6);
+    }
+
     // v4 -> v5: instances gained an optional `color`. Absent means "follow the
     // cue", which is exactly how every v4 block behaved, so nothing is written:
     // the serde default is the migration. The step exists so `migrated_from` is
@@ -159,6 +166,7 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
     // reference lanes while the model would only gain one when +V ran, which was
     // how the default lanes disappeared. Normalise on every load.
     project.ensure_default_lanes();
+    project.migrate_midi_captures();
     project.validate()?;
     Ok(Loaded { project, migrated_from })
 }

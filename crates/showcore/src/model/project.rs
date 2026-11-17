@@ -7,7 +7,7 @@ use super::timeline::{Clip, Folder, TrackKind};
 use crate::time::Rate;
 
 /// Current schema version. Bump on any breaking model change and add a migration.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// A media reference. Media bytes never live in this document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -503,6 +503,67 @@ impl Project {
         self.midi_captures.push(cap);
     }
 
+    /// Convert legacy `midi_captures` into real cues and recorded instances.
+    ///
+    /// Runs once, on load of a document written before captures became cues. The
+    /// old tables are left in the type system so an older build can still read the
+    /// file, but this project stops writing them and clears its own copy, so a
+    /// second run is a no-op.
+    ///
+    /// One cue per lane (the operator's rule: one control, one row), one recorded
+    /// instance per capture on that lane's track. A capture whose lane is missing
+    /// is skipped rather than guessed at: there is nowhere to draw it.
+    pub fn migrate_midi_captures(&mut self) {
+        if self.midi_captures.is_empty() { return; }
+        let captures = std::mem::take(&mut self.midi_captures);
+        let lanes = self.midi_lanes.clone();
+        // lane id -> cue id created for it
+        let mut cue_for_lane: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut added = 0u64;
+
+        for cap in captures {
+            let Some(lane) = lanes.iter().find(|l| l.id == cap.lane_id) else { continue };
+            let cue_id = match cue_for_lane.get(&lane.id) {
+                Some(id) => id.clone(),
+                None => {
+                    added += 1;
+                    let mut id = format!("midi-cue-{}-{added}", lane.id);
+                    while self.cues.contains_key(&id) { added += 1; id = format!("midi-cue-{}-{added}", lane.id); }
+                    let mut cue = crate::model::Cue::new(id.clone(), lane.key.cue_name());
+                    cue.folder_id = Some(lane.folder_id.clone());
+                    cue.default_duration_frames = self.rate.nominal().max(1) as u64;
+                    cue.default_mode = if lane.key.kind == crate::model::MidiControlKind::ControlChange {
+                        crate::model::CueMode::Float
+                    } else {
+                        crate::model::CueMode::Trigger
+                    };
+                    cue.midi_key = Some(lane.key.clone());
+                    cue.midi_track = Some(lane.track.clone());
+                    self.cues.insert(id.clone(), cue);
+                    if let Some(f) = self.folders.iter_mut().find(|f| f.id == lane.folder_id) {
+                        f.children.push(id.clone());
+                    }
+                    cue_for_lane.insert(lane.id.clone(), id.clone());
+                    id
+                }
+            };
+            let cue = match self.cues.get(&cue_id) { Some(c) => c.clone(), None => continue };
+            let mut inst = crate::model::CueInstance::from_cue(
+                format!("midi-inst-{}-{}", cap.id, added), &cue, cap.start_frame, &lane.track);
+            inst.duration_frames = cap.duration_frames.max(1);
+            inst.recorded = true;
+            if lane.key.kind == crate::model::MidiControlKind::ControlChange {
+                inst.envelope = vec![
+                    crate::model::EnvPoint::clamped(0, milli_of(cap.value_start)),
+                    crate::model::EnvPoint::clamped(inst.duration_frames, milli_of(cap.value_end)),
+                ];
+            }
+            self.instances.insert(inst.id.clone(), inst);
+        }
+        self.midi_captures.clear();
+        if added > 0 { self.revision += 1; }
+    }
+
     /// The capture lane ids of a song, in creation order.
     pub fn midi_lane_ids(&self, song: &str) -> Vec<String> {
         self.midi_lanes.iter().filter(|l| l.folder_id == song).map(|l| l.id.clone()).collect()
@@ -944,6 +1005,12 @@ pub enum ProjectError {
     MigrationFailed { found: u32 },
     #[error("malformed project document: {0}")]
     Malformed(String),
+}
+
+
+/// A 7-bit MIDI value as an envelope value in thousandths.
+fn milli_of(v: u8) -> u16 {
+    ((v as u32 * 1000) / 127).min(1000) as u16
 }
 
 #[cfg(test)]
@@ -2140,5 +2207,55 @@ mod song_identity_tests {
         let track = p.folders[0].tracks.iter().find(|t| t.id == lane.track).unwrap();
         assert_eq!(track.kind, crate::model::TrackKind::Record);
         assert!(track.name.contains("C4"), "header names the control: {}", track.name);
+    }
+
+    #[test]
+    fn a_v5_document_loads_without_the_new_cue_fields() {
+        let json = serde_json::json!({
+            "schema_version": 5, "name": "t", "rate": {"num": 30, "den": 1},
+            "active_folder_id": "main",
+            "folders": [{"id": "main", "name": "Chính", "children": [], "tracks": []}],
+            "cues": {"c1": {"id": "c1", "folder_id": "main", "name": "OPENING"}},
+            "instances": {}
+        });
+        let p: Project = serde_json::from_value(json).unwrap();
+        let c = p.cues.get("c1").unwrap();
+        assert!(c.midi_key.is_none());
+        assert!(c.midi_track.is_none());
+        assert_eq!(c.length_source, crate::model::cue::LengthSource::Default);
+        assert!(!c.piano_detected);
+    }
+
+    #[test]
+    fn legacy_captures_become_cues_and_instances_once() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let key = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 60);
+        let lane = p.midi_lane_for(&song, &key).unwrap();
+        p.midi_captures.push(crate::model::midi_capture::MidiCapture {
+            id: "mc-1".into(), lane_id: lane.clone(), folder_id: song.clone(),
+            start_frame: 30, duration_frames: 15, value_start: 100, value_end: 0,
+            channel: 1, kind: crate::model::midi_capture::MidiControlKind::Note,
+            recorded_at_frame: 30,
+        });
+        p.migrate_midi_captures();
+        assert_eq!(p.cues.values().filter(|c| c.midi_key.is_some()).count(), 1);
+        assert_eq!(p.instances.values().filter(|i| i.recorded).count(), 1);
+        let i = p.instances.values().find(|i| i.recorded).unwrap();
+        assert_eq!((i.start_frame, i.duration_frames), (30, 15));
+        let c = p.cues.values().find(|c| c.midi_key.is_some()).unwrap();
+        assert_eq!(c.name, "MIDI C4 (60) \u{00b7} ch1");
+        // second run is a no-op
+        p.migrate_midi_captures();
+        assert_eq!(p.instances.values().filter(|i| i.recorded).count(), 1);
+    }
+
+    #[test]
+    fn env_points_clamp_to_the_unit_range() {
+        let p = crate::model::instance::EnvPoint::clamped(5, 4000);
+        assert_eq!(p, crate::model::instance::EnvPoint { at: 5, value_milli: 1000 });
+        let p = crate::model::instance::EnvPoint::clamped(5, 9000);
+        assert_eq!(p.value_milli, 1000);
     }
 }

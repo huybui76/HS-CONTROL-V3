@@ -67,6 +67,15 @@ impl MidiControlKey {
         MidiControlKey { port: port.into(), channel, kind, number }
     }
 
+    /// The cue name a recorded control gets: `C4 (60) · ch1`.
+    ///
+    /// The label is what the operator reads on the timeline row and in the cue
+    /// list, so it names the control in the same terms as the lane header, plus
+    /// the channel — two channels of one keyboard are two cues.
+    pub fn cue_name(&self) -> String {
+        format!("MIDI {} ({}) · ch{}", self.short(), self.number, self.channel)
+    }
+
     /// Human label for the lane header, e.g. `C3` or `CC7`.
     pub fn short(&self) -> String {
         match self.kind {
@@ -147,7 +156,16 @@ pub struct MidiConfig {
     /// default: opening a show must not start listening to a keyboard.
     #[serde(default)]
     pub ports: Vec<String>,
+    /// How long a learn window stays open after a press, in milliseconds.
+    ///
+    /// Short on purpose: a long window lets the next key's OSC bind itself to the
+    /// key that was just learned. 200 ms is comfortably longer than one round trip
+    /// to Resolume and far shorter than two notes played in succession.
+    #[serde(default = "default_learn_window_ms")]
+    pub learn_window_ms: u64,
 }
+
+fn default_learn_window_ms() -> u64 { 200 }
 
 #[cfg(test)]
 mod tests {

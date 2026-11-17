@@ -1,6 +1,22 @@
 use serde::{Deserialize, Serialize};
 
+use super::midi_capture::MidiControlKey;
+
 pub type CueId = String;
+
+/// Where a cue's `video_length_frames` came from, for the Inspector's provenance
+/// line. Metadata only: the clip length never changes how long a block is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LengthSource {
+    /// Nothing known; the block is the fixed one-second default.
+    #[default]
+    Default,
+    /// Read from Resolume's composition file ("Lấy từ Resolume").
+    Resolume,
+    /// Typed by the operator.
+    Manual,
+}
 
 /// How the cue behaves once triggered.
 ///
@@ -130,6 +146,39 @@ pub struct Cue {
     /// narrowing; `Some(vec![])` is the operator saying "send nowhere".
     #[serde(default)]
     pub osc_out_ids: Option<Vec<String>>,
+
+    // ---- MIDI performance layer -------------------------------------------
+    //
+    // Every cue carrying a `midi_key` — and every instance of it — is *performance
+    // data*: it is excluded from undo snapshots (see `History`), because a take
+    // must never be deleted by a Ctrl+Z aimed at something else.
+    /// The physical control this cue was recorded from. Absent on ordinary cues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_key: Option<MidiControlKey>,
+    /// The record lane (`r{N}` track) this cue owns on its song's timeline. Stored
+    /// on the cue so a row is derivable from the document alone. `None` means the
+    /// row must be recreated on the next press (lane deleted, cue duplicated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_track: Option<String>,
+    /// Clip length read from Resolume's `.avc`. Metadata only — it never changes
+    /// a block's length; the Inspector shows it and SMPTE anchoring uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_length_frames: Option<u64>,
+    /// Clip name as resolved from the composition file, for the Inspector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_name: Option<String>,
+    /// Provenance of `video_length_frames`.
+    #[serde(default)]
+    pub length_source: LengthSource,
+    /// One-shot hint: Resolume answered `connect 0` on this address, so the
+    /// control is momentary. Only ever *suggests* Piano; an explicit operator
+    /// choice (`piano_choice_made`) is final.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub piano_detected: bool,
+    /// The operator picked a mode in the Inspector, so detection must not
+    /// overwrite it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub piano_choice_made: bool,
 }
 
 fn default_true() -> bool { true }
@@ -156,7 +205,19 @@ impl Cue {
             // output, because "send to all machines" is not a safe default for a
             // cue the operator has not configured yet.
             osc_out_ids: None,
+            midi_key: None,
+            midi_track: None,
+            video_length_frames: None,
+            clip_name: None,
+            length_source: LengthSource::Default,
+            piano_detected: false,
+            piano_choice_made: false,
         }
+    }
+
+    /// True when this cue belongs to the performance layer (recorded from MIDI).
+    pub fn is_performance(&self) -> bool {
+        self.midi_key.is_some()
     }
 
     /// A cue produces output only when it actually targets something. Whether a
