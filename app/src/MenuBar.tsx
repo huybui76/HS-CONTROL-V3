@@ -229,7 +229,7 @@ export default function MenuBar(p: Props) {
             </button>
             <div className={`drop${open === 'tool' ? ' show' : ''}`} data-testid="tool-menu">
               <div className="mhead">Mở panel</div>
-              {rowItem('Giám sát OSC', 'panel trống — chờ nối chức năng', () => pick(() => p.onOpenPanel('osc')), 't-osc')}
+              {rowItem('Giám sát OSC', 'MIDI + OSC feed — mở panel ngay trên timeline', () => pick(() => p.onOpenPanel('osc')), 't-osc')}
               {rowItem('Convert nhạc', 'panel trống — chuyển định dạng audio', () => pick(() => p.onOpenPanel('conv')), 't-conv')}
             </div>
           </div>

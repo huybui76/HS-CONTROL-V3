@@ -14,6 +14,7 @@ import ConvertPanel from './ConvertPanel';
 import CueListDrawer from './CueListDrawer';
 import MenuBar, { type ToolPanel } from './MenuBar';
 import MidiRecBar from './MidiRecBar';
+import MonitorFeed from './MonitorFeed';
 import { useSidebarWidths, SIDEBAR_DEFAULT } from './useSidebarWidths';
 
 // Fallback only: the authoritative rate comes from the core snapshot.
@@ -765,9 +766,8 @@ export default function App() {
             <button className="tp-x" data-testid="tp-close"
                     onClick={() => setToolPanel(null)}>✕</button>
           </header>
-          <div className="tp-body">
-            <b>PANEL TRỐNG</b>
-            <span>chưa có chức năng — sẽ nối vào sau</span>
+          <div className="tp-body monitor">
+            <MonitorFeed />
           </div>
         </div>
       )}

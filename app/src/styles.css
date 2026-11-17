@@ -1048,6 +1048,13 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   background:repeating-linear-gradient(45deg,transparent,transparent 10px,
     rgba(255,255,255,.011) 10px,rgba(255,255,255,.011) 20px)}
 .toolpanel .tp-body b{color:#6b7280;font-size:12px;letter-spacing:1px}
+/* The monitor feed fills the panel body; the striped placeholder styling above is
+   for empty tools and must not pin this one to 120px. */
+.toolpanel .tp-body.monitor{display:block;height:auto;padding:10px 12px 12px;background:none}
+.toolpanel .tp-body.monitor .monlist{max-height:240px}
+.monitorfeed{display:flex;flex-direction:column;gap:6px}
+.monitorfeed.compact{gap:4px}
+.monitorfeed .counters .spacer{margin-left:auto}
 
 /* Row 2 must never let a fixed-width control bully the sliders. The pills and
    buttons keep their size; the two tracks take every remaining pixel. */
