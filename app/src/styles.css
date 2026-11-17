@@ -1055,6 +1055,24 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .monitorfeed{display:flex;flex-direction:column;gap:6px}
 .monitorfeed.compact{gap:4px}
 .monitorfeed .counters .spacer{margin-left:auto}
+/* The separate monitor window: its own document, so it needs the frame the app
+   shell would otherwise provide. */
+.monmini{height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);
+  font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow:hidden}
+.monmini-head{display:flex;align-items:center;gap:8px;padding:7px 10px;background:#14161b;
+  border-bottom:1px solid #23262d;flex:none}
+.monmini-head b{font-size:11px;letter-spacing:1px;color:#d5dae1}
+.monmini-head .spacer{flex:1}
+.monmini-head .dot-blue{width:8px;height:8px;border-radius:50%;background:#58a6ff;
+  box-shadow:0 0 7px rgba(88,166,255,.6);flex:none}
+.monmini-head .m2-pin{width:22px;height:20px;border:1px solid #2c3038;border-radius:3px;
+  background:#1a1d24;color:#8b949e;display:grid;place-items:center;font-size:9px}
+.monmini-head .m2-pin.on{color:#ffd166;border-color:#6b5330;background:#241f15}
+.minipanel-x{width:22px;height:20px;display:grid;place-items:center;background:#1a1d24;
+  border:1px solid #2c3038;border-radius:3px;color:#8b949e;font-size:10px;cursor:pointer}
+.monmini-body{flex:1;min-height:0;padding:8px 10px 10px;display:flex}
+.monmini-body .monitorfeed{flex:1;min-height:0}
+.monmini-body .monlist{flex:1;min-height:0;max-height:none}
 
 /* Row 2 must never let a fixed-width control bully the sliders. The pills and
    buttons keep their size; the two tracks take every remaining pixel. */

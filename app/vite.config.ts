@@ -12,6 +12,7 @@ export default defineConfig({
       input: {
         main: 'index.html',
         mini: 'mini.html',
+        monitor: 'monitor.html',
       },
     },
   },

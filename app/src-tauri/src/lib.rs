@@ -1891,6 +1891,54 @@ fn mini_set_pinned(app: tauri::AppHandle, pinned: bool) {
     }
 }
 
+/// Open (or hide) the monitor window.
+///
+/// Like `mini_toggle`, this is a second *view*: the feed is polled from the same
+/// `AppState`, so there is no second engine, clock or log. The label is `watch`
+/// rather than reusing `mini`, because the two windows have different contents
+/// and the operator may want both at once.
+#[tauri::command]
+fn monitor_toggle(app: tauri::AppHandle, show: Option<bool>) -> bool {
+    use tauri::Manager;
+    let existing = app.get_webview_window("watch");
+    if let Some(w) = existing {
+        let want = show.unwrap_or(false);
+        if want {
+            let _ = w.show();
+            let _ = w.set_focus();
+        } else {
+            let _ = w.hide();
+        }
+        return want;
+    }
+    if show == Some(false) { return false; }
+    let url = tauri::WebviewUrl::App("monitor.html".into());
+    let built = tauri::WebviewWindowBuilder::new(&app, "watch", url)
+        .title("HS Control · Giám sát")
+        // Small enough to sit beside Resolume on the same screen, resizable for
+        // a dedicated diagnostic display on the second one.
+        .inner_size(560.0, 520.0)
+        .min_inner_size(380.0, 260.0)
+        // Pinned only when the operator asks; it is a diagnostic, not the show.
+        .always_on_top(false)
+        .resizable(true)
+        .devtools(true)
+        .build();
+    match built {
+        Ok(w) => { let _ = w.set_focus(); true }
+        Err(e) => { eprintln!("[monitor] build failed: {e}"); false }
+    }
+}
+
+/// Pin/unpin the monitor window (always-on-top).
+#[tauri::command]
+fn monitor_set_pinned(app: tauri::AppHandle, pinned: bool) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("watch") {
+        let _ = w.set_always_on_top(pinned);
+    }
+}
+
 /// Quit after the frontend has run its unsaved-changes guard.
 /// Quit after the frontend has run its unsaved-changes guard.
 ///
@@ -3565,7 +3613,7 @@ pub fn run() {
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
             save_project, load_project, delete_project_file, save_and_quit,
             set_master_db, get_master_db, trim_any, cut_after, set_audio_field, diagnostics,
-            transport, cues, mini_toggle, mini_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
+            transport, cues, mini_toggle, mini_set_pinned, monitor_toggle, monitor_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip,
             preview_play, preview_stop, preview_speed,

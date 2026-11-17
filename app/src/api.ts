@@ -496,6 +496,9 @@ export const api = {
   undo: () => call<boolean>('undo'),
   miniToggle: (show?: boolean) => call<boolean>('mini_toggle', { show }),
   miniSetPinned: (pinned: boolean) => call<void>('mini_set_pinned', { pinned }),
+  /** Open (or hide) the separate OSC/MIDI monitor window. */
+  monitorToggle: (show?: boolean) => call<boolean>('monitor_toggle', { show }),
+  monitorSetPinned: (pinned: boolean) => call<void>('monitor_set_pinned', { pinned }),
   redo: () => call<boolean>('redo'),
   setRate: (num: number, den: number, dropFrame: boolean) =>
     call<void>('set_rate', { num, den, dropFrame }),

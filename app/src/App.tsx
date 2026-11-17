@@ -764,6 +764,11 @@ export default function App() {
               <button className=""
                       data-testid="tp-conv" onClick={() => setToolPanel('conv')}>Convert nhạc</button>
             </div>
+            <button className="tp-x mini-open" data-testid="monitor-open-window"
+                    title="Mở cửa sổ giám sát riêng (ghim được, đặt sang màn hình 2)"
+                    onClick={() => { if (api.isTauri) void api.monitorToggle(true); }}>
+              ⧉
+            </button>
             <button className="tp-x" data-testid="tp-close"
                     onClick={() => setToolPanel(null)}>✕</button>
           </header>
