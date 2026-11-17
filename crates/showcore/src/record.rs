@@ -1,130 +1,184 @@
-//! Turning a stream of MIDI events into timeline blocks.
+//! Turning a stream of MIDI events into gestures the document can apply.
 //!
 //! The rules come straight from the operator, and each one is enforced here rather
 //! than in the UI so a different front end cannot drift from them:
 //!
-//!   * **one lane per distinct control** — key, fader, knob, wheel. Pressing the
-//!     same control again reuses its lane; a different control creates a lane.
+//!   * **one lane per distinct control** — key, fader, knob, wheel. The lane is the
+//!     cue's `midi_track`; the recorder only reports *which control* moved, so it
+//!     never needs the document.
 //!   * **the port is part of the control** — C3 on two keyboards is two lanes.
-//!   * **a note is a block with a real length** — from note-on to note-off. A note
-//!     still held when recording stops is closed at the stop frame, so a capture
-//!     never dangles past the end of what was recorded.
-//!   * **a continuous control is a ramp** — one capture per re-sample window, so
-//!     the shape of a fader move survives.
-//!   * **no overwriting** — nothing in this module touches an existing capture.
+//!   * **a note press is a block of a fixed length** — one second by default, and a
+//!     still-held note does not lengthen it. Only a Piano cue lengthens a block, and
+//!     that decision belongs to the document, not here.
+//!   * **a release reports the real hold** — the document applies it only in Piano
+//!     mode, so the recorder measures and does not decide.
+//!   * **a continuous control is a stream of samples** — the document turns them
+//!     into one envelope.
 //!
-//! The recorder is pure: hand it events and a frame, it hands back what to append.
-//! That keeps it testable without a port and without a document.
+//! The recorder is pure: hand it events and a frame, it hands back gestures. That
+//! keeps it testable without a port and without a document.
 
 use std::collections::BTreeMap;
 
-use crate::model::midi_capture::{MidiCapture, MidiControlKey, MidiControlKind};
+use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
 use crate::midi_in::MidiInEvent;
 
-/// A capture that has not been committed yet, because its length is not known.
+/// What happened to a control at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GesturePhase {
+    /// A key went down (or a fader started moving).
+    Press,
+    /// One sampled value of a continuous control, mid-move.
+    Sample,
+    /// The key came up, or the fader went quiet.
+    Release,
+    /// A discrete program change.
+    Point,
+}
+
+/// One thing the document should record.
+///
+/// `duration_frames` is the *measured* length: the fixed default for a press, the
+/// real hold for a release, and the distance from the last sample for a mid-move
+/// sample. The document decides which of those it uses.
 #[derive(Debug, Clone, PartialEq)]
-pub struct OpenCapture {
-    pub lane_key: MidiControlKey,
+pub struct Gesture {
+    pub key: MidiControlKey,
+    pub channel: u8,
+    pub kind: MidiControlKind,
+    pub phase: GesturePhase,
     pub start_frame: u64,
+    pub duration_frames: u64,
     pub value_start: u8,
-    /// Latest value seen while the control is held, so a fader that moves during
-    /// one window still records where it ended up.
     pub value_end: u8,
 }
 
-/// Result of feeding one event: captures that are now complete, in order.
+/// Result of feeding one event or one tick.
 #[derive(Debug, Default, PartialEq)]
 pub struct RecorderOutput {
-    pub completed: Vec<MidiCapture>,
+    pub gestures: Vec<Gesture>,
 }
 
-/// The live recorder state for one song.
-///
-/// Keyed by control rather than by event: that is what makes "same key, same lane"
-/// automatic — an open note is found by its key, not by a remembered index.
-#[derive(Debug, Default)]
-pub struct MidiRecorder {
-    open: BTreeMap<MidiControlKey, OpenCapture>,
-    /// Captures made inside the current sampling window, so a dense stream of CC
-    /// values becomes one ramp rather than hundreds of one-frame blips.
-    window: BTreeMap<MidiControlKey, u64>,
-    next_id: u64,
-}
-
-/// How long a continuous control accumulates before being written, in frames.
+/// How long a continuous control accumulates before a sample is emitted, in frames.
 ///
 /// Six frames is 5 Hz at 30 fps: coarse enough that a fader move is a handful of
-/// blocks, fine enough that the curve is still readable.
+/// points, fine enough that the curve is still readable.
 pub const CC_WINDOW_FRAMES: u64 = 6;
 
-/// Shortest block a continuous control can produce. A capture with zero length is
-/// invisible on the timeline, which reads as "the move was lost".
+/// Shortest gesture that can be recorded. A block with zero length is invisible on
+/// the timeline, which reads as "the move was lost".
 pub const MIN_CAPTURE_FRAMES: u64 = 1;
+
+/// One control that has been pressed and not yet released.
+#[derive(Debug, Clone)]
+struct Open {
+    start_frame: u64,
+    value_start: u8,
+    value_end: u8,
+    channel: u8,
+    /// Frame of the last emitted sample (continuous controls only).
+    last_sample: u64,
+}
+
+/// The live recorder state for one show.
+#[derive(Debug)]
+pub struct MidiRecorder {
+    open: BTreeMap<MidiControlKey, Open>,
+    /// Frames a press should last when the operator does not hold it longer.
+    default_frames: u64,
+}
+
+impl Default for MidiRecorder {
+    fn default() -> Self {
+        MidiRecorder { open: BTreeMap::new(), default_frames: 30 }
+    }
+}
 
 impl MidiRecorder {
     pub fn new() -> Self { Self::default() }
+
+    /// Set the "one second" of this project, in frames. Never zero.
+    pub fn set_default_frames(&mut self, frames: u64) {
+        self.default_frames = frames.max(MIN_CAPTURE_FRAMES);
+    }
+
+    pub fn default_frames(&self) -> u64 { self.default_frames }
 
     /// The controls currently held down, for the MIDI tab's live readout.
     pub fn open_count(&self) -> usize { self.open.len() }
 
     pub fn is_open(&self, key: &MidiControlKey) -> bool { self.open.contains_key(key) }
 
-    /// Feed one event. Returns any captures that became complete.
-    ///
-    /// `lane_id` is resolved by the caller, which owns the document; the recorder
-    /// does not decide id numbering, so a re-opened project keeps its ids.
-    pub fn feed<F>(&mut self, ev: &MidiInEvent, frame: u64, mut lane_for: F) -> RecorderOutput
-    where
-        F: FnMut(&MidiControlKey) -> String,
-    {
+    /// Feed one event.
+    pub fn feed(&mut self, ev: &MidiInEvent, frame: u64) -> RecorderOutput {
         let key = ev.key();
         let mut out = RecorderOutput::default();
-
         match ev.kind {
             MidiControlKind::Note => {
                 if ev.on {
-                    // A repeated note-on without an off (some controllers send them
-                    // for velocity changes) keeps the first press rather than
-                    // producing a zero-length block.
-                    self.open.entry(key.clone()).or_insert(OpenCapture {
-                        lane_key: key.clone(),
+                    // A press always reports the *fixed* length. Holding longer
+                    // must not stretch a Trigger block: only a Piano cue uses the
+                    // measured hold, and that arrives with the release below.
+                    self.open.insert(key.clone(), Open {
                         start_frame: frame,
                         value_start: ev.value,
                         value_end: ev.value,
+                        channel: ev.channel,
+                        last_sample: frame,
                     });
-                    if let Some(rec) = self.open.get_mut(&key) { rec.value_end = ev.value; }
-                } else if let Some(mut rec) = self.open.remove(&key) {
-                    // A note-off carries the release: velocity 0, so the capture
-                    // ends at 0 and a reader can tell it was released rather than
-                    // still held at its last velocity.
-                    rec.value_end = ev.value;
-                    out.completed.push(self.finish(rec, frame, lane_for(&key), ev.channel));
+                    out.gestures.push(Gesture {
+                        key, channel: ev.channel, kind: ev.kind,
+                        phase: GesturePhase::Press,
+                        start_frame: frame,
+                        duration_frames: self.default_frames,
+                        value_start: ev.value,
+                        value_end: ev.value,
+                    });
+                } else if let Some(rec) = self.open.remove(&key) {
+                    out.gestures.push(Gesture {
+                        key, channel: ev.channel, kind: ev.kind,
+                        phase: GesturePhase::Release,
+                        start_frame: rec.start_frame,
+                        duration_frames: frame.saturating_sub(rec.start_frame).max(MIN_CAPTURE_FRAMES),
+                        value_start: rec.value_start,
+                        value_end: ev.value,
+                    });
                 }
             }
             MidiControlKind::ControlChange | MidiControlKind::PitchBend => {
                 match self.open.get_mut(&key) {
-                    Some(rec) => { rec.value_end = ev.value; }
+                    Some(rec) => {
+                        // Only report a sample once the window has elapsed, so a
+                        // dense stream becomes a readable curve, not a blizzard.
+                        let due = frame >= rec.last_sample + CC_WINDOW_FRAMES;
+                        let previous = rec.value_end;
+                        rec.value_end = ev.value;
+                        rec.channel = ev.channel;
+                        if due {
+                            rec.last_sample = frame;
+                            out.gestures.push(Gesture {
+                                key, channel: ev.channel, kind: ev.kind,
+                                phase: GesturePhase::Sample,
+                                start_frame: rec.start_frame,
+                                duration_frames: CC_WINDOW_FRAMES,
+                                value_start: previous,
+                                value_end: ev.value,
+                            });
+                        }
+                    }
                     None => {
-                        self.open.insert(key.clone(), OpenCapture {
-                            lane_key: key.clone(),
+                        self.open.insert(key.clone(), Open {
                             start_frame: frame,
                             value_start: ev.value,
                             value_end: ev.value,
+                            channel: ev.channel,
+                            last_sample: frame,
                         });
-                    }
-                }
-                // Close the previous window, so the move is a sequence of ramps.
-                let due = self.window.get(&key).map(|w| frame >= w + CC_WINDOW_FRAMES).unwrap_or(true);
-                if due {
-                    self.window.insert(key.clone(), frame);
-                    if let Some(prev) = self.open.remove(&key) {
-                        let end = frame.max(prev.start_frame + MIN_CAPTURE_FRAMES);
-                        out.completed.push(self.finish(prev, end, lane_for(&key), ev.channel));
-                        // Re-open at the current value so the next window starts
-                        // where this one ended: the ramp stays continuous.
-                        self.open.insert(key.clone(), OpenCapture {
-                            lane_key: key.clone(),
+                        out.gestures.push(Gesture {
+                            key, channel: ev.channel, kind: ev.kind,
+                            phase: GesturePhase::Press,
                             start_frame: frame,
+                            duration_frames: self.default_frames,
                             value_start: ev.value,
                             value_end: ev.value,
                         });
@@ -132,60 +186,63 @@ impl MidiRecorder {
                 }
             }
             MidiControlKind::ProgramChange => {
-                // A discrete event: a point, stored with the minimum visible length.
-                out.completed.push(MidiCapture {
-                    id: self.take_id(),
-                    lane_id: lane_for(&key),
-                    folder_id: String::new(),
+                out.gestures.push(Gesture {
+                    key, channel: ev.channel, kind: ev.kind,
+                    phase: GesturePhase::Point,
                     start_frame: frame,
                     duration_frames: MIN_CAPTURE_FRAMES,
                     value_start: ev.value,
                     value_end: ev.value,
-                    channel: ev.channel,
-                    kind: MidiControlKind::ProgramChange,
-                    recorded_at_frame: frame,
                 });
             }
         }
         out
     }
 
-    /// Close every open capture at `frame`. Called when recording stops, so a note
-    /// still held down does not run to the end of the show.
-    pub fn flush<F>(&mut self, frame: u64, mut lane_for: F) -> Vec<MidiCapture>
-    where
-        F: FnMut(&MidiControlKey) -> String,
-    {
-        let open = std::mem::take(&mut self.open);
-        self.window.clear();
-        let mut out = Vec::new();
-        for (key, rec) in open {
-            let end = frame.max(rec.start_frame + MIN_CAPTURE_FRAMES);
-            out.push(self.finish(rec, end, lane_for(&key), 1));
+    /// Advance time without an event: closes a continuous control that has gone
+    /// quiet. A note is closed only by its release or by `flush`.
+    pub fn tick(&mut self, frame: u64) -> RecorderOutput {
+        let mut out = RecorderOutput::default();
+        let quiet: Vec<MidiControlKey> = self.open.iter()
+            .filter(|(_, rec)| {
+                // "Idle" is one default window of no values, so a fader released
+                // at the end of a move still gets a Release and a final point.
+                frame >= rec.last_sample + self.default_frames
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in quiet {
+            if let Some(rec) = self.open.remove(&key) {
+                out.gestures.push(Gesture {
+                    key: key.clone(), channel: rec.channel, kind: key.kind,
+                    phase: GesturePhase::Release,
+                    start_frame: rec.start_frame,
+                    duration_frames: frame.saturating_sub(rec.start_frame).max(MIN_CAPTURE_FRAMES),
+                    value_start: rec.value_start,
+                    value_end: rec.value_end,
+                });
+            }
         }
-        out.sort_by_key(|c| (c.start_frame, c.lane_id.clone()));
         out
     }
 
-    fn finish(&mut self, rec: OpenCapture, end_frame: u64, lane_id: String, channel: u8) -> MidiCapture {
-        let len = end_frame.saturating_sub(rec.start_frame).max(MIN_CAPTURE_FRAMES);
-        MidiCapture {
-            id: self.take_id(),
-            lane_id,
-            folder_id: String::new(),
-            start_frame: rec.start_frame,
-            duration_frames: len,
-            value_start: rec.value_start,
-            value_end: rec.value_end,
-            channel,
-            kind: rec.lane_key.kind,
-            recorded_at_frame: rec.start_frame,
+    /// Close every open control at `frame`. Called when recording stops, so a note
+    /// still held down does not run to the end of the show.
+    pub fn flush(&mut self, frame: u64) -> Vec<Gesture> {
+        let open = std::mem::take(&mut self.open);
+        let mut out = Vec::new();
+        for (key, rec) in open {
+            out.push(Gesture {
+                key: key.clone(), channel: rec.channel, kind: key.kind,
+                phase: GesturePhase::Release,
+                start_frame: rec.start_frame,
+                duration_frames: frame.saturating_sub(rec.start_frame).max(MIN_CAPTURE_FRAMES),
+                value_start: rec.value_start,
+                value_end: rec.value_end,
+            });
         }
-    }
-
-    fn take_id(&mut self) -> String {
-        self.next_id += 1;
-        format!("mc-{}", self.next_id)
+        out.sort_by_key(|g| (g.start_frame, g.key.clone()));
+        out
     }
 }
 
@@ -194,10 +251,10 @@ mod tests {
     use super::*;
     use crate::model::midi_capture::MidiControlKind;
 
-    fn note(port: &str, note: u8, on: bool, vel: u8, at: f64) -> MidiInEvent {
+    fn note(port: &str, n: u8, on: bool, vel: u8, at: f64) -> MidiInEvent {
         MidiInEvent {
             port: port.into(), channel: 1, kind: MidiControlKind::Note,
-            number: note, value: vel, on, at_secs: at,
+            number: n, value: vel, on, at_secs: at,
         }
     }
 
@@ -208,91 +265,79 @@ mod tests {
         }
     }
 
-    fn lane(_: &MidiControlKey) -> String { "ml-1".to_string() }
-
     #[test]
-    fn a_note_becomes_a_block_from_press_to_release() {
+    fn a_note_press_emits_a_one_second_press_gesture_immediately() {
         let mut r = MidiRecorder::new();
-        assert!(r.feed(&note("K", 60, true, 100, 0.0), 30, lane).completed.is_empty());
-        let out = r.feed(&note("K", 60, false, 0, 0.0), 90, lane);
-        assert_eq!(out.completed.len(), 1);
-        let c = &out.completed[0];
-        assert_eq!(c.start_frame, 30);
-        assert_eq!(c.duration_frames, 60);
-        assert_eq!(c.value_start, 100);
-        assert_eq!(c.value_end, 0);
+        r.set_default_frames(30);
+        let out = r.feed(&note("K", 60, true, 100, 0.0), 30);
+        assert_eq!(out.gestures.len(), 1);
+        let g = &out.gestures[0];
+        assert_eq!(g.phase, GesturePhase::Press);
+        assert_eq!((g.start_frame, g.duration_frames), (30, 30));
     }
 
     #[test]
-    fn the_same_key_pressed_twice_shares_one_lane() {
+    fn a_trigger_release_reports_the_real_hold_and_keeps_the_default() {
         let mut r = MidiRecorder::new();
-        r.feed(&note("K", 60, true, 90, 0.0), 0, lane);
-        r.feed(&note("K", 60, false, 0, 0.0), 10, lane);
-        r.feed(&note("K", 60, true, 90, 0.0), 20, lane);
-        let out = r.feed(&note("K", 60, false, 0, 0.0), 30, lane);
-        assert_eq!(out.completed[0].lane_id, "ml-1");
-        // The lane key is what makes it the same lane; ids are the host's job.
-        assert_eq!(out.completed[0].channel, 1);
+        r.set_default_frames(30);
+        r.feed(&note("K", 60, true, 100, 0.0), 30);
+        let out = r.feed(&note("K", 60, false, 0, 0.0), 75);
+        assert_eq!(out.gestures.len(), 1);
+        assert_eq!(out.gestures[0].phase, GesturePhase::Release);
+        assert_eq!(out.gestures[0].duration_frames, 45, "real hold, applied only in Piano");
     }
 
     #[test]
-    fn different_keys_are_different_controls() {
+    fn a_second_press_inside_the_window_emits_press_before_release() {
         let mut r = MidiRecorder::new();
-        r.feed(&note("K", 60, true, 90, 0.0), 0, lane);
-        r.feed(&note("K", 62, true, 90, 0.0), 0, lane);
-        assert_eq!(r.open_count(), 2, "C4 and D4 are two controls");
+        r.set_default_frames(30);
+        r.feed(&note("K", 60, true, 100, 0.0), 10);
+        let out = r.feed(&note("K", 60, true, 100, 0.0), 20);
+        assert_eq!(out.gestures[0].phase, GesturePhase::Press);
+        assert_eq!(out.gestures[0].start_frame, 20);
     }
 
     #[test]
-    fn a_continuous_control_becomes_a_sequence_of_ramps() {
+    fn a_cc_move_is_press_then_samples_then_release_after_idle() {
         let mut r = MidiRecorder::new();
-        let mut made = 0;
-        for i in 0..40u64 {
-            let out = r.feed(&cc("K", 7, (i * 3) as u8, 0.0), i, lane);
-            made += out.completed.len();
-        }
-        assert!(made >= 3, "a 40-frame fader move must produce several ramps, got {made}");
+        r.set_default_frames(30);
+        let first = r.feed(&cc("K", 7, 10, 0.0), 0);
+        assert_eq!(first.gestures[0].phase, GesturePhase::Press);
+        let mid = r.feed(&cc("K", 7, 90, 0.0), 12);
+        assert!(mid.gestures.iter().all(|g| g.phase == GesturePhase::Sample));
+        assert_eq!(mid.gestures[0].value_end, 90);
+        let idle = r.tick(50);
+        assert_eq!(idle.gestures[0].phase, GesturePhase::Release);
     }
 
     #[test]
-    fn a_held_note_is_closed_when_recording_stops() {
+    fn a_flush_closes_open_notes_with_the_real_hold() {
         let mut r = MidiRecorder::new();
-        r.feed(&note("K", 60, true, 100, 0.0), 10, lane);
-        assert_eq!(r.open_count(), 1);
-        let flushed = r.flush(50, lane);
-        assert_eq!(flushed.len(), 1);
-        assert_eq!(flushed[0].start_frame, 10);
-        assert_eq!(flushed[0].duration_frames, 40);
+        r.set_default_frames(30);
+        r.feed(&note("K", 60, true, 100, 0.0), 10);
+        let flushed = r.flush(80);
+        assert_eq!(flushed[0].phase, GesturePhase::Release);
+        assert_eq!(flushed[0].duration_frames, 70);
         assert_eq!(r.open_count(), 0);
     }
 
     #[test]
-    fn a_zero_length_note_still_produces_a_visible_block() {
-        let mut r = MidiRecorder::new();
-        r.feed(&note("K", 60, true, 100, 0.0), 10, lane);
-        let out = r.feed(&note("K", 60, false, 0, 0.0), 10, lane);
-        assert_eq!(out.completed[0].duration_frames, MIN_CAPTURE_FRAMES);
-    }
-
-    #[test]
-    fn program_change_is_a_point() {
+    fn program_change_is_a_single_point() {
         let mut r = MidiRecorder::new();
         let ev = MidiInEvent {
             port: "K".into(), channel: 1, kind: MidiControlKind::ProgramChange,
             number: 5, value: 5, on: true, at_secs: 0.0,
         };
-        let out = r.feed(&ev, 42, lane);
-        assert_eq!(out.completed.len(), 1);
-        assert_eq!(out.completed[0].start_frame, 42);
-        assert_eq!(out.completed[0].duration_frames, MIN_CAPTURE_FRAMES);
+        let out = r.feed(&ev, 42);
+        assert_eq!(out.gestures[0].phase, GesturePhase::Point);
+        assert_eq!(out.gestures[0].start_frame, 42);
     }
 
     #[test]
-    fn a_repeated_note_on_keeps_the_first_press() {
+    fn different_ports_are_different_controls() {
         let mut r = MidiRecorder::new();
-        r.feed(&note("K", 60, true, 80, 0.0), 10, lane);
-        r.feed(&note("K", 60, true, 127, 0.0), 12, lane);
-        let out = r.feed(&note("K", 60, false, 0, 0.0), 20, lane);
-        assert_eq!(out.completed[0].start_frame, 10, "the press, not the repeat");
+        r.feed(&note("A", 60, true, 90, 0.0), 0);
+        r.feed(&note("B", 60, true, 90, 0.0), 0);
+        assert_eq!(r.open_count(), 2, "C4 on two keyboards is two controls");
     }
 }

@@ -238,23 +238,34 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                         let song = g.project.active_folder_id.clone();
                         let evs = g.engine.pump_midi_input(256);
                         if g.engine.midi_recording() && !evs.is_empty() {
+                            // Temporary adapter: the recorder now hands back
+                            // gestures, and turning them into real cues lands in
+                            // the next step. Until then a press is still drawn as a
+                            // capture of the fixed default length.
                             let mut made: Vec<showcore::model::midi_capture::MidiCapture> = Vec::new();
                             for ev in &evs {
-                                let mut project = g.project.clone();
-                                let caps = g.engine.record_midi_event(ev, frame, |key| {
-                                    project.midi_lane_for(&song, key).unwrap_or_default()
-                                });
-                                // The recorder resolved lane ids against a clone, so
-                                // the real document must learn about any lane it just
-                                // created before the capture referencing it is added.
-                                g.project = project;
-                                made.extend(caps);
+                                let gestures = g.engine.record_midi_event(ev, frame);
+                                for gs in gestures {
+                                    if gs.phase != showcore::record::GesturePhase::Press { continue; }
+                                    let lane = match g.project.midi_lane_for(&song, &gs.key) {
+                                        Ok(l) => l, Err(_) => continue,
+                                    };
+                                    made.push(showcore::model::midi_capture::MidiCapture {
+                                        id: format!("mc-{}-{}", gs.key.number, gs.start_frame),
+                                        lane_id: lane,
+                                        folder_id: song.clone(),
+                                        start_frame: gs.start_frame,
+                                        duration_frames: gs.duration_frames.max(1),
+                                        value_start: gs.value_start,
+                                        value_end: gs.value_end,
+                                        channel: gs.channel,
+                                        kind: gs.kind,
+                                        recorded_at_frame: gs.start_frame,
+                                    });
+                                }
                             }
                             if !made.is_empty() {
-                                for mut c in made {
-                                    if c.folder_id.is_empty() { c.folder_id = song.clone(); }
-                                    g.project.add_midi_capture(c);
-                                }
+                                for c in made { g.project.add_midi_capture(c); }
                                 g.project.revision = g.project.revision.wrapping_add(1);
                                 g.revision = g.revision.wrapping_add(1);
                                 g.dirty = true;
@@ -2933,20 +2944,30 @@ fn midi_disarm(st: State<AppState>) -> Result<(), String> {
     // note would stay open in the recorder forever.
     let frame = g.engine.clock().frame();
     let song = g.project.active_folder_id.clone();
-    let mut p = g.project.clone();
-    let mut pending_ids: Vec<(String, String)> = Vec::new();
-    let mut next = p.midi_lanes.len();
-    let caps = g.engine.flush_midi_recording(frame, |key| {
-        if let Some(l) = p.midi_lanes.iter().find(|l| l.folder_id == song && &l.key == key) {
-            return l.id.clone();
-        }
-        next += 1;
-        pending_ids.push((format!("ml-{song}-{next}"), key.port.clone()));
-        format!("ml-{song}-{next}")
-    });
+    let gestures = g.engine.flush_midi_recording(frame);
     g.engine.stop_midi_listener();
+    let mut next = g.project.midi_captures.len();
     edit(&mut g, |p| {
-        for c in caps { p.midi_captures.push(c); }
+        for gs in gestures {
+            if gs.phase != showcore::record::GesturePhase::Release { continue; }
+            let lane = match p.midi_lane_for(&song, &gs.key) {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+            next += 1;
+            p.midi_captures.push(showcore::model::midi_capture::MidiCapture {
+                id: format!("mc-disarm-{next}"),
+                lane_id: lane,
+                folder_id: song.clone(),
+                start_frame: gs.start_frame,
+                duration_frames: gs.duration_frames.max(1),
+                value_start: gs.value_start,
+                value_end: gs.value_end,
+                channel: gs.channel,
+                kind: gs.kind,
+                recorded_at_frame: gs.start_frame,
+            });
+        }
         p.revision += 1;
         Ok(())
     })
@@ -2967,16 +2988,29 @@ fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
     let song = g.project.active_folder_id.clone();
     let mut project = g.project.clone();
     let mut next = project.midi_lanes.len();
-    let caps = g.engine.flush_midi_recording(frame, |key| {
-        if let Some(l) = project.midi_lanes.iter().find(|l| l.folder_id == song && &l.key == key) {
-            return l.id.clone();
-        }
-        next += 1;
-        format!("ml-{song}-{next}")
-    });
+    let gestures = g.engine.flush_midi_recording(frame);
     g.engine.set_midi_recording(false);
     edit(&mut g, |p| {
-        for c in caps { p.midi_captures.push(c); }
+        for gs in gestures {
+            if gs.phase != showcore::record::GesturePhase::Release { continue; }
+            let lane = match p.midi_lane_for(&song, &gs.key) {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+            next += 1;
+            p.midi_captures.push(showcore::model::midi_capture::MidiCapture {
+                id: format!("mc-flush-{next}"),
+                lane_id: lane,
+                folder_id: song.clone(),
+                start_frame: gs.start_frame,
+                duration_frames: gs.duration_frames.max(1),
+                value_start: gs.value_start,
+                value_end: gs.value_end,
+                channel: gs.channel,
+                kind: gs.kind,
+                recorded_at_frame: gs.start_frame,
+            });
+        }
         p.revision += 1;
         Ok(())
     })

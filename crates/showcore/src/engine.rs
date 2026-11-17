@@ -798,35 +798,34 @@ impl PlaybackEngine {
         evs
     }
 
-    /// Feed one inbound event to the recorder and return the captures it completed.
+    /// Feed one inbound event to the recorder and return the gestures it produced.
     ///
-    /// `lane_for` is supplied by the host because resolving (and creating) a lane
-    /// needs the document lock, which this method must not hold while the caller
-    /// also locks it.
-    pub fn record_midi_event<F>(
+    /// Nothing here touches the document: the host applies the gestures under its
+    /// own lock. That is what keeps a recorder testable without a project and the
+    /// document out of a MIDI callback.
+    pub fn record_midi_event(
         &mut self,
         ev: &crate::midi_in::MidiInEvent,
         frame: u64,
-        lane_for: F,
-    ) -> Vec<crate::model::midi_capture::MidiCapture>
-    where
-        F: FnMut(&crate::model::midi_capture::MidiControlKey) -> String,
-    {
+    ) -> Vec<crate::record::Gesture> {
         if !self.midi_recording { return Vec::new(); }
-        let out = self.recorder.feed(ev, frame, lane_for);
-        out.completed
+        self.recorder.feed(ev, frame).gestures
     }
 
-    /// Close every open capture. Called when recording stops.
-    pub fn flush_midi_recording<F>(&mut self, frame: u64, lane_for: F) -> Vec<crate::model::midi_capture::MidiCapture>
-    where
-        F: FnMut(&crate::model::midi_capture::MidiControlKey) -> String,
-    {
-        let mut out = self.recorder.flush(frame, lane_for);
-        for c in &mut out {
-            if c.folder_id.is_empty() { c.folder_id.clear(); }
-        }
-        out
+    /// Advance the recorder's clock: closes a fader that has gone quiet.
+    pub fn tick_midi_recorder(&mut self, frame: u64) -> Vec<crate::record::Gesture> {
+        if !self.midi_recording { return Vec::new(); }
+        self.recorder.tick(frame).gestures
+    }
+
+    /// Close every open gesture. Called when recording stops.
+    pub fn flush_midi_recording(&mut self, frame: u64) -> Vec<crate::record::Gesture> {
+        self.recorder.flush(frame)
+    }
+
+    /// Set the fixed length of a recorded press, in frames.
+    pub fn set_midi_default_frames(&mut self, frames: u64) {
+        self.recorder.set_default_frames(frames);
     }
 
     /// Fire one cue immediately, as if the playhead had just crossed it.
