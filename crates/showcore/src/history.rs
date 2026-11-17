@@ -68,7 +68,7 @@ impl History {
             .map(|t| now.duration_since(t) < self.coalesce)
             .unwrap_or(false);
         if self.pending.is_none() {
-            self.pending = Some(Snapshot { project: before.clone() });
+            self.pending = Some(Snapshot { project: before.performance_view() });
         } else if within {
             self.coalesced += 1;
         }
@@ -83,7 +83,7 @@ impl History {
     /// one undo step. Ordinary edits therefore start fresh; only the frames of a
     /// drag reuse the snapshot already pending.
     pub fn begin_new_edit(&mut self, before: &Project) {
-        self.pending = Some(Snapshot { project: before.clone() });
+        self.pending = Some(Snapshot { project: before.performance_view() });
         self.last_edit = Some(Instant::now());
     }
 
@@ -93,7 +93,7 @@ impl History {
     pub fn commit(&mut self, after: &Project) -> bool {
         self.last_edit = Some(Instant::now());
         let Some(before) = self.pending.take() else { return false };
-        if before.project == *after {
+        if before.project == after.performance_view() {
             // a no-op edit must not consume an undo slot
             return false;
         }
@@ -116,18 +116,25 @@ impl History {
     /// The caller supplies its current project and receives the one to adopt.
     pub fn undo(&mut self, current: &Project) -> Option<Project> {
         let prev = self.undo.pop()?;
-        self.redo.push(Snapshot { project: current.clone() });
+        // The redo entry must describe the *live* document, performance layer
+        // included: redo restores structure and then merges recordings back, so a
+        // snapshot without them would silently lose a take.
+        self.redo.push(Snapshot { project: current.performance_view() });
         self.pending = None;
         self.last_edit = None;
-        Some(prev.project)
+        let mut restored = prev.project;
+        restored.absorb_performance(current);
+        Some(restored)
     }
 
     pub fn redo(&mut self, current: &Project) -> Option<Project> {
         let next = self.redo.pop()?;
-        self.undo.push(Snapshot { project: current.clone() });
+        self.undo.push(Snapshot { project: current.performance_view() });
         self.pending = None;
         self.last_edit = None;
-        Some(next.project)
+        let mut restored = next.project;
+        restored.absorb_performance(current);
+        Some(restored)
     }
 
     /// Drop all history (new project / open project).
@@ -287,6 +294,83 @@ mod tests {
             serde_json::to_string(&back).unwrap(),
             serde_json::to_string(&p0).unwrap(),
             "undo must restore the document exactly"
+        );
+    }
+
+    use crate::midi_record;
+    use crate::model::midi_capture::{MidiControlKind, MidiControlKey};
+    use crate::record::{Gesture, GesturePhase};
+
+    fn key(n: u8) -> MidiControlKey {
+        MidiControlKey::new("K", 1, MidiControlKind::Note, n)
+    }
+
+    fn gesture(k: &MidiControlKey, phase: GesturePhase, start: u64, dur: u64, v0: u8, v1: u8) -> Gesture {
+        Gesture { key: k.clone(), channel: 1, kind: k.kind, phase, start_frame: start,
+                  duration_frames: dur, value_start: v0, value_end: v1 }
+    }
+
+    #[test]
+    fn undo_after_recording_keeps_every_recorded_block() {
+        let mut h = History::new();
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = key(60);
+        // an ordinary edit first, so U1 exists before anything is recorded
+        h.begin_new_edit(&p);
+        p.add_cue(Cue::new("plain", "PLAIN")).unwrap();
+        h.commit(&p);
+        // five recorded blocks, no history
+        for i in 0..5u64 {
+            midi_record::apply(&mut p, &song,
+                &gesture(&k, GesturePhase::Press, i * 40, 30, 100, 100)).unwrap();
+        }
+        // an unrelated edit afterwards
+        h.begin_new_edit(&p);
+        p.cues.get_mut("plain").unwrap().name = "RENAMED".into();
+        h.commit(&p);
+
+        let back1 = h.undo(&p).unwrap();
+        let back2 = h.undo(&back1).unwrap();
+        assert_eq!(back2.instances.values().filter(|i| i.recorded).count(), 5,
+            "undo must never delete recorded blocks");
+        assert!(back2.cues.values().any(|c| c.midi_key.as_ref() == Some(&k)),
+            "the recorded cue survives too");
+        let lane = back2.cues.values().find(|c| c.midi_key.as_ref() == Some(&k))
+            .unwrap().midi_track.clone().unwrap();
+        assert!(back2.folders.iter().any(|f| f.tracks.iter().any(|t| t.id == lane)),
+            "the recorded lane survives with its blocks");
+    }
+
+    #[test]
+    fn redo_does_not_duplicate_recorded_blocks() {
+        let mut h = History::new();
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = key(60);
+        h.begin_new_edit(&p);
+        p.add_cue(Cue::new("plain", "PLAIN")).unwrap();
+        h.commit(&p);
+        midi_record::apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 0, 30, 100, 100)).unwrap();
+        let back = h.undo(&p).unwrap();
+        let again = h.redo(&back).unwrap();
+        assert_eq!(again.instances.values().filter(|i| i.recorded).count(), 1);
+    }
+
+    #[test]
+    fn a_plain_document_round_trips_through_history_unchanged() {
+        let mut h = History::new();
+        let mut p = Project::new("t");
+        p.add_cue(Cue::new("a", "A")).unwrap();
+        let before = p.clone();
+        h.begin_new_edit(&p);
+        p.cues.get_mut("a").unwrap().name = "B".into();
+        h.commit(&p);
+        let back = h.undo(&p).unwrap();
+        assert_eq!(
+            serde_json::to_string(&back).unwrap(),
+            serde_json::to_string(&before).unwrap(),
+            "with no performance layer, undo must restore the document exactly"
         );
     }
 }

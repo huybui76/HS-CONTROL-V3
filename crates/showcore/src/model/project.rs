@@ -503,6 +503,79 @@ impl Project {
         self.midi_captures.push(cap);
     }
 
+    /// The document with the MIDI **performance layer** removed.
+    ///
+    /// Recorded cues, recorded blocks and the rows they own are performance data:
+    /// undo must never delete or resurrect them. The snapshot machinery stores this
+    /// view, and [`Project::absorb_performance`] merges the live layer back after a
+    /// restore.
+    ///
+    /// A row that also carries a hand-placed block is *not* removed: the operator
+    /// put something there on purpose, and dropping the row would delete it.
+    pub fn performance_view(&self) -> Project {
+        let mut view = self.clone();
+        let perf_cues: Vec<String> = view.cues.values()
+            .filter(|c| c.midi_key.is_some())
+            .map(|c| c.id.clone())
+            .collect();
+        if perf_cues.is_empty() { return view; }
+        let perf_tracks: Vec<String> = view.cues.values()
+            .filter_map(|c| c.midi_track.clone())
+            .collect();
+        for id in &perf_cues {
+            view.cues.remove(id);
+        }
+        for f in &mut view.folders {
+            f.children.retain(|c| !perf_cues.iter().any(|p| p == c));
+            f.tracks.retain(|t| {
+                if !perf_tracks.iter().any(|p| p.eq_ignore_ascii_case(&t.id)) { return true; }
+                // Keep it if a non-recorded block lives on it.
+                view.instances.values().any(|i| {
+                    !i.recorded && i.folder_id == f.id && i.track.eq_ignore_ascii_case(&t.id)
+                })
+            });
+        }
+        view.instances.retain(|_, i| !i.recorded);
+        view
+    }
+
+    /// Merge a live performance layer into `self`.
+    ///
+    /// Used after undo/redo: the snapshot is a structural document, so every
+    /// recorded cue, its row and its blocks have to be carried across from the
+    /// live document. Missing pieces are inserted; nothing else is touched.
+    pub fn absorb_performance(&mut self, live: &Project) {
+        let mut changed = false;
+        for cue in live.cues.values().filter(|c| c.midi_key.is_some()) {
+            if !self.cues.contains_key(&cue.id) {
+                self.cues.insert(cue.id.clone(), cue.clone());
+                changed = true;
+            }
+            if let (Some(song), Some(track)) = (cue.folder_id.clone(), cue.midi_track.clone()) {
+                if let Some(f) = self.folders.iter_mut().find(|f| f.id == song) {
+                    if !f.children.iter().any(|c| c == &cue.id) {
+                        f.children.push(cue.id.clone());
+                    }
+                    if !f.tracks.iter().any(|t| t.id.eq_ignore_ascii_case(&track)) {
+                        if let Some(src) = live.folders.iter()
+                            .find(|lf| lf.id == song)
+                            .and_then(|lf| lf.tracks.iter().find(|t| t.id.eq_ignore_ascii_case(&track)))
+                        {
+                            f.tracks.push(src.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for inst in live.instances.values().filter(|i| i.recorded) {
+            if self.cues.contains_key(&inst.cue_id) {
+                self.instances.insert(inst.id.clone(), inst.clone());
+                changed = true;
+            }
+        }
+        if changed { self.revision += 1; }
+    }
+
     /// The record row a control should use, creating it if the song has no free one.
     ///
     /// The operator's rule is one row per control. The default document already
