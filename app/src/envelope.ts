@@ -14,3 +14,22 @@ export function normaliseEnvelope(points: EnvPointDto[]): EnvPointDto[] {
     }))
     .sort((a, b) => a.at - b.at);
 }
+
+/**
+ * Points after one editing gesture.
+ *
+ * `index === null` inserts a new point at (`at`, `milli`); otherwise it replaces
+ * that point's value. Both go through `normaliseEnvelope`, so a hand-edited curve
+ * and a recorded one stay the same kind of value.
+ */
+export function editEnvelope(
+  points: EnvPointDto[],
+  index: number | null,
+  at: number,
+  milli: number,
+): EnvPointDto[] {
+  const next = index === null
+    ? [...points, { at, value_milli: milli }]
+    : points.map((p, i) => (i === index ? { at, value_milli: milli } : p));
+  return normaliseEnvelope(next);
+}

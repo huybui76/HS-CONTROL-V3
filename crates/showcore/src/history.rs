@@ -154,6 +154,7 @@ impl Default for History {
 mod tests {
     use super::*;
     use crate::model::cue::Cue;
+    use crate::model::CueInstance;
 
     fn project_with_cue(id: &str) -> Project {
         let mut p = Project::new("t");
@@ -355,6 +356,49 @@ mod tests {
         let back = h.undo(&p).unwrap();
         let again = h.redo(&back).unwrap();
         assert_eq!(again.instances.values().filter(|i| i.recorded).count(), 1);
+    }
+
+    #[test]
+    fn an_inbound_created_cue_survives_undo_like_a_recording() {
+        // A cue conjured by a Resolume connect echo is inbound data, not an edit:
+        // Ctrl+Z aimed at an unrelated change must not delete the row.
+        let mut h = History::new();
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        h.begin_new_edit(&p);
+        p.add_cue(Cue::new("plain", "PLAIN")).unwrap();
+        h.commit(&p);
+        let id = p.cue_for_inbound_connect(
+            &song, "/composition/layers/1/clips/2/connect", Some("Clip 2")).unwrap();
+        assert!(p.cues.get(&id).unwrap().auto_created);
+        let back = h.undo(&p).unwrap();
+        assert!(back.cues.contains_key(&id), "the inbound cue must survive undo");
+        assert_eq!(back.cues.values().filter(|c| c.auto_created).count(), 1,
+                   "and must not be duplicated");
+    }
+
+    #[test]
+    fn undo_never_leaves_a_block_pointing_at_a_missing_cue() {
+        // Every instance of a performance cue belongs to the performance layer
+        // (spec: "a cue with midi_key — and every instance of it"). Stripping the
+        // cue from the snapshot but keeping a hand-placed block of it restored an
+        // instance whose cue did not exist, which validate() rejects on reload.
+        let mut h = History::new();
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let id = p.cue_for_inbound_connect(
+            &song, "/composition/layers/1/clips/2/connect", Some("Clip 2")).unwrap();
+        let cue = p.cues.get(&id).unwrap().clone();
+        p.add_instance(CueInstance::from_cue("i1", &cue, 0, "v1")).unwrap();
+
+        h.begin_new_edit(&p);
+        p.remove_cue(&id);
+        h.commit(&p);
+        let back = h.undo(&p).unwrap();
+        assert_eq!(back.instances.values()
+            .filter(|i| !back.cues.contains_key(&i.cue_id)).count(), 0,
+            "undo must not leave a block whose cue is gone");
+        back.validate().unwrap();
     }
 
     #[test]

@@ -43,23 +43,35 @@ pub enum SchedAction {
 /// block cannot overflow.
 pub fn envelope_value(points: &[crate::model::instance::EnvPoint], at: u64) -> u16 {
     if points.is_empty() { return 0; }
-    if at <= points[0].at { return points[0].value_milli; }
+    // A saved document could carry points out of order (an older file, a hand
+    // edited JSON); the interpolation below assumes ascending `at`. Sorting a copy
+    // only when it is actually broken keeps the per-frame path allocation free.
+    let sorted = points.windows(2).all(|w| w[0].at <= w[1].at);
+    if !sorted {
+        let mut copy = points.to_vec();
+        copy.sort_by_key(|p| p.at);
+        return envelope_value(&copy, at);
+    }
+    if at <= points[0].at { return points[0].value_milli.min(1000); }
     let last = points[points.len() - 1];
-    if at >= last.at { return last.value_milli; }
+    if at >= last.at { return last.value_milli.min(1000); }
     // Points are appended in order by the recorder, so a linear scan finds the
     // bracketing pair; envelopes are small (one point per six frames).
     for w in points.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         if at >= a.at && at <= b.at {
             let span = b.at.saturating_sub(a.at);
-            if span == 0 { return b.value_milli; }
-            let t = (at - a.at) as u32;
-            let va = a.value_milli as u32;
-            let vb = b.value_milli as u32;
-            return ((va * (span as u32 - t) + vb * t) / span as u32).min(1000) as u16;
+            if span == 0 { return b.value_milli.min(1000); }
+            // 64-bit throughout: an envelope is in frames, and a long show at a
+            // high rate can exceed u32, where the old cast underflowed.
+            let t = at.saturating_sub(a.at);
+            let va = (a.value_milli.min(1000)) as u64;
+            let vb = (b.value_milli.min(1000)) as u64;
+            let v = (va * (span - t) + vb * t) / span;
+            return v.min(1000) as u16;
         }
     }
-    last.value_milli
+    last.value_milli.min(1000)
 }
 
 impl SchedAction {
@@ -337,7 +349,7 @@ impl CueScheduler {
 mod tests {
     use super::*;
     use crate::model::cue::{Cue, CueMode, OscArg};
-    use crate::model::instance::CueInstance;
+    use crate::model::instance::{CueInstance, EnvPoint};
     use crate::model::project::Project;
 
     /// Build a project with one song ("main") holding `n` cue instances.
@@ -639,7 +651,7 @@ mod acceptance_scheduler_tests {
     //! Phase 13 acceptance matrix, S01–S06.
     use super::*;
     use crate::model::cue::{Cue, CueMode, OscArg};
-    use crate::model::instance::CueInstance;
+    use crate::model::instance::{CueInstance, EnvPoint};
     use crate::model::project::Project;
 
     fn cue_in(p: &mut Project, folder: &str, id: &str, addr: &str) {
@@ -869,6 +881,37 @@ mod acceptance_scheduler_tests {
         assert_eq!(values[0], 0);
         assert!(values.contains(&500));
         assert!(values.iter().all(|v| *v <= 1000));
+    }
+
+    #[test]
+    fn envelope_values_survive_duplicate_unsorted_and_huge_points() {
+        // Duplicate instants must not divide by zero.
+        let dup = [EnvPoint { at: 5, value_milli: 100 }, EnvPoint { at: 5, value_milli: 900 }];
+        let d = envelope_value(&dup, 5);
+        assert!(d == 100 || d == 900, "a duplicate instant resolves to one of its values, got {d}");
+        // The same duplicate *between* real points must not divide by zero either.
+        let mid_dup = [
+            EnvPoint { at: 0, value_milli: 0 },
+            EnvPoint { at: 10, value_milli: 400 },
+            EnvPoint { at: 10, value_milli: 800 },
+            EnvPoint { at: 20, value_milli: 1000 },
+        ];
+        let m = envelope_value(&mid_dup, 10);
+        assert!(m <= 1000, "got {m}");
+        // Out-of-order points from an older file or a hand-edited JSON.
+        let messy = [EnvPoint { at: 20, value_milli: 1000 }, EnvPoint { at: 0, value_milli: 0 }];
+        assert_eq!(envelope_value(&messy, 0), 0);
+        assert_eq!(envelope_value(&messy, 20), 1000);
+        // Frame numbers past u32 must interpolate, not wrap or panic.
+        let far = [
+            EnvPoint { at: 0, value_milli: 0 },
+            EnvPoint { at: u32::MAX as u64 * 4, value_milli: 1000 },
+        ];
+        let mid = envelope_value(&far, u32::MAX as u64 * 2);
+        assert!((400..=600).contains(&mid), "got {mid}");
+        // Values written outside the range are clamped on the way out.
+        let wild = [EnvPoint { at: 0, value_milli: 5000 }, EnvPoint { at: 10, value_milli: 65000 }];
+        assert!(envelope_value(&wild, 5) <= 1000);
     }
 
     #[test]

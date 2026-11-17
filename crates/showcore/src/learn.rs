@@ -139,7 +139,18 @@ impl OscLearn {
                                     LearnKind::Note
                                 };
                             }
+                        } else if matches!(kind, MidiControlKind::ControlChange | MidiControlKind::PitchBend) {
+                            // A fader is a *stream*: its own later values are the
+                            // gesture being learned, not a rival control stealing
+                            // the window. Refresh what the OSC reply must match
+                            // (the hand keeps moving) and leave the window open.
+                            if let Some(a) = self.armed.as_mut() {
+                                a.captured = Some(value);
+                            }
                         } else {
+                            // A second press of a key means the operator moved on;
+                            // the address that arrives now belongs to whatever they
+                            // play next, so it must not bind this cue.
                             self.armed = None;
                         }
                     }
@@ -166,7 +177,13 @@ impl OscLearn {
                 }
 
                 let Some(armed) = self.armed.clone() else { return LearnResult::Idle };
-                let Some(opened) = armed.opened else { return LearnResult::Idle };
+                // "Bấm = bản OSC" has no MIDI press to open a window: the arm itself
+                // is the window, so the click may come as late as the operator likes.
+                let opened = match armed.opened {
+                    Some(f) => f,
+                    None if armed.kind == LearnKind::OscOnly => frame,
+                    None => return LearnResult::Idle,
+                };
                 if frame > opened + self.window_frames { self.armed = None; return LearnResult::Idle; }
 
                 match armed.kind {
@@ -354,5 +371,37 @@ mod tests {
         assert_eq!(OscLearn::new(30).window_frames(), 6);
         assert_eq!(OscLearn::new(25).window_frames(), 5);
         assert_eq!(frames_for_ms(0, 30), 1, "a zero-frame window would never bind");
+    }
+
+    #[test]
+    fn an_osc_only_arm_binds_the_next_connect_without_a_midi_press() {
+        let mut l = OscLearn::new(30);
+        l.arm("c1", None, LearnKind::OscOnly);
+        // "Bấm = bản OSC": the operator arms, then clicks the clip in Resolume.
+        // There is no MIDI press to open a window, and the click can come long
+        // after 200 ms, so the first qualifying address is the whole window.
+        let r = l.feed(LearnInput::Osc {
+            event: &osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 0.0),
+            frame: 300,
+        });
+        assert!(matches!(r, LearnResult::Bound { .. }), "got {r:?}");
+        assert!(l.armed_cue().is_none(), "a bind always clears the arm");
+    }
+
+    #[test]
+    fn a_fader_may_move_inside_its_own_window() {
+        let mut l = OscLearn::new(30);
+        let cc = MidiControlKey::new("K", 1, MidiControlKind::ControlChange, 1);
+        l.arm("c1", Some(cc.clone()), LearnKind::Cc);
+        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::ControlChange, key: &cc, value: 64, frame: 0 });
+        // A real fader sends a stream, not one message. The same control's later
+        // values are the gesture being learned, not a rival control stealing the
+        // window, and the float match compares against the latest one.
+        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::ControlChange, key: &cc, value: 65, frame: 1 });
+        let near = l.feed(LearnInput::Osc {
+            event: &osc("/composition/layers/1/video/opacity", OscArgValue::Float(65.0 / 127.0), 0.0),
+            frame: 2,
+        });
+        assert!(matches!(near, LearnResult::Bound { .. }), "got {near:?}");
     }
 }

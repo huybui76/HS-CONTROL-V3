@@ -59,8 +59,8 @@ export default function MidiRecBar({
         onClick={() => onRecord(!recording)}
       >{recording ? '■ DỪNG' : '● REC BẬT'}</button>
 
-      <span className="mr-chip" title="độ dài mặc định của một lần bấm: 1 giây">
-        PAD: 1s
+      <span className="mr-chip" title="độ dài mặc định của một lần bấm: 1 giây, không phụ thuộc clip">
+        PAD: Tự động
       </span>
 
       <span className="mr-chip" data-testid="midi-armed-count"
@@ -96,7 +96,7 @@ export default function MidiRecBar({
         title="Bấm = bản OSC: không cần bấm phím, chỉ bấm clip trong Resolume"
         onClick={() => {
           if (!selectedCueId) return;
-          void api.midiLearnArm(selectedCueId, true)
+          void api.midiLearnArm(selectedCueId, true, true)
             .then(() => onStatus('đang chờ OSC — bấm clip trong Resolume'))
             .catch((e) => onStatus(`không học được: ${e}`));
         }}

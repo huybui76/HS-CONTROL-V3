@@ -179,6 +179,13 @@ pub struct Cue {
     /// overwrite it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piano_choice_made: bool,
+    /// This cue was created from an inbound `connect`, not by the operator.
+    ///
+    /// Inbound data is like a recording: Ctrl+Z aimed at an unrelated edit must
+    /// neither delete it nor add a second one, so it lives in the performance
+    /// layer alongside recorded cues.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_created: bool,
 }
 
 fn default_true() -> bool { true }
@@ -212,12 +219,15 @@ impl Cue {
             length_source: LengthSource::Default,
             piano_detected: false,
             piano_choice_made: false,
+            auto_created: false,
         }
     }
 
-    /// True when this cue belongs to the performance layer (recorded from MIDI).
+    /// True when this cue belongs to the performance layer: recorded from MIDI, or
+    /// conjured by inbound OSC. Both are data the operator did not type, so undo
+    /// must neither delete nor duplicate them.
     pub fn is_performance(&self) -> bool {
-        self.midi_key.is_some()
+        self.midi_key.is_some() || self.auto_created
     }
 
     /// A cue produces output only when it actually targets something. Whether a

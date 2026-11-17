@@ -408,6 +408,17 @@ impl Project {
         let Some(f) = self.folders.iter_mut().find(|f| f.id == song) else { return false };
         if f.is_lane_locked(lane) { return false; }
         if !f.remove_lane(lane) { return false; }
+        // A MIDI cue whose row disappeared must forget it, or the next press writes
+        // a block onto a lane that no longer exists. The spec's rule is explicit:
+        // no instances left means `midi_track` becomes None and the next press
+        // recreates the row.
+        for c in self.cues.values_mut() {
+            if c.folder_id.as_deref() == Some(song)
+                && c.midi_track.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(lane))
+            {
+                c.midi_track = None;
+            }
+        }
         let song = song.to_string();
         self.instances.retain(|_, i| {
             if !i.track.eq_ignore_ascii_case(lane) { return true; }
@@ -515,7 +526,7 @@ impl Project {
     pub fn performance_view(&self) -> Project {
         let mut view = self.clone();
         let perf_cues: Vec<String> = view.cues.values()
-            .filter(|c| c.midi_key.is_some())
+            .filter(|c| c.is_performance())
             .map(|c| c.id.clone())
             .collect();
         if perf_cues.is_empty() { return view; }
@@ -535,7 +546,12 @@ impl Project {
                 })
             });
         }
-        view.instances.retain(|_, i| !i.recorded);
+        // A block of a performance cue is part of the performance layer too: the
+        // cue itself is stripped here, so leaving its hand-placed block behind
+        // restored an instance pointing at a cue that no longer existed.
+        view.instances.retain(|_, i| {
+            !i.recorded && !perf_cues.iter().any(|p| p == &i.cue_id)
+        });
         view
     }
 
@@ -546,7 +562,7 @@ impl Project {
     /// live document. Missing pieces are inserted; nothing else is touched.
     pub fn absorb_performance(&mut self, live: &Project) {
         let mut changed = false;
-        for cue in live.cues.values().filter(|c| c.midi_key.is_some()) {
+        for cue in live.cues.values().filter(|c| c.is_performance()) {
             if !self.cues.contains_key(&cue.id) {
                 self.cues.insert(cue.id.clone(), cue.clone());
                 changed = true;
@@ -567,10 +583,14 @@ impl Project {
                 }
             }
         }
-        for inst in live.instances.values().filter(|i| i.recorded) {
+        for inst in live.instances.values() {
+            let perf_cue = live.cues.get(&inst.cue_id).map(|c| c.is_performance()).unwrap_or(false);
+            if !(inst.recorded || perf_cue) { continue; }
             if self.cues.contains_key(&inst.cue_id) {
-                self.instances.insert(inst.id.clone(), inst.clone());
-                changed = true;
+                if self.instances.get(&inst.id) != Some(inst) {
+                    self.instances.insert(inst.id.clone(), inst.clone());
+                    changed = true;
+                }
             }
         }
         if changed { self.revision += 1; }
@@ -620,6 +640,13 @@ impl Project {
         Ok(track)
     }
 
+    /// The cue recorded for one control in one song, if any.
+    pub fn midi_cue_in(&self, song: &str, key: &crate::model::midi_capture::MidiControlKey) -> Option<&crate::model::Cue> {
+        self.cues.values().find(|c| {
+            c.folder_id.as_deref() == Some(song) && c.midi_key.as_ref() == Some(key)
+        })
+    }
+
     /// The cue that already speaks for an inbound `connect` address, or a new one.
     ///
     /// The operator's rule: the first time Resolume reports a clip or column being
@@ -656,6 +683,7 @@ impl Project {
         let mut cue = crate::model::Cue::new(id.clone(), label);
         cue.folder_id = Some(song.to_string());
         cue.osc_address = address.to_string();
+        cue.auto_created = true;
         cue.default_args = vec![crate::model::cue::OscArg::Int(1)];
         cue.default_duration_frames = self.rate.nominal().max(1) as u64;
         cue.color = PALETTE[self.cues.len() % PALETTE.len()].to_string();
@@ -895,6 +923,13 @@ impl Project {
         let mut copy = src;
         copy.id = new_id.to_string();
         copy.folder_id = Some(target.to_string());
+        // A copy is a plain cue. Keeping `midi_key` would make it co-own the
+        // control with the original, so pressing the key in either song would
+        // silently edit the other one's row; the spec's rule is that a duplicate
+        // can never own a control. The same goes for the row it borrowed.
+        copy.midi_key = None;
+        copy.midi_track = None;
+        copy.auto_created = false;
         self.add_cue_to_folder(copy, target)?;
         Ok(new_id.to_string())
     }
@@ -1648,6 +1683,24 @@ mod instance_tests {
         // independent: editing one does not touch the other
         p.cues.get_mut("q1c").unwrap().name = "RENAMED".into();
         assert_eq!(p.cues.get("q1").unwrap().name, "OPENING");
+    }
+
+    #[test]
+    fn a_copied_midi_cue_stops_owning_the_control() {
+        let mut p = Project::new("t");
+        p.add_folder("b2", "Bài 2").unwrap();
+        let song = p.active_folder_id.clone();
+        let key = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 60);
+        let mut orig = crate::model::Cue::new("m", "MIDI C4 (60)");
+        orig.folder_id = Some(song.clone());
+        orig.midi_key = Some(key);
+        orig.midi_track = Some("r1".into());
+        p.add_cue_to_folder(orig.clone(), &song).unwrap();
+        let copy = p.copy_cue_to_folder(&orig.id, "b2", "m-copy").unwrap();
+        let c = p.cues.get(&copy).unwrap();
+        assert!(c.midi_key.is_none(), "a copy must not co-own a control");
+        assert!(c.midi_track.is_none(), "nor borrow the original's row");
     }
 
     #[test]

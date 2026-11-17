@@ -197,7 +197,25 @@ impl PlaybackEngine {
     pub fn playing_song(&self) -> Option<&str> { self.playing_song.as_deref() }
 
     /// The editing playhead remembered for a song.
+    ///
+    /// While this song is the one playing, the transport owns its position: the
+    /// remembered copy only advances on pause/stop, so returning it here made the
+    /// editing playhead freeze mid-show — and recording reads this to decide which
+    /// frame a key landed on, so every block would land on the frame the song was
+    /// started from.
     pub fn playhead(&self, song: &str) -> u64 {
+        if self.playing_song.as_deref() == Some(song) {
+            return self.clock.frame();
+        }
+        self.stored_playhead(song)
+    }
+
+    /// The remembered position, *without* consulting the transport.
+    ///
+    /// Starting a song has to use this: `play_song_now` assigns `playing_song`
+    /// before seeking, so the live-aware `playhead` would answer with the previous
+    /// song's clock and every switch would restart at zero.
+    fn stored_playhead(&self, song: &str) -> u64 {
         self.playheads.get(song).copied().unwrap_or(0)
     }
 
@@ -235,7 +253,7 @@ impl PlaybackEngine {
             self.stop();
             self.playing_song = Some(song.to_string());
             self.scheduler.set_song(Some(song.to_string()));
-            let at = self.playhead(song);
+            let at = self.stored_playhead(song);
             self.clock.seek(at);
             self.scheduler.set_epoch(self.clock.epoch());
         } else if self.clock.state() == TransportState::Playing {
@@ -1740,6 +1758,18 @@ mod song_playback_tests {
         e.pause_playing();
         assert_eq!(e.playing_song(), Some("main"), "pausing must not switch songs");
         assert_eq!(e.clock.state(), TransportState::Paused);
+    }
+
+    #[test]
+    fn the_editing_playhead_follows_the_show_while_it_plays() {
+        // Recording asks the engine which frame a key landed on. While a song is
+        // playing that is the transport's position, not the copy remembered when it
+        // was started — otherwise every block of a take lands on the start frame.
+        let mut e = two_songs();
+        e.play_song_now("main");
+        e.set_frame_for_test(300);
+        assert_eq!(e.playhead("main"), 300);
+        assert_eq!(e.playhead("b2"), 0, "another song is unaffected");
     }
 
     #[test]

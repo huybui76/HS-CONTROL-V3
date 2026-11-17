@@ -155,12 +155,16 @@ impl MidiRecorder {
                         rec.value_end = ev.value;
                         rec.channel = ev.channel;
                         if due {
+                            let since = frame.saturating_sub(rec.last_sample);
                             rec.last_sample = frame;
                             out.gestures.push(Gesture {
                                 key, channel: ev.channel, kind: ev.kind,
                                 phase: GesturePhase::Sample,
-                                start_frame: rec.start_frame,
-                                duration_frames: CC_WINDOW_FRAMES,
+                                // The sample's own instant, not the press: the document
+                                // places the envelope point at `start - block start`, so
+                                // a press frame here would pile every point on frame 0.
+                                start_frame: frame,
+                                duration_frames: since.max(MIN_CAPTURE_FRAMES),
                                 value_start: previous,
                                 value_end: ev.value,
                             });
@@ -203,11 +207,13 @@ impl MidiRecorder {
     /// quiet. A note is closed only by its release or by `flush`.
     pub fn tick(&mut self, frame: u64) -> RecorderOutput {
         let mut out = RecorderOutput::default();
+        // Only a *continuous* control can go quiet: silence is how a fader ends.
+        // A key that is still held has not ended, and closing it here would cut a
+        // Piano hold to one second and then drop the real note-off on the floor.
         let quiet: Vec<MidiControlKey> = self.open.iter()
-            .filter(|(_, rec)| {
-                // "Idle" is one default window of no values, so a fader released
-                // at the end of a move still gets a Release and a final point.
-                frame >= rec.last_sample + self.default_frames
+            .filter(|(k, rec)| {
+                matches!(k.kind, MidiControlKind::ControlChange | MidiControlKind::PitchBend)
+                    && frame >= rec.last_sample + self.default_frames
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -295,6 +301,38 @@ mod tests {
         let out = r.feed(&note("K", 60, true, 100, 0.0), 20);
         assert_eq!(out.gestures[0].phase, GesturePhase::Press);
         assert_eq!(out.gestures[0].start_frame, 20);
+    }
+
+    #[test]
+    fn a_held_note_is_closed_by_its_release_not_by_the_idle_tick() {
+        // A Piano block is the *real* hold. The idle tick exists for faders that
+        // stopped moving; letting it fire for notes cut every hold to one second
+        // and then swallowed the real release.
+        let mut r = MidiRecorder::new();
+        r.set_default_frames(30);
+        r.feed(&note("K", 60, true, 100, 0.0), 10);
+        let idle = r.tick(50);
+        assert!(idle.gestures.is_empty(), "got {:?}", idle.gestures);
+        let off = r.feed(&note("K", 60, false, 0, 0.0), 80);
+        assert_eq!(off.gestures[0].phase, GesturePhase::Release);
+        assert_eq!(off.gestures[0].duration_frames, 70, "the real hold");
+    }
+
+    #[test]
+    fn a_sample_reports_its_own_frame_so_the_curve_is_a_curve() {
+        // The document places an envelope point at `sample.start - block.start`, so
+        // a sample that reported the press frame would pile every point on frame 0
+        // and the fader's travel would be lost.
+        let mut r = MidiRecorder::new();
+        r.set_default_frames(30);
+        r.feed(&cc("K", 7, 10, 0.0), 0);
+        let s1 = r.feed(&cc("K", 7, 40, 0.0), 12);
+        let s2 = r.feed(&cc("K", 7, 90, 0.0), 24);
+        assert_eq!(s1.gestures[0].phase, GesturePhase::Sample);
+        assert_eq!(s1.gestures[0].start_frame, 12);
+        assert_eq!(s2.gestures[0].start_frame, 24);
+        assert!(s1.gestures[0].start_frame < s2.gestures[0].start_frame,
+                "samples must be an increasing curve");
     }
 
     #[test]

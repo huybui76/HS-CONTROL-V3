@@ -108,11 +108,33 @@ pub struct Inner {
     pub last_sync_us: f64,
     /// The one armed OSC learn, if any.
     pub learn: showcore::learn::OscLearn,
+    /// Wall-clock origin for learn windows.
+    ///
+    /// The window is 200 ms of *real time*; the transport clock is not a clock when
+    /// the show is stopped, so feeding it to the learn state machine left an armed
+    /// window open forever while editing — the exact state that lets the next
+    /// connect rebind a cue.
+    pub learn_epoch: std::time::Instant,
     /// Resolume's composition map, re-read at most every few seconds.
     pub resolume: Option<(std::time::Instant, showcore::resolume_map::CompositionMap)>,
 }
 
 impl Inner {
+    /// A monotonic frame for learn windows, independent of the transport.
+    fn learn_frame(&self) -> u64 {
+        let rate = self.project.rate.nominal().max(1) as f64;
+        (self.learn_epoch.elapsed().as_secs_f64() * rate) as u64
+    }
+
+    /// Rebuild the learn machine for the current project's rate and window.
+    fn reset_learn(&mut self) {
+        let rate = self.project.rate.nominal().max(1);
+        let mut l = showcore::learn::OscLearn::new(rate);
+        l.set_window_ms(self.project.midi.learn_window_ms);
+        self.learn = l;
+        self.learn_epoch = std::time::Instant::now();
+    }
+
     /// Resolume's clip table, re-reading the `.avc` only when it could have
     /// changed. A show keeps this on a hot path (every learn and every inbound
     /// connect), so it must not stat and parse on every call.
@@ -284,14 +306,15 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     // needs the raw messages (to learn an address, to create a cue
                     // for a clip heard for the first time) and the engine needs
                     // them for the binding map and AUTO TRIGGER.
-                    let frame_now = g.engine.playhead(&g.project.active_folder_id);
+                    // Learn windows are wall time; the transport may be stopped.
+                    let learn_now = g.learn_frame();
                     let osc_events = g.engine.pump_osc_events(64);
                     if !osc_events.is_empty() {
                         let mut touched = false;
                         for ev in &osc_events {
                             // Learn: does this message belong to the armed cue?
                             let result = g.learn.feed(showcore::learn::LearnInput::Osc {
-                                event: ev, frame: frame_now,
+                                event: ev, frame: learn_now,
                             });
                             match result {
                                 showcore::learn::LearnResult::Bound { cue_id, address, args } => {
@@ -395,7 +418,7 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                         kind: ev.kind,
                                         key: &ev.key(),
                                         value: ev.value,
-                                        frame,
+                                        frame: learn_now,
                                     });
                                 }
                                 if g.engine.midi_recording() {
@@ -1310,9 +1333,13 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                     "envelope" => {
                         let pts: Vec<showcore::model::EnvPoint> = serde_json::from_value(value)
                             .map_err(|e| format!("bad envelope: {e}"))?;
-                        inst.envelope = pts.into_iter()
+                        // Sorted on write so the scheduler's bracketing scan and the
+                        // editor's drawing agree even for a hand-crafted payload.
+                        let mut next: Vec<showcore::model::EnvPoint> = pts.into_iter()
                             .map(|p| showcore::model::EnvPoint::clamped(p.at, p.value_milli))
                             .collect();
+                        next.sort_by_key(|p| p.at);
+                        inst.envelope = next;
                     }
                     "color" => {
                         let v = value.as_str().unwrap_or_default().trim().to_string();
@@ -1794,6 +1821,7 @@ fn set_rate(st: State<AppState>, num: u32, den: u32, drop_frame: bool) -> Result
     g.project.rate = rate;
     g.project.drop_frame = drop_frame;
     g.engine.set_rate(rate);
+    g.reset_learn();
     touch(&mut g);
     Ok(())
 }
@@ -2373,6 +2401,7 @@ fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
     g.revision = g.revision.wrapping_add(1);
     g.pyramids.clear();
     g.next_id = 0;
+    g.reset_learn();
     Ok(())
 }
 
@@ -2509,6 +2538,7 @@ fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
     g.revision = g.revision.wrapping_add(1);
     let r = g.project.rate;
     g.engine.set_rate(r);
+    g.reset_learn();
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
     Ok(())
@@ -3170,8 +3200,8 @@ fn midi_disarm(st: State<AppState>) -> Result<(), String> {
     let mut g = st.lock();
     // Anything still held down must be closed *before* the port goes away, or the
     // note would stay open in the recorder forever.
-    let frame = g.engine.clock().frame();
     let song = g.project.active_folder_id.clone();
+    let frame = g.engine.playhead(&song);
     let gestures = g.engine.flush_midi_recording(frame);
     g.engine.stop_midi_listener();
     let mut touched = false;
@@ -3243,7 +3273,7 @@ fn resolume_apply_clip(st: State<AppState>, cue_id: String) -> Result<(), String
 /// Arming a second cue replaces the first: two open windows would let one key's
 /// address bind to another key, which is the failure the short window exists for.
 #[tauri::command]
-fn midi_learn_arm(st: State<AppState>, cue_id: String, on: bool) -> Result<(), String> {
+fn midi_learn_arm(st: State<AppState>, cue_id: String, on: bool, osc_only: Option<bool>) -> Result<(), String> {
     let mut g = st.lock();
     if !on {
         g.learn.disarm();
@@ -3251,12 +3281,18 @@ fn midi_learn_arm(st: State<AppState>, cue_id: String, on: bool) -> Result<(), S
     }
     let cue = g.project.cues.get(&cue_id).ok_or_else(|| format!("no cue {cue_id}"))?;
     let key = cue.midi_key.clone();
-    let kind = match key.as_ref().map(|k| k.kind) {
-        Some(showcore::model::MidiControlKind::ControlChange)
-        | Some(showcore::model::MidiControlKind::PitchBend) => showcore::learn::LearnKind::Cc,
-        Some(_) => showcore::learn::LearnKind::Note,
-        // A plain cue: "Bấm = bản OSC" — no MIDI press needed, take the next connect.
-        None => showcore::learn::LearnKind::OscOnly,
+    // "Bấm = bản OSC": arm without a key so a press cannot open (and then close)
+    // a window the operator never asked for; the next connect is the whole arm.
+    let (key, kind) = if osc_only.unwrap_or(false) {
+        (None, showcore::learn::LearnKind::OscOnly)
+    } else {
+        let kind = match key.as_ref().map(|k| k.kind) {
+            Some(showcore::model::MidiControlKind::ControlChange)
+            | Some(showcore::model::MidiControlKind::PitchBend) => showcore::learn::LearnKind::Cc,
+            Some(_) => showcore::learn::LearnKind::Note,
+            None => showcore::learn::LearnKind::OscOnly,
+        };
+        (key, kind)
     };
     g.learn.arm(&cue_id, key, kind);
     Ok(())
@@ -3265,7 +3301,12 @@ fn midi_learn_arm(st: State<AppState>, cue_id: String, on: bool) -> Result<(), S
 /// The cue currently learning, if any.
 #[tauri::command]
 fn midi_learn_status(st: State<AppState>) -> Option<String> {
-    let g = st.lock();
+    let mut g = st.lock();
+    // Polling is the only place many sessions ever advance the clock: without
+    // this, an arm that timed out still reported as "learning" until the next
+    // note arrived, and the bar kept a green button that was open to nobody.
+    let frame = g.learn_frame();
+    let _ = g.learn.tick(frame);
     g.learn.armed_cue().map(|s| s.to_string())
 }
 
@@ -3276,6 +3317,7 @@ fn set_learn_window_ms(st: State<AppState>, ms: u64) -> Result<(), String> {
     g.project.midi.learn_window_ms = ms.clamp(80, 600);
     let window = g.project.midi.learn_window_ms;
     g.learn.set_window_ms(window);
+    g.learn_epoch = std::time::Instant::now();
     g.dirty = true;
     Ok(())
 }
@@ -3325,8 +3367,8 @@ fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
         g.engine.set_midi_recording(true);
         return Ok(());
     }
-    let frame = g.engine.clock().frame();
     let song = g.project.active_folder_id.clone();
+    let frame = g.engine.playhead(&song);
     let gestures = g.engine.flush_midi_recording(frame);
     g.engine.set_midi_recording(false);
     // Closing notes are part of the take: applied outside `edit()` like every other
@@ -3491,7 +3533,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::time::Rate::FPS_30.nominal()), resolume: None }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::time::Rate::FPS_30.nominal()), learn_epoch: std::time::Instant::now(), resolume: None }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {

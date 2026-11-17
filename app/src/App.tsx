@@ -862,7 +862,15 @@ export default function App() {
                 .catch((e) => setStatus(`không ghi được: ${e}`));
             }}
             onLearn={(cueId) => {
-              if (!cueId) return;
+              // `null` is the toggle going off: the armed cue must be cleared, or
+              // the button would look on while the window had long closed.
+              if (!cueId) {
+                const was = midiLive.learning;
+                void api.midiLearnArm(was ?? '', false)
+                  .then(() => setMidiLive((m) => ({ ...m, learning: null })))
+                  .catch((e) => setStatus(`không bỏ học được: ${e}`));
+                return;
+              }
               void api.midiLearnArm(cueId, true)
                 .then(() => setMidiLive((m) => ({ ...m, learning: cueId })))
                 .catch((e) => setStatus(`không học được: ${e}`));

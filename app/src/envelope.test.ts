@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { normaliseEnvelope } from './envelope.ts';
+import { editEnvelope, normaliseEnvelope } from './envelope.ts';
 
 test('points are sorted by frame', () => {
   const out = normaliseEnvelope([
@@ -37,4 +37,18 @@ test('negative offsets are pulled to the block start', () => {
 
 test('an empty envelope stays empty', () => {
   assert.deepEqual(normaliseEnvelope([]), []);
+});
+
+test('a click inserts a point and a drag edits the point under the hand', () => {
+  const start = [{ at: 10, value_milli: 200 }];
+  const added = editEnvelope(start, null, 20, 999);
+  assert.deepEqual(added, [{ at: 10, value_milli: 200 }, { at: 20, value_milli: 999 }]);
+  const moved = editEnvelope(added, 1, 20, -5);
+  assert.deepEqual(moved, [{ at: 10, value_milli: 200 }, { at: 20, value_milli: 0 }]);
+  assert.deepEqual(start, [{ at: 10, value_milli: 200 }], 'the input is never mutated');
+});
+
+test('an edit keeps the curve in frame order', () => {
+  const out = editEnvelope([{ at: 10, value_milli: 1 }, { at: 30, value_milli: 3 }], null, 20, 2);
+  assert.deepEqual(out.map((p) => p.at), [10, 20, 30]);
 });

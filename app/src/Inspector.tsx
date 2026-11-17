@@ -492,16 +492,33 @@ export default function Inspector({
                       onClick={() => { void api.midiLearnArm(cue.id, true).then(onChanged); }}>
                 Học
               </button>
+              <button className="cueinsp-ghost" data-testid="cue-unlearn"
+                      title="Bỏ địa chỉ đã học; cue quay lại trạng thái chưa gán"
+                      onClick={() => {
+                        setAddr('');
+                        void setShared('osc_address', '');
+                      }}>
+                Bỏ gán
+              </button>
               <div className="cueinsp-field cueinsp-grow-name">
                 <span className="cueinsp-lbl">
                   Độ dài video
-                  <i className="cueinsp-q" title="Đọc từ file composition của Resolume. Chỉ là thông tin: nó không đổi độ dài khối.">?</i>
+                  <i className="cueinsp-q" title="Đọc từ file composition của Resolume, hoặc gõ tay. Chỉ là thông tin: nó không đổi độ dài khối.">?</i>
                 </span>
-                <span className="cueinsp-dtext" data-testid="cue-video-length">
-                  {cue.video_length_frames != null
-                    ? `${(cue.video_length_frames / fps).toFixed(3)} s`
-                    : '—'}
-                  {cue.clip_name ? <em> · {cue.clip_name}</em> : null}
+                <span className="cueinsp-dtext">
+                  <SyncedInput className="cueinsp-num" testid="cue-video-length"
+                               title="Độ dài clip, tính bằng giây. Gõ tay khi chưa có file .avc."
+                               value={cue.video_length_frames != null
+                                 ? (cue.video_length_frames / fps).toFixed(3)
+                                 : ''}
+                               onCommit={(raw) => {
+                                 const t = raw.trim();
+                                 if (t === '') { void setShared('video_length_frames', null); return; }
+                                 const secs = Number(t.replace(',', '.'));
+                                 if (!Number.isFinite(secs) || secs < 0) return;
+                                 void setShared('video_length_frames', Math.round(secs * fps));
+                               }} />
+                  s{cue.clip_name ? <em> · {cue.clip_name}</em> : null}
                 </span>
               </div>
               <button className="mini-btn" data-testid="cue-take-length"

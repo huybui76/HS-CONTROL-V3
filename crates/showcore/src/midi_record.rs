@@ -75,10 +75,17 @@ pub fn apply(project: &mut Project, song: &str, g: &Gesture) -> Result<Option<St
             let mode = project.cues.get(&cue_id).map(|c| c.default_mode).unwrap_or_default();
             if let Some(inst) = project.instances.get_mut(&id) {
                 if continuous {
-                    let at = g.start_frame.saturating_sub(inst.start_frame);
+                    // A Release reports where the press *began*; the fader does not
+                    // stop there. The point belongs at the release instant, which is
+                    // start + the measured hold.
+                    let at = g.start_frame.saturating_add(g.duration_frames)
+                        .saturating_sub(inst.start_frame);
                     if inst.envelope.last().map(|p| p.value_milli) != Some(milli_of(g.value_end)) {
                         inst.envelope.push(EnvPoint::clamped(at, milli_of(g.value_end)));
                     }
+                    // The last value holds for one default length, so the curve stays
+                    // visible after the hand has left the fader.
+                    inst.duration_frames = inst.duration_frames.max(at + default_frames);
                     project.revision += 1;
                 } else if mode == CueMode::Hold {
                     // Piano: the measured hold *is* the block length.
@@ -89,7 +96,9 @@ pub fn apply(project: &mut Project, song: &str, g: &Gesture) -> Result<Option<St
             Ok(Some(id))
         }
         GesturePhase::Point => {
-            Ok(Some(new_instance(project, &cue_id, g.start_frame, MIN_CAPTURE_FRAMES)?))
+            // A program change is a one-shot like a note press: it gets the same
+            // default length, so its block is visible and its cue fires normally.
+            Ok(Some(new_instance(project, &cue_id, g.start_frame, default_frames)?))
         }
     }
 }
@@ -282,6 +291,56 @@ mod tests {
         assert!(inst.envelope.len() >= 2);
         assert!(inst.duration_frames >= 30);
         assert!(inst.envelope.iter().all(|e| e.value_milli <= 1000));
+    }
+
+    #[test]
+    fn a_fader_ride_keeps_a_falling_or_rising_curve_across_the_block() {
+        // A real take is Press at t0, samples every six frames at their *own*
+        // instants, then a Release that reports the instant the hand left the
+        // fader. Every point must land at its own offset and the block must grow
+        // to cover the last value plus a hold.
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = cc_key(1);
+        let id = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 10, 30, 10, 10)).unwrap().unwrap();
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 16, 6, 10, 35)).unwrap();
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 22, 6, 35, 70)).unwrap();
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 28, 6, 70, 100)).unwrap();
+        // The hand moved once more before letting go, so the release adds a point.
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Release, 10, 24, 100, 120)).unwrap();
+        let inst = p.instances.get(&id).unwrap();
+        let ats: Vec<u64> = inst.envelope.iter().map(|e| e.at).collect();
+        assert_eq!(ats, vec![0, 6, 12, 18, 24], "one point per sample instant: {ats:?}");
+        assert!(inst.duration_frames >= 24 + 30, "the last value holds a second");
+        assert!(inst.envelope.windows(2).all(|w| w[0].value_milli <= w[1].value_milli));
+    }
+
+    #[test]
+    fn a_deleted_row_is_forgotten_by_its_cue() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = key(60);
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 0, 30, 100, 100)).unwrap();
+        let lane = p.cues.values().find(|c| c.midi_key.as_ref() == Some(&k))
+            .unwrap().midi_track.clone().unwrap();
+        assert!(p.remove_lane_in(&song, &lane));
+        let cue = p.cues.values().find(|c| c.midi_key.as_ref() == Some(&k)).unwrap();
+        assert!(cue.midi_track.is_none(), "the cue must not point at a row that is gone");
+        // The next press recreates a row rather than writing to a missing lane.
+        let id = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 40, 30, 100, 100)).unwrap().unwrap();
+        assert!(p.instances.get(&id).unwrap().track.to_lowercase().starts_with('r'));
+    }
+
+    #[test]
+    fn a_program_change_gets_a_visible_block() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = MidiControlKey::new("K", 1, MidiControlKind::ProgramChange, 5);
+        let id = apply(&mut p, &song, &gesture(&k, GesturePhase::Point, 40, 1, 5, 5)).unwrap().unwrap();
+        let inst = p.instances.get(&id).unwrap();
+        assert_eq!(inst.duration_frames, p.rate.nominal().max(1) as u64,
+                   "a one-frame program-change block is invisible");
+        assert_eq!(inst.mode, CueMode::Trigger);
     }
 
     #[test]

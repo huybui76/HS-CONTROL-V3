@@ -470,9 +470,11 @@ export default function Timeline({
         ctx.fillRect(x, y + 4, 3, h - 8);
       }
       if (inst.recorded && w > 16) {
-        // `P` is Piano (the block's length is the real hold); `○` marks a block
-        // with no address, so the operator sees what will not send.
-        const tag = inst.mode === 'hold' ? 'P' : (unbound ? '○' : null);
+        // `P` is Piano (the block's length is the real hold). An unbound block
+        // says so in words when there is room, `○` when there is not: it will fire
+        // nothing, and that has to be readable without opening the inspector.
+        const room = w >= 62;
+        const tag = unbound ? (room ? 'chưa gán' : '○') : (inst.mode === 'hold' ? 'P' : null);
         if (tag) {
           ctx.save();
           ctx.font = '700 8px ui-monospace';

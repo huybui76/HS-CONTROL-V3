@@ -425,8 +425,8 @@ export const api = {
   setMidiRecord: (on: boolean) => call<void>('midi_record', { on }),
   midiStatus: () => call<MidiStatus>('midi_status'),
   /** Arm (or clear) OSC learning for one cue. Only one may be armed. */
-  midiLearnArm: (cueId: string, on: boolean) =>
-    call<void>('midi_learn_arm', { cueId, on }),
+  midiLearnArm: (cueId: string, on: boolean, oscOnly = false) =>
+    call<void>('midi_learn_arm', { cueId, on, oscOnly }),
   midiLearnStatus: () => call<string | null>('midi_learn_status'),
   /** Learn window in milliseconds; clamped to 80–600 by the backend. */
   setLearnWindowMs: (ms: number) => call<void>('set_learn_window_ms', { ms }),
