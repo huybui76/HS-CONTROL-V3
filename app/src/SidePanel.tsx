@@ -1,25 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
-  type AudioDiag, type MonitorLine, type MidiStatus, type OscOutputInfo,
+  type AudioDiag, type MidiStatus, type OscOutputInfo,
 } from './api';
 import OscPanel from './OscPanel';
+import type { SideTab } from './sideTabs';
+
+export type { SideTab } from './sideTabs';
 
 /**
- * The right sidebar: three tabs and a way to hide the whole thing.
+ * The right sidebar: two tabs and a way to hide the whole thing.
  *
- * The sidebar answers three questions that used to be spread over five stacked
- * panes: where do packets go (OSC), what is being played into the show (MIDI), and
- * what is actually happening right now (MONITOR). They are tabs rather than one
- * column because each is read at a different moment and the operator should not
- * scroll past two idle panels to reach the one that matters.
+ * The sidebar answers two questions that used to be spread over five stacked
+ * panes: where do packets go (OSC), and what is being played into the show (MIDI).
+ * The "what is happening right now" feed moved to the Giám sát OSC tool panel.
  *
  * The SET button hides the entire sidebar instead of collapsing its content: the
  * reason to hide it is to give the timeline the width back, and a 34px strip of
  * tabs would not do that.
  */
 
-export type SideTab = 'osc' | 'midi' | 'monitor';
 
 interface Props {
   /** Current tab, so re-opening the sidebar returns where the operator was. */
@@ -35,11 +35,13 @@ interface Props {
   machine: string;
   onAudioStart: () => void;
   onAudioStop: () => void;
+  /** Opens the tool panel that now owns the MIDI/OSC feed. */
+  onOpenPanel: (p: 'osc') => void;
   onChange: () => void;
   onStatus: (s: string) => void;
 }
 
-const TAB_LABEL: Record<SideTab, string> = { osc: 'OSC', midi: 'MIDI', monitor: 'MONITOR' };
+const TAB_LABEL: Record<SideTab, string> = { osc: 'OSC', midi: 'MIDI' };
 
 /**
  * Tab marks are drawn rather than typed: the geometric glyphs that read as a
@@ -64,27 +66,17 @@ function TabIcon({ tab }: { tab: SideTab }) {
       </svg>
     );
   }
-  return (
-    <svg className="ic" viewBox="0 0 12 12" aria-hidden="true">
-      <path d="M2 3h8M2 6h8M2 9h5" />
-    </svg>
-  );
+  return null;
 }
 
 export default function SidePanel({
   tab, onTab, hidden, onHide, outputs, audio, system, machine,
-  onAudioStart, onAudioStop, onChange, onStatus,
+  onAudioStart, onAudioStop, onOpenPanel, onChange, onStatus,
 }: Props) {
   const [midi, setMidi] = useState<MidiStatus | null>(null);
   const [ports, setPorts] = useState<string[]>([]);
-  const [lines, setLines] = useState<MonitorLine[]>([]);
-  const [totals, setTotals] = useState({ midi: 0, osc: 0 });
-  const [showMidi, setShowMidi] = useState(true);
-  const [showOsc, setShowOsc] = useState(true);
-  const [paused, setPaused] = useState(false);
   const [err, setErr] = useState('');
   const [pingBusy, setPingBusy] = useState<string | null>(null);
-  const pollRef = useRef<number | null>(null);
 
   const refreshMidi = useCallback(async () => {
     if (!api.isTauri) return;
@@ -97,25 +89,6 @@ export default function SidePanel({
   }, []);
 
   useEffect(() => { void refreshMidi(); void refreshPorts(); }, [refreshMidi, refreshPorts]);
-
-  // The monitor polls instead of subscribing: it is a diagnostic view, and a
-  // push channel would be a second source of truth for "what happened".
-  useEffect(() => {
-    if (hidden || tab !== 'monitor' || paused) return;
-    let alive = true;
-    const tick = async () => {
-      if (!api.isTauri) return;
-      try {
-        const r = await api.monitorLog(showMidi, showOsc, 200);
-        if (!alive) return;
-        setLines(r.lines);
-        setTotals({ midi: r.midi_total, osc: r.osc_total });
-      } catch { /* ignore */ }
-    };
-    void tick();
-    pollRef.current = window.setInterval(tick, 400);
-    return () => { alive = false; if (pollRef.current) window.clearInterval(pollRef.current); };
-  }, [hidden, tab, paused, showMidi, showOsc]);
 
   const guard = async (fn: () => Promise<unknown>, label: string) => {
     try { await fn(); setErr(''); onStatus(label); onChange(); }
@@ -146,7 +119,6 @@ export default function SidePanel({
         <button className="sm-btn" title="Mở thanh bên" onClick={() => onHide(false)}>▤</button>
         <button className="sm-btn" title="OSC" onClick={() => { onTab('osc'); onHide(false); }}>OSC</button>
         <button className="sm-btn" title="MIDI" onClick={() => { onTab('midi'); onHide(false); }}>MIDI</button>
-        <button className="sm-btn" title="Monitor" onClick={() => { onTab('monitor'); onHide(false); }}>LOG</button>
         {midi?.recording && <span className="sm-rec" title="đang ghi MIDI" />}
         <span className="sm-vert">THANH BÊN</span>
       </div>
@@ -156,7 +128,7 @@ export default function SidePanel({
   return (
     <aside className="side-r side-tabs" data-testid="side-panel">
       <div className="sidetabs" role="tablist">
-        {(['osc', 'midi', 'monitor'] as SideTab[]).map((t) => (
+        {(['osc', 'midi'] as SideTab[]).map((t) => (
           <button key={t} role="tab" aria-selected={tab === t}
                   className={`sidetab ${tab === t ? 'on' : ''}`}
                   data-testid={`tab-${t}`}
@@ -196,6 +168,9 @@ export default function SidePanel({
             onField={(id, field, value) =>
               void guard(() => api.setOscOutputField(id, field, value), 'cập nhật OSC out')}
             onRemove={(id) => void guard(() => api.removeOscOutput(id), 'xoá OSC out')}
+            audio={audio} system={system} machine={machine}
+            onAudioStart={onAudioStart} onAudioStop={onAudioStop}
+            onOpenPanel={onOpenPanel}
           />
         )}
 
@@ -209,24 +184,7 @@ export default function SidePanel({
           />
         )}
 
-        {tab === 'monitor' && (
-          <MonitorTab
-            audio={audio}
-            system={system}
-            machine={machine}
-            onAudioStart={onAudioStart}
-            onAudioStop={onAudioStop}
-            lines={lines}
-            totals={totals}
-            showMidi={showMidi}
-            showOsc={showOsc}
-            paused={paused}
-            onShowMidi={setShowMidi}
-            onShowOsc={setShowOsc}
-            onPaused={setPaused}
-            onClear={() => void guard(() => api.clearMonitor(), 'xoá monitor')}
-          />
-        )}
+
       </div>
     </aside>
   );
@@ -289,6 +247,7 @@ function DebouncedInput({
 
 function OscTab({
   outputs, pingBusy, onPing, onAdd, onField, onRemove,
+  audio, system, machine, onAudioStart, onAudioStop, onOpenPanel,
 }: {
   outputs: OscOutputInfo[];
   pingBusy: string | null;
@@ -296,9 +255,24 @@ function OscTab({
   onAdd: () => void;
   onField: (id: string, field: 'name' | 'host' | 'port' | 'enabled', value: unknown) => void;
   onRemove: (id: string) => void;
+  audio?: { level: number; diag: AudioDiag | null };
+  system?: { sent: number; held: number; epoch: number; uptime_s: number } | null;
+  machine: string;
+  onAudioStart: () => void;
+  onAudioStop: () => void;
+  onOpenPanel: (p: 'osc') => void;
 }) {
   return (
     <>
+      <section className="sidecard" data-testid="open-monitor-card">
+        <header><h4>GIÁM SÁT</h4><span className="spacer" /></header>
+        <div className="hint">MIDI và OSC vào/ra, bộ đếm và bộ lọc.</div>
+        <div className="rowbtns">
+          <button className="mini-btn pri" data-testid="open-monitor-panel"
+                  onClick={() => onOpenPanel('osc')}>Mở Giám sát OSC ↗</button>
+        </div>
+      </section>
+
       {/* The receive side is the existing OSC panel: it already owns the port
           probe, the binding table and the inbound log, and duplicating any of that
           here would give the operator two places to start a listener. */}
@@ -400,6 +374,52 @@ function OscTab({
           <div className="hint">Chưa có địa chỉ nào. Bấm “+ Thêm” để thêm máy nhận.</div>
         )}
       </section>
+
+      <AudioSystemCards
+        audio={audio} system={system} machine={machine}
+        onAudioStart={onAudioStart} onAudioStop={onAudioStop} />
+    </>
+  );
+}
+
+/** Audio health and host identity. They used to sit under the monitor feed in
+ *  the sidebar; the feed moved to its own panel, so these stay here as status. */
+function AudioSystemCards({
+  audio, system, machine, onAudioStart, onAudioStop,
+}: {
+  audio?: { level: number; diag: AudioDiag | null };
+  system?: { sent: number; held: number; epoch: number; uptime_s: number } | null;
+  machine: string;
+  onAudioStart: () => void;
+  onAudioStop: () => void;
+}) {
+  return (
+    <>
+      <section className="sidecard" data-testid="audio-pane">
+        <header><h4>AUDIO</h4><span className="spacer" /></header>
+        <div className="meter"><div className="fill" style={{ width: `${Math.min(100, (audio?.level ?? 0) * 100)}%` }} /></div>
+        <div className="hint" data-testid="audio-diag">
+          {audio?.diag
+            ? `${audio.diag.device || 'no device'} · blocks ${audio.diag.blocks}`
+              + ` · active ${audio.diag.active ?? 0}`
+              + ` · mất lock ${audio.diag.lock_misses ?? 0}`
+              + ` · giữ lock ${(audio.diag.sync_ms ?? 0).toFixed(2)}ms`
+            : 'audio not started'}
+        </div>
+        <div className="rowbtns">
+          <button className="mini-btn" data-testid="audio-start" onClick={onAudioStart}>Bật</button>
+          <button className="mini-btn" data-testid="audio-stop" onClick={onAudioStop}>Tắt</button>
+        </div>
+      </section>
+
+      <section className="sidecard" data-testid="system-pane">
+        <header><h4>HỆ THỐNG</h4><span className="spacer" /></header>
+        <div className="kv"><span>đã gửi</span><b data-testid="diag-sent">{system ? system.sent : '—'}</b></div>
+        <div className="kv"><span>đang giữ</span><b>{system ? system.held : '—'}</b></div>
+        <div className="kv"><span>epoch</span><b>{system ? system.epoch : '—'}</b></div>
+        <div className="kv"><span>hoạt động</span><b>{system ? Math.round(system.uptime_s) + 's' : '—'}</b></div>
+        <div className="kv"><span>máy</span><b>{machine}</b></div>
+      </section>
     </>
   );
 }
@@ -493,105 +513,6 @@ function MidiTab({
           />
           <span style={{ font: '700 8px ui-monospace', color: '#6b7280' }}>ms</span>
         </label>
-      </section>
-    </>
-  );
-}
-
-// ------------------------------------------------------------ MONITOR tab
-
-function MonitorTab({
-  lines, totals, showMidi, showOsc, paused, onShowMidi, onShowOsc, onPaused, onClear,
-  audio, system, machine, onAudioStart, onAudioStop,
-}: {
-  audio?: { level: number; diag: AudioDiag | null };
-  system?: { sent: number; held: number; epoch: number; uptime_s: number } | null;
-  machine: string;
-  onAudioStart: () => void;
-  onAudioStop: () => void;
-  lines: MonitorLine[];
-  totals: { midi: number; osc: number };
-  showMidi: boolean;
-  showOsc: boolean;
-  paused: boolean;
-  onShowMidi: (v: boolean) => void;
-  onShowOsc: (v: boolean) => void;
-  onPaused: (v: boolean) => void;
-  onClear: () => void;
-}) {
-  return (
-    <>
-      <section className="sidecard hero">
-        <header>
-          <h4>HIỂN THỊ</h4>
-          <span className="spacer" />
-          <span className={`st ${paused ? 'off' : 'ok'}`}><i />{paused ? 'TẠM DỪNG' : 'ĐANG CHẠY'}</span>
-        </header>
-        <div className="monctl">
-          <label className="switchrow">
-            <span className={`chk ${showMidi ? 'on' : ''}`} onClick={() => onShowMidi(!showMidi)}>
-              {showMidi ? '✓' : ''}
-            </span>MIDI
-          </label>
-          <label className="switchrow">
-            <span className={`chk ${showOsc ? 'on' : ''}`} onClick={() => onShowOsc(!showOsc)}>
-              {showOsc ? '✓' : ''}
-            </span>OSC
-          </label>
-          <span className="spacer" />
-          <button className="mini-btn" data-testid="monitor-pause" onClick={() => onPaused(!paused)}>
-            {paused ? '▶ Tiếp' : '⏸ Tạm dừng'}
-          </button>
-          <button className="mini-btn danger" data-testid="monitor-clear" onClick={onClear}>Xoá</button>
-        </div>
-        <div className="counters">
-          <span>midi <b>{totals.midi}</b></span>
-          <span>osc <b>{totals.osc}</b></span>
-        </div>
-      </section>
-
-      <section className="sidecard grow">
-        <header><h4>DÒNG SỰ KIỆN</h4><span className="spacer" />
-          <span className="hint">mới nhất ở trên</span></header>
-        <div className="monlist" data-testid="monitor-list">
-          {lines.map((l, i) => (
-            <div key={`${l.src}-${l.t}-${i}`} className={`mline ${l.src === 'midi' ? 'm' : 'o'}`}>
-              <span className="t">{l.t.toFixed(2)}</span>
-              <span className="src">{l.src === 'midi' ? 'MIDI' : (l.dir === 'out' ? 'OSC→' : 'OSC←')}</span>
-              <span className="v">{l.text}</span>
-            </div>
-          ))}
-          {lines.length === 0 && <div className="mempty">chưa có sự kiện nào</div>}
-        </div>
-      </section>
-
-      {/* Audio health and host identity used to be three separate panes. They are
-          status, not controls, so they sit under the feed that explains what the
-          show is doing. */}
-      <section className="sidecard" data-testid="audio-pane">
-        <header><h4>AUDIO</h4><span className="spacer" /></header>
-        <div className="meter"><div className="fill" style={{ width: `${Math.min(100, (audio?.level ?? 0) * 100)}%` }} /></div>
-        <div className="hint" data-testid="audio-diag">
-          {audio?.diag
-            ? `${audio.diag.device || 'no device'} · blocks ${audio.diag.blocks}`
-              + ` · active ${audio.diag.active ?? 0}`
-              + ` · mất lock ${audio.diag.lock_misses ?? 0}`
-              + ` · giữ lock ${(audio.diag.sync_ms ?? 0).toFixed(2)}ms`
-            : 'audio not started'}
-        </div>
-        <div className="rowbtns">
-          <button className="mini-btn" data-testid="audio-start" onClick={onAudioStart}>Bật</button>
-          <button className="mini-btn" data-testid="audio-stop" onClick={onAudioStop}>Tắt</button>
-        </div>
-      </section>
-
-      <section className="sidecard" data-testid="system-pane">
-        <header><h4>HỆ THỐNG</h4><span className="spacer" /></header>
-        <div className="kv"><span>đã gửi</span><b data-testid="diag-sent">{system ? system.sent : '—'}</b></div>
-        <div className="kv"><span>đang giữ</span><b>{system ? system.held : '—'}</b></div>
-        <div className="kv"><span>epoch</span><b>{system ? system.epoch : '—'}</b></div>
-        <div className="kv"><span>hoạt động</span><b>{system ? Math.round(system.uptime_s) + 's' : '—'}</b></div>
-        <div className="kv"><span>máy</span><b>{machine}</b></div>
       </section>
     </>
   );

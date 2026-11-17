@@ -16,6 +16,7 @@ import MenuBar, { type ToolPanel } from './MenuBar';
 import MidiRecBar from './MidiRecBar';
 import MonitorFeed from './MonitorFeed';
 import { useSidebarWidths, SIDEBAR_DEFAULT } from './useSidebarWidths';
+import { readSideTab } from './sideTabs';
 
 // Fallback only: the authoritative rate comes from the core snapshot.
 const DEFAULT_FPS = 30;
@@ -57,7 +58,7 @@ export default function App() {
    * one who lives in the MIDI tab should not be returned to OSC every time.
    */
   const [sideTab, setSideTab] = useState<SideTab>(
-    () => (localStorage.getItem('side.tab') as SideTab) || 'osc');
+    () => readSideTab(localStorage.getItem('side.tab')));
   const [sideHidden, setSideHidden] = useState(() => localStorage.getItem('side.hidden') === '1');
   useEffect(() => { localStorage.setItem('side.tab', sideTab); }, [sideTab]);
   useEffect(() => { localStorage.setItem('side.hidden', sideHidden ? '1' : '0'); }, [sideHidden]);
@@ -1019,6 +1020,7 @@ export default function App() {
             onAudioStop={() => void act(async () => {
               if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
             }, 'audio stop')}
+            onOpenPanel={setToolPanel}
             onChange={() => void refreshCues()} onStatus={setStatus}
           />
         ) : (
@@ -1035,6 +1037,7 @@ export default function App() {
             onAudioStop={() => void act(async () => {
               if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
             }, 'audio stop')}
+            onOpenPanel={setToolPanel}
             onChange={() => void refreshCues()} onStatus={setStatus}
           />
         )}
