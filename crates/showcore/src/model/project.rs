@@ -503,6 +503,97 @@ impl Project {
         self.midi_captures.push(cap);
     }
 
+    /// The record row a control should use, creating it if the song has no free one.
+    ///
+    /// The operator's rule is one row per control. The default document already
+    /// reserves an empty `R1`, so the first control adopts it instead of appending
+    /// an `R2` below an empty row; later controls get fresh rows in creation order.
+    /// The row's header is renamed after the control so the timeline says which key
+    /// a block belongs to.
+    pub fn midi_row_for(&mut self, song: &str, key: &crate::model::midi_capture::MidiControlKey) -> Result<String, ProjectError> {
+        // A cue already owning a row keeps it.
+        if let Some(c) = self.cues.values().find(|c| {
+            c.folder_id.as_deref() == Some(song) && c.midi_key.as_ref() == Some(key)
+        }) {
+            if let Some(t) = c.midi_track.clone() {
+                if self.folders.iter().any(|f| f.id == song && f.tracks.iter().any(|x| x.id == t)) {
+                    return Ok(t);
+                }
+            }
+        }
+        let owned: Vec<String> = self.cues.values()
+            .filter_map(|c| c.midi_track.clone())
+            .collect();
+        let free = self.folders.iter().find(|f| f.id == song).and_then(|f| {
+            f.tracks.iter()
+                .find(|t| t.kind == crate::model::TrackKind::Record
+                    && !owned.iter().any(|o| o.eq_ignore_ascii_case(&t.id))
+                    && !self.instances.values().any(|i| i.folder_id == song && i.track.eq_ignore_ascii_case(&t.id)))
+                .map(|t| t.id.clone())
+        });
+        let track = match free {
+            Some(t) => t,
+            None => self.folders.iter_mut().find(|f| f.id == song)
+                .ok_or_else(|| ProjectError::UnknownFolder(song.to_string()))?
+                .add_lane(crate::model::TrackKind::Record)
+                .map_err(ProjectError::Invalid)?,
+        };
+        if let Some(f) = self.folders.iter_mut().find(|f| f.id == song) {
+            if let Some(t) = f.tracks.iter_mut().find(|t| t.id == track) {
+                t.name = format!("{} {}", track.to_uppercase(), key.short());
+            }
+        }
+        self.revision += 1;
+        Ok(track)
+    }
+
+    /// The cue that already speaks for an inbound `connect` address, or a new one.
+    ///
+    /// The operator's rule: the first time Resolume reports a clip or column being
+    /// connected, a real cue appears in the song's list — colour bar, icon, name,
+    /// address underneath — and later echoes of the same address reuse it. Two keys
+    /// may share one address without being merged, so the search covers *every* cue
+    /// and a second inbound message never adds a duplicate row.
+    ///
+    /// Only `connect` addresses qualify; a fader's address must not conjure a cue
+    /// on its own.
+    pub fn cue_for_inbound_connect(
+        &mut self,
+        song: &str,
+        address: &str,
+        name: Option<&str>,
+    ) -> Option<String> {
+        let address = address.trim();
+        if !address.starts_with('/') || !address.ends_with("/connect") { return None; }
+        if let Some(c) = self.cues.values().find(|c| {
+            c.folder_id.as_deref() == Some(song) && c.osc_address.trim() == address
+        }) {
+            return Some(c.id.clone());
+        }
+        let label = name.filter(|n| !n.trim().is_empty())
+            .map(|n| n.trim().to_string())
+            .unwrap_or_else(|| name_from_address(address));
+        let mut n = self.cues.len() + 1;
+        let id = loop {
+            let candidate = format!("osc-cue-{n}");
+            if !self.cues.contains_key(&candidate) { break candidate; }
+            n += 1;
+        };
+        const PALETTE: [&str; 6] = ["#46f0b0", "#e0492f", "#e07b2f", "#3fbf6a", "#4aa3e0", "#b06fe0"];
+        let mut cue = crate::model::Cue::new(id.clone(), label);
+        cue.folder_id = Some(song.to_string());
+        cue.osc_address = address.to_string();
+        cue.default_args = vec![crate::model::cue::OscArg::Int(1)];
+        cue.default_duration_frames = self.rate.nominal().max(1) as u64;
+        cue.color = PALETTE[self.cues.len() % PALETTE.len()].to_string();
+        self.cues.insert(id.clone(), cue);
+        if let Some(f) = self.folders.iter_mut().find(|f| f.id == song) {
+            f.children.push(id.clone());
+        }
+        self.revision += 1;
+        Some(id)
+    }
+
     /// Convert legacy `midi_captures` into real cues and recorded instances.
     ///
     /// Runs once, on load of a document written before captures became cues. The
@@ -1011,6 +1102,26 @@ pub enum ProjectError {
 /// A 7-bit MIDI value as an envelope value in thousandths.
 fn milli_of(v: u8) -> u16 {
     ((v as u32 * 1000) / 127).min(1000) as u16
+}
+
+
+/// A readable name for a Resolume address, used when the `.avc` table has none.
+///
+/// `/composition/layers/1/clips/2/connect` → `Layer 1 · Clip 2`; a column address
+/// becomes `Column 3`. Anything unrecognised keeps its last two meaningful parts
+/// rather than showing the operator a raw path.
+fn name_from_address(address: &str) -> String {
+    let parts: Vec<&str> = address.trim().split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 5 && parts[1] == "layers" && parts[3] == "clips" {
+        return format!("Layer {} · Clip {}", parts[2], parts[4]);
+    }
+    let cols = parts.iter().position(|p| *p == "columns");
+    if let Some(i) = cols {
+        if let Some(n) = parts.get(i + 1) {
+            return format!("Column {n}");
+        }
+    }
+    parts.iter().rev().nth(1).map(|s| s.to_string()).unwrap_or_else(|| address.to_string())
 }
 
 #[cfg(test)]

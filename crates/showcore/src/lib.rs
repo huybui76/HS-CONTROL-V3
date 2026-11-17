@@ -23,6 +23,7 @@ pub mod history;
 pub mod integrity;
 pub mod midi;
 pub mod midi_in;
+pub mod midi_record;
 pub mod record;
 pub mod recovery;
 pub mod resolume_map;
