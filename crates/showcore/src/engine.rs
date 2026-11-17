@@ -641,6 +641,23 @@ impl PlaybackEngine {
                 .map(|o| (o.id.clone(), o.host.clone(), o.port))
                 .collect();
             actions.into_iter().filter_map(|a| {
+                // An envelope point *is* the payload: it carries its own value, so it
+                // must not fall through to the cue's static args.
+                if let SchedAction::EnvelopeTick { instance_id, cue_id, epoch, value_milli } = &a {
+                    let cue = project.cues.get(cue_id)?;
+                    let inst = project.instances.get(instance_id)?;
+                    if !cue.targets_something() || !inst.is_emitting(cue) { return None; }
+                    let routed = cue.osc_out_ids.clone();
+                    return Some(Resolved {
+                        cue_id: cue_id.clone(),
+                        kind: EmissionKind::Trigger,
+                        address: cue.osc_address.clone(),
+                        args: vec![crate::model::cue::OscArg::Float(*value_milli as f32 / 1000.0)],
+                        epoch: *epoch,
+                        routed,
+                        outputs: outputs.clone(),
+                    });
+                }
                 let (instance_id, cue_id, kind, epoch) = match &a {
                     SchedAction::Trigger { instance_id, cue_id, epoch } =>
                         (instance_id, cue_id, EmissionKind::Trigger, *epoch),
@@ -652,6 +669,7 @@ impl PlaybackEngine {
                     // Trigger to everything downstream, which keeps receivers dumb.
                     SchedAction::FloatTick { instance_id, cue_id, epoch } =>
                         (instance_id, cue_id, EmissionKind::Trigger, *epoch),
+                    SchedAction::EnvelopeTick { .. } => unreachable!("handled above"),
                 };
                 let (address, args) = cue_payload(&project, instance_id, cue_id, kind)?;
                 let routed = project.cues.get(cue_id).and_then(|c| c.osc_out_ids.clone());
@@ -914,6 +932,20 @@ impl PlaybackEngine {
                 let p = proj.lock().unwrap();
                 let actions = sched.advance(&p, frame);
                 for a in actions {
+                    if let SchedAction::EnvelopeTick { instance_id, cue_id, epoch, value_milli } = &a {
+                        let (Some(c), Some(i)) = (p.cues.get(cue_id), p.instances.get(instance_id)) else { continue };
+                        if !i.is_emitting(c) { continue; }
+                        let e = Emission {
+                            cue_id: cue_id.clone(),
+                            kind: EmissionKind::Trigger,
+                            osc_address: c.osc_address.clone(),
+                            args: vec![crate::model::cue::OscArg::Float(*value_milli as f32 / 1000.0)],
+                            epoch: *epoch,
+                        };
+                        sink.send(&e);
+                        st.lock().unwrap().0 += 1;
+                        continue;
+                    }
                     let (instance_id, cue_id, kind, ep) = match &a {
                         SchedAction::Trigger { instance_id, cue_id, epoch } =>
                             (instance_id.clone(), cue_id.clone(), EmissionKind::Trigger, *epoch),
@@ -923,6 +955,7 @@ impl PlaybackEngine {
                             (instance_id.clone(), cue_id.clone(), EmissionKind::HoldEnd, *epoch),
                         SchedAction::FloatTick { instance_id, cue_id, epoch } =>
                             (instance_id.clone(), cue_id.clone(), EmissionKind::Trigger, *epoch),
+                        SchedAction::EnvelopeTick { .. } => unreachable!("handled above"),
                     };
                     let (Some(c), Some(i)) = (p.cues.get(&cue_id), p.instances.get(&instance_id)) else { continue };
                     if !i.is_emitting(c) { continue; }

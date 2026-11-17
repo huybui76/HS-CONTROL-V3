@@ -29,6 +29,37 @@ pub enum SchedAction {
     HoldEnd { instance_id: String, cue_id: String, epoch: u64 },
     /// Re-send the payload while a Float appearance is running.
     FloatTick { instance_id: String, cue_id: String, epoch: u64 },
+    /// One value of an editable envelope, in thousandths. Unlike `FloatTick` this
+    /// carries the value, so the engine sends the curve the operator drew instead
+    /// of the block's static args.
+    EnvelopeTick { instance_id: String, cue_id: String, epoch: u64, value_milli: u16 },
+}
+
+/// The envelope's value at `at` frames into the block, in thousandths.
+///
+/// Linear between the surrounding points and clamped to the ends: before the
+/// first point the first value holds, after the last point the last. Empty is
+/// zero, and a single point is flat. Interpolation happens in `u32` so a long
+/// block cannot overflow.
+pub fn envelope_value(points: &[crate::model::instance::EnvPoint], at: u64) -> u16 {
+    if points.is_empty() { return 0; }
+    if at <= points[0].at { return points[0].value_milli; }
+    let last = points[points.len() - 1];
+    if at >= last.at { return last.value_milli; }
+    // Points are appended in order by the recorder, so a linear scan finds the
+    // bracketing pair; envelopes are small (one point per six frames).
+    for w in points.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if at >= a.at && at <= b.at {
+            let span = b.at.saturating_sub(a.at);
+            if span == 0 { return b.value_milli; }
+            let t = (at - a.at) as u32;
+            let va = a.value_milli as u32;
+            let vb = b.value_milli as u32;
+            return ((va * (span as u32 - t) + vb * t) / span as u32).min(1000) as u16;
+        }
+    }
+    last.value_milli
 }
 
 impl SchedAction {
@@ -37,7 +68,8 @@ impl SchedAction {
             SchedAction::Trigger { instance_id, .. }
             | SchedAction::HoldStart { instance_id, .. }
             | SchedAction::HoldEnd { instance_id, .. }
-            | SchedAction::FloatTick { instance_id, .. } => instance_id,
+            | SchedAction::FloatTick { instance_id, .. }
+            | SchedAction::EnvelopeTick { instance_id, .. } => instance_id,
         }
     }
     pub fn cue_id(&self) -> &str {
@@ -45,7 +77,8 @@ impl SchedAction {
             SchedAction::Trigger { cue_id, .. }
             | SchedAction::HoldStart { cue_id, .. }
             | SchedAction::HoldEnd { cue_id, .. }
-            | SchedAction::FloatTick { cue_id, .. } => cue_id,
+            | SchedAction::FloatTick { cue_id, .. }
+            | SchedAction::EnvelopeTick { cue_id, .. } => cue_id,
         }
     }
 }
@@ -89,6 +122,9 @@ pub struct CueScheduler {
     /// which each one was re-sent. Float means "keep asserting this value", so the
     /// payload repeats for as long as the block is under the playhead.
     floats: Vec<(String, u64)>,
+    /// Last value sent for each envelope instance, so a flat stretch of the curve
+    /// does not repeat the same float every frame.
+    envelopes: Vec<(String, u16)>,
 }
 
 /// How often a Float appearance re-sends its payload, in show frames. Six frames
@@ -108,6 +144,7 @@ impl CueScheduler {
             index: Vec::new(),
             index_stamp: None,
             floats: Vec::new(),
+            envelopes: Vec::new(),
         }
     }
 
@@ -203,6 +240,27 @@ impl CueScheduler {
             let Some(cue) = project.cues.get(&inst.cue_id) else { continue };
             if !inst.is_emitting(cue) { continue; }
             if frame >= inst.end_frame() { continue; }
+            // A block with a drawn envelope is driven by that curve, frame by
+            // frame, instead of by the five-hertz static re-assert below.
+            if !inst.envelope.is_empty() {
+                let at = frame.saturating_sub(inst.start_frame);
+                let value = envelope_value(&inst.envelope, at);
+                let previous = self.envelopes.iter().find(|(i, _)| i == &id).map(|(_, v)| *v);
+                if previous != Some(value) {
+                    actions.push(SchedAction::EnvelopeTick {
+                        instance_id: id.clone(),
+                        cue_id: inst.cue_id.clone(),
+                        epoch: self.epoch,
+                        value_milli: value,
+                    });
+                    match self.envelopes.iter_mut().find(|(i, _)| i == &id) {
+                        Some(slot) => slot.1 = value,
+                        None => self.envelopes.push((id.clone(), value)),
+                    }
+                }
+                still_floating.push((id, last));
+                continue;
+            }
             if frame >= last + FLOAT_PERIOD_FRAMES {
                 actions.push(SchedAction::FloatTick {
                     instance_id: id.clone(),
@@ -256,8 +314,11 @@ impl CueScheduler {
         for (id, cue, _) in self.holds.drain(..) {
             out.push(SchedAction::HoldEnd { instance_id: id, cue_id: cue, epoch: self.epoch });
         }
-        // A Float block that is left behind by a seek must stop repeating too.
+        // A Float block that is left behind by a seek must stop repeating too, and
+        // an envelope must forget its last value so the first frame after a seek is
+        // sent rather than suppressed as "unchanged".
         self.floats.clear();
+        self.envelopes.clear();
         out
     }
 
@@ -266,9 +327,9 @@ impl CueScheduler {
         self.fired.clear();
         self.holds.clear();
         self.floats.clear();
+        self.envelopes.clear();
         self.last_frame = None;
         self.index_stamp = None;
-        self.floats.clear();
     }
 }
 
@@ -778,5 +839,66 @@ mod acceptance_scheduler_tests {
         let after: Vec<SchedAction> = (20..80u64).flat_map(|f| s.advance(&p, f)).collect();
         assert!(!after.iter().any(|a| matches!(a, SchedAction::FloatTick { .. })),
                 "a Float block must not keep firing past its end");
+    }
+
+    #[test]
+    fn an_envelope_block_emits_one_value_per_frame_between_its_points() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let mut cue = Cue::new("e", "ENV");
+        cue.folder_id = Some(song.clone());
+        cue.osc_address = "/composition/layers/1/video/opacity".into();
+        cue.default_mode = CueMode::Float;
+        p.add_cue_to_folder(cue.clone(), &song).unwrap();
+        let mut inst = CueInstance::from_cue("i1", &cue, 0, "r1");
+        inst.envelope = vec![
+            crate::model::instance::EnvPoint { at: 0, value_milli: 0 },
+            crate::model::instance::EnvPoint { at: 10, value_milli: 1000 },
+        ];
+        inst.duration_frames = 20;
+        p.add_instance(inst).unwrap();
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some(song));
+        let mut values = Vec::new();
+        for f in 0..=11u64 {
+            for a in s.advance(&p, f) {
+                if let SchedAction::EnvelopeTick { value_milli, .. } = a { values.push(value_milli); }
+            }
+        }
+        assert!(values.len() >= 10, "one value per frame, got {values:?}");
+        assert_eq!(values[0], 0);
+        assert!(values.contains(&500));
+        assert!(values.iter().all(|v| *v <= 1000));
+    }
+
+    #[test]
+    fn envelope_values_clamp_outside_the_point_range() {
+        let pts = [crate::model::instance::EnvPoint { at: 5, value_milli: 200 },
+                   crate::model::instance::EnvPoint { at: 6, value_milli: 800 }];
+        assert_eq!(envelope_value(&pts, 0), 200);
+        assert_eq!(envelope_value(&pts, 99), 800);
+        assert_eq!(envelope_value(&[], 3), 0);
+        assert_eq!(envelope_value(&[crate::model::instance::EnvPoint { at: 9, value_milli: 999 }], 0), 999);
+    }
+
+    #[test]
+    fn a_seek_clears_envelope_state() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let mut cue = Cue::new("e", "ENV");
+        cue.folder_id = Some(song.clone());
+        cue.osc_address = "/x".into();
+        cue.default_mode = CueMode::Float;
+        p.add_cue_to_folder(cue.clone(), &song).unwrap();
+        let mut inst = CueInstance::from_cue("i1", &cue, 0, "r1");
+        inst.envelope = vec![crate::model::instance::EnvPoint { at: 0, value_milli: 0 }];
+        inst.duration_frames = 20;
+        p.add_instance(inst).unwrap();
+        let mut s = CueScheduler::new(0);
+        s.set_song(Some(song));
+        s.advance(&p, 0);
+        s.release_all_holds();
+        assert!(s.advance(&p, 1).iter().all(|a| !matches!(a, SchedAction::EnvelopeTick { .. })),
+                "a release must stop the envelope, not keep emitting");
     }
 }
