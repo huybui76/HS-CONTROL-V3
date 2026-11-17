@@ -455,10 +455,12 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
   const pctOf = (f: ConvertFile) => (f.error ? 0 : (progress[f.id]?.percent ?? 0));
   const msgOf = (f: ConvertFile) => (f.error ?? progress[f.id]?.message ?? null);
 
+  // Idle shows nothing: the FFmpeg version line was noise in a 440 px dialog.
+  // The strip is reserved for a real message, so errors still have a place.
   const noteText = note || (finished
     ? `${finished.done} xong · ${finished.error} lỗi · ${finished.skipped} bỏ qua`
       + (finished.cancelled ? ` · ${finished.cancelled} huỷ` : '')
-    : (status?.version || 'sẵn sàng'));
+    : '');
   const noteBad = /không|chưa|Permission|lỗi/i.test(noteText);
 
   return (
@@ -467,7 +469,14 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
     <section className="cvpanel" data-testid="convert-panel">
 
       <header className="cv-head">
-        <span className="cv-mark" />
+        <span className="cv-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="15" height="15">
+            <path d="M9 18V6.6l11-2.3v11.4" fill="none" stroke="#dbe9ff"
+                  strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+            <circle cx="6.6" cy="18" r="2.7" fill="#dbe9ff" />
+            <circle cx="17.6" cy="15.7" r="2.7" fill="#dbe9ff" />
+          </svg>
+        </span>
         <h4>CONVERT NHẠC</h4>
         <span className="cv-badge" data-testid="cv-count">{files.length}</span>
         <span className="spacer" />
@@ -552,8 +561,10 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
                 onClick={() => setOptsOpen((v) => !v)}>⚙</button>
       </div>
 
-      <div className={`cv-note${noteBad ? ' bad' : ''}`} data-testid="cv-note"
-           title={noteText}>{noteText}</div>
+      {noteText && (
+        <div className={`cv-note${noteBad ? ' bad' : ''}`} data-testid="cv-note"
+             title={noteText}>{noteText}</div>
+      )}
 
       <footer className="cv-bar">
         <span className="cv-progress" data-testid="cv-overall"><i style={{ width: `${pct}%` }} /></span>

@@ -56,7 +56,9 @@ export default function MenuBar(p: Props) {
   const [hist, setHist] = useState({ undo: false, redo: false, depth: 0 });
   // Document properties the transport snapshot does not carry: whether the file
   // is dirty and which rate variant is armed.
-  const [doc, setDoc] = useState({ name: 'Untitled', dirty: false, df: false });
+  const [doc, setDoc] = useState({
+    name: 'Untitled', dirty: false, df: false, package: null as string | null,
+  });
   const root = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -80,13 +82,36 @@ export default function MenuBar(p: Props) {
       try {
         const h = await api.canUndo(); if (alive) setHist(h);
         const st = await api.projectStatus();
-        if (alive) setDoc({ name: st.name || 'Untitled', dirty: st.dirty, df: st.drop_frame });
+        if (alive) setDoc({
+          name: st.name || 'Untitled', dirty: st.dirty, df: st.drop_frame,
+          package: st.package,
+        });
       } catch { /* core not ready */ }
     };
     poll();
     const id = setInterval(poll, 700);
     return () => { alive = false; clearInterval(id); };
   }, []);
+
+  /**
+   * Window title = document identity.
+   *
+   * The name used to sit in a chip in the toolbar; the title bar is the native
+   * place for it. A project that has never been written has no name yet, so it
+   * says so instead of showing the placeholder "Untitled" as if it were a file.
+   */
+  useEffect(() => {
+    if (!api.isTauri) return;
+    const title = doc.package
+      ? `${doc.name} - HS Control`
+      : 'Chưa đặt tên - HS Control';
+    (async () => {
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        await getCurrentWindow().setTitle(title);
+      } catch { /* dev server or missing permission */ }
+    })();
+  }, [doc.name, doc.package]);
 
   useEffect(() => {
     if (!open) return;
@@ -237,14 +262,7 @@ export default function MenuBar(p: Props) {
         <span className="grow" />
 
         <div className="row1r">
-          <span className="chip2 proj-chip" data-testid="proj-chip"
-                title={`${doc.name}${doc.dirty ? ' — có thay đổi chưa lưu' : ''}`}>
-            <i className="sq" />
-            <span className="nm">{doc.name}</span>
-            {doc.dirty && <span className="dirty" data-testid="proj-dirty">*</span>}
-          </span>
-          <span className="chip2" title="tốc độ khung hình">
-            <span className="unit">FPS</span>
+          <span className="chip2 fps-chip" title="tốc độ khung hình (FPS)">
             <select className="rate-sel" data-testid="rate-select-2" value={rateSel}
                     onChange={async (e) => {
                       const r = rates.find((x) => (x.df ? `${x.label} DF` : x.label) === e.target.value);
@@ -263,7 +281,10 @@ export default function MenuBar(p: Props) {
             </select>
           </span>
           <span className="chip2 mono opt-tc">{p.snap.timecode}</span>
-          <span className="chip2"><i className="sq dim" />RES 0/1</span>
+          <button className="mini2" data-testid="mini-toggle"
+                  onClick={() => { if (api.isTauri) void api.miniToggle(true); }}>
+            <span className="sqm" />MINI
+          </button>
           <button className={`mode2 ${p.snap.transport_mode}`} data-testid="mode-toggle"
                   onClick={p.onToggleMode}
                   title="SAFE không gửi gì ra thiết bị. LIVE gửi output thật.">
@@ -388,12 +409,6 @@ export default function MenuBar(p: Props) {
           <span className="tv-val vol">{p.masterPct === 0 ? '0%' : `${p.masterPct}%`}</span>
         </div>
 
-        <div className="row2r">
-          <button className="mini2" data-testid="mini-toggle"
-                  onClick={() => { if (api.isTauri) void api.miniToggle(true); }}>
-            <span className="sqm" />MINI
-          </button>
-        </div>
       </div>
     </div>
   );

@@ -3,7 +3,9 @@
 //
 // The canvas draws the *song being edited*. What is playing may be a different
 // song, so the playhead is drawn red only when the two coincide.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+} from 'react';
 import type { Cue, CueInstance, AudioClipDto, LaneInfo } from './api';
 import { TRACKS, ITEM_DRAG_SENSITIVITY, isCueLane, laneIndexOf, peakBinForClip, rulerLabel, rulerStepFrames } from './uiFormat';
 import { overlapSpans, wheelScroll } from './timelineInteraction';
@@ -176,6 +178,13 @@ export default function Timeline({
   const view = useMemo(
     () => ({ pxPerFrame, scrollFrames, rowH, rowHs: laneHs }),
     [pxPerFrame, scrollFrames, rowH, laneHs]);
+  /** Bottom of the last lane: the playhead is drawn only down to here. */
+  const lanesBottom = useMemo(() => {
+    const n = tracks.length;
+    if (n === 0) return RULER_H;
+    return twLaneTop(n - 1, { pxPerFrame, scrollFrames, rowH, rowHs: laneHs })
+      + twHeightOf(n - 1, { pxPerFrame, scrollFrames, rowH, rowHs: laneHs });
+  }, [tracks.length, pxPerFrame, scrollFrames, rowH, laneHs]);
   const [size, setSize] = useState({ w: 800, h: 300 });
   const drag = useRef<{
     id: string; startX: number; track: string;
@@ -579,10 +588,20 @@ export default function Timeline({
       ctx.restore();
     });
 
-    // header column
-    ctx.fillStyle = '#161b22'; ctx.fillRect(0, 0, HEADER_W, size.h);
+    // Header column, but only as tall as the lanes. Filling the full height
+    // painted #161b22 into the empty area below the last lane and left a lighter
+    // rectangle against the #0d1117 canvas.
+    const headsBottom = tracks.reduce(
+      (b, _t, i) => Math.max(b, twLaneTop(i, view) + twHeightOf(i, view)), RULER_H);
+    ctx.fillStyle = '#161b22';
+    ctx.fillRect(0, 0, HEADER_W, Math.min(size.h, headsBottom));
     ctx.strokeStyle = '#262b33';
-    ctx.beginPath(); ctx.moveTo(HEADER_W + 0.5, 0); ctx.lineTo(HEADER_W + 0.5, size.h); ctx.stroke();
+    // Same rule as the fill: the header divider must stop at the last lane, or it
+    // reads as a leftover playhead tail in the empty area below the tracks.
+    ctx.beginPath();
+    ctx.moveTo(HEADER_W + 0.5, 0);
+    ctx.lineTo(HEADER_W + 0.5, Math.min(size.h, headsBottom));
+    ctx.stroke();
     tracks.forEach((t, i) => {
       const rowTop = twLaneTop(i, view);
       const h = twHeightOf(i, view);
@@ -695,7 +714,10 @@ export default function Timeline({
   }, [size, scrollFrames, pxPerFrame, view, frame, selected, fps, xOf, ordered, cueById, linkedCues, ghosts, cutHint, clips, peaks, tracks, lanes, isPlayingSong, dropHint]);
 
 
-  useEffect(() => { draw(); }, [draw]);
+  // The canvas backing store must match its CSS height BEFORE the browser paints.
+  // As a passive effect the browser painted one frame that stretched the previous
+  // bitmap over the new height — a one-frame jerk on every lane add/remove.
+  useLayoutEffect(() => { draw(); }, [draw]);
 
   /**
    * Wheel handling is native so `preventDefault` is guaranteed to take effect.
@@ -990,9 +1012,18 @@ export default function Timeline({
               }
             }
           }
-          // The playhead is grabbed from its lower half. A 1px line is otherwise
-          // impossible to hit on purpose, and scrubbing is a first-class gesture.
-          if (x >= HEADER_W && playheadHeadHit(x, y, xOf(frame))) {
+          // The playhead is grabbable along its whole visible height, which is what
+          // the operator expects from the line down the lanes; a 20px strip only
+          // under the timecode cards was too easy to miss.
+          //
+          // A block body wins over the line: if the press lands on a cue or a clip,
+          // the block is what the operator aimed at, and its trim edges keep their
+          // own grab. `playheadHit` only claims space where there is no block under
+          // the pointer, so a 1px line never steals a drag from a block.
+          const onBlock = !!hitCueUnder(x, y) || !!hitClipUnder(x, y);
+          const onLine = playheadHeadHit(x, y, xOf(frame))
+            || playheadHit(x, y, xOf(frame), lanesBottom);
+          if (x >= HEADER_W && onLine && !onBlock) {
             phDrag.current = true;
             setCursor('ew-resize');
             onSeek(Math.max(0, Math.round(fOf(x))));
@@ -1181,7 +1212,12 @@ export default function Timeline({
               return;
             }
             setCutHint(null);
-            if (playheadHeadHit(x, y, xOf(frame))) { setCursor('ew-resize'); return; }
+            if ((playheadHeadHit(x, y, xOf(frame))
+                 || playheadHit(x, y, xOf(frame), lanesBottom))
+                && !hitCueUnder(x, y) && !hitClipUnder(x, y)) {
+              setCursor('ew-resize');
+              return;
+            }
             const v0 = view;
             setCursor(twCursor(
               x, y, audioGeoms,

@@ -628,13 +628,16 @@ test('audio hit boxes use the taller lane, not the base row', () => {
 
 // ---- playhead grab strip ---------------------------------------------------
 
-test('the playhead is grabbable only along its lower part', () => {
+test('the playhead is grabbable along the whole line below the ruler', () => {
   const total = 300;
   assert.equal(playheadHit(104, 200, 104, total), true);
   assert.equal(playheadHit(110, 200, 104, total), true, 'within the grab strip');
   assert.equal(playheadHit(120, 200, 104, total), false, 'far from the line');
-  assert.equal(playheadHit(104, 60, 104, total), false, 'upper part stays a normal surface');
+  // The old rule started 40% down the canvas; the operator aims at the line where
+  // it is drawn, so the lane band right under the ruler must work too.
+  assert.equal(playheadHit(104, RULER_H + 2, 104, total), true, 'just under the ruler');
   assert.equal(playheadHit(104, 10, 104, total), false, 'the ruler is not a grab zone');
+  assert.equal(playheadHit(104, total + 1, 104, total), false, 'past the last lane');
 });
 
 // ---- marquee selection -----------------------------------------------------

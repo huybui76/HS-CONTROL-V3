@@ -95,13 +95,14 @@ export function laneTop(lane: number, v?: View): number {
 /**
  * Whether a pointer is on the playhead's grab strip.
  *
- * Only the lower part of the line is grabbable, so the upper part stays a normal
- * seek/select surface and the operator cannot move the playhead by accident when
- * reaching for a cue.
+ * The whole visible line below the ruler is grabbable, not just its lower half:
+ * the operator aims at the line they can see in the lanes. `totalH` is still
+ * honoured so empty space below the last lane is not a grab zone — there is no
+ * line drawn there to aim at.
  */
 export function playheadHit(x: number, y: number, px: number, totalH: number): boolean {
-  const bandTop = RULER_H + Math.max(0, totalH - RULER_H) * 0.4;
-  return y >= bandTop && Math.abs(x - px) <= PLAYHEAD_GRAB_PX;
+  const bottom = RULER_H + Math.max(0, totalH - RULER_H);
+  return y >= RULER_H && y <= bottom && Math.abs(x - px) <= PLAYHEAD_GRAB_PX;
 }
 
 /**

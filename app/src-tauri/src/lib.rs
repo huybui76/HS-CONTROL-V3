@@ -1598,7 +1598,7 @@ fn mini_toggle(app: tauri::AppHandle, show: Option<bool>) -> bool {
     if show == Some(false) { return false; }
     let url = tauri::WebviewUrl::App("mini.html".into());
     let built = tauri::WebviewWindowBuilder::new(&app, "mini", url)
-        .title("Show Control · Mini")
+        .title("HS Control · Mini")
         // Sized for a second screen beside Resolume, and resizable: the view scales
         // from one unit, so the operator can make it as large as their layout allows.
         .inner_size(900.0, 620.0)
