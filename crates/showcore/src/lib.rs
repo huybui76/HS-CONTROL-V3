@@ -25,6 +25,7 @@ pub mod midi;
 pub mod midi_in;
 pub mod record;
 pub mod recovery;
+pub mod resolume_map;
 pub mod model;
 pub mod persist;
 pub mod router;
