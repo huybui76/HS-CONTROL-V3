@@ -21,6 +21,7 @@ pub mod osc_in;
 pub mod osc_map;
 pub mod history;
 pub mod integrity;
+pub mod learn;
 pub mod midi;
 pub mod midi_in;
 pub mod midi_record;
