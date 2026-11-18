@@ -1030,30 +1030,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .mode2.safe{border:1px solid #5c4a16;color:#f0b32e;background:#2a2413}
 .mode2.live{border:1px solid #7a2b28;color:#ff6b62;background:#2d1213}
 
-/* the tool panel opened from Công cụ */
-.toolpanel{flex:0 0 auto;background:#0c0e12;border-bottom:1px solid #23262d}
-.toolpanel header{display:flex;align-items:center;gap:10px;padding:10px 14px;
-  background:#14161b;border-bottom:1px solid #23262d}
-.toolpanel h4{margin:0;font-size:12px;letter-spacing:1px;color:#d5dae1;text-transform:uppercase}
-.toolpanel .dot-blue{width:8px;height:8px;border-radius:50%;background:#58a6ff;
-  box-shadow:0 0 7px rgba(88,166,255,.6)}
-.toolpanel .tp-tabs{display:flex;gap:4px;margin-left:6px}
-.toolpanel .tp-tabs button{background:#171a20;border:1px solid #2a2e36;border-radius:3px;
-  color:#8b949e;font:inherit;font-size:11px;padding:5px 12px;cursor:pointer}
-.toolpanel .tp-tabs button.on{background:#1e2a33;border-color:#3d8fb8;color:#79c0ff}
-.toolpanel .tp-x{margin-left:auto;background:#1a1d24;border:1px solid #2c3038;
-  border-radius:3px;color:#8b949e;width:24px;height:22px;font-size:11px;cursor:pointer}
-.toolpanel .tp-body{height:120px;display:flex;flex-direction:column;align-items:center;
-  justify-content:center;gap:6px;color:#4f5663;font-size:11.5px;letter-spacing:.4px;
-  background:repeating-linear-gradient(45deg,transparent,transparent 10px,
-    rgba(255,255,255,.011) 10px,rgba(255,255,255,.011) 20px)}
-.toolpanel .tp-body b{color:#6b7280;font-size:12px;letter-spacing:1px}
-/* The monitor feed fills the panel body; the striped placeholder styling above is
-   for empty tools and must not pin this one to 120px. */
-.toolpanel .tp-body.monitor{display:block;height:auto;padding:10px 12px 12px;background:none}
-.toolpanel .tp-body.monitor .monlist{max-height:240px}
 .monitorfeed{display:flex;flex-direction:column;gap:6px}
-.monitorfeed.compact{gap:4px}
 .monitorfeed .counters .spacer{margin-left:auto}
 /* The separate monitor window: its own document, so it needs the frame the app
    shell would otherwise provide. */

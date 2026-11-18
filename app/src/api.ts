@@ -104,6 +104,8 @@ export interface OscStatus {
   received?: number;
   dropped?: number;
   decode_errors?: number;
+  /** Resolume position telemetry dropped on arrival (never logged or routed). */
+  filtered?: number;
   last_error?: string | null;
 }
 

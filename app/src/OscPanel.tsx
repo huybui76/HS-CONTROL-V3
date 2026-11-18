@@ -84,6 +84,11 @@ export default function OscPanel() {
           {status.bind} · rx {status.received ?? 0}
           {(status.dropped ?? 0) > 0 && ` · dropped ${status.dropped}`}
           {(status.decode_errors ?? 0) > 0 && ` · bad ${status.decode_errors}`}
+          {(status.filtered ?? 0) > 0 && (
+            <span title="Resolume phát lại các fader .../position mỗi frame; show không bao giờ dùng chúng nên bị bỏ ngay khi nhận.">
+              {` · bỏ qua ${status.filtered} telemetry`}
+            </span>
+          )}
         </div>
       )}
 
@@ -120,7 +125,7 @@ export default function OscPanel() {
           <div className="k dim" data-testid="no-bindings">
             Chưa có liên kết nào — tin OSC đến vẫn được nhận và ghi vào MONITOR,
             nhưng không điều khiển được show. Thêm một địa chỉ ở dưới để nối nó
-            với một hành động.
+            với một hành động. Telemetry .../position của Resolume không nhận.
           </div>
         )}
         <ul className="bindlist" data-testid="osc-bindings">

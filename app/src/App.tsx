@@ -14,7 +14,6 @@ import ConvertPanel from './ConvertPanel';
 import CueListDrawer from './CueListDrawer';
 import MenuBar, { type ToolPanel } from './MenuBar';
 import MidiRecBar from './MidiRecBar';
-import MonitorFeed from './MonitorFeed';
 import { useSidebarWidths, SIDEBAR_DEFAULT } from './useSidebarWidths';
 import { readSideTab } from './sideTabs';
 
@@ -718,6 +717,16 @@ export default function App() {
     return Math.max(0, last - viewFrame);
   }, [songInstances, viewFrame]);
 
+  /**
+   * The feed lives in its own window. It used to also have a strip above the
+   * timeline, but that spent timeline height on a diagnostic the operator reads
+   * on a second screen — the strip is gone, and every entry point points here.
+   */
+  const openMonitor = useCallback(() => {
+    if (api.isTauri) { void api.monitorToggle(true); return; }
+    window.open('monitor.html', 'hs-monitor', 'width=440,height=560');
+  }, []);
+
   return (
     <div className="app">
       <MenuBar
@@ -746,36 +755,13 @@ export default function App() {
         onView={setLeftView}
         onOpenCueLists={() => setCueListsOpen(true)}
         onOpenPanel={setToolPanel}
+        onOpenMonitor={openMonitor}
         onAfterChange={() => void refreshCues()}
         onStatus={setStatus}
       />
 
       {toolPanel === 'conv' && (
         <ConvertPanel onClose={() => setToolPanel(null)} onStatus={setStatus} />
-      )}
-      {toolPanel === 'osc' && (
-        <div className="toolpanel" data-testid="tool-panel">
-          <header>
-            <span className="dot-blue" />
-            <h4>GIÁM SÁT OSC</h4>
-            <div className="tp-tabs">
-              <button className={toolPanel === 'osc' ? 'on' : ''}
-                      data-testid="tp-osc" onClick={() => setToolPanel('osc')}>Giám sát OSC</button>
-              <button className=""
-                      data-testid="tp-conv" onClick={() => setToolPanel('conv')}>Convert nhạc</button>
-            </div>
-            <button className="tp-x mini-open" data-testid="monitor-open-window"
-                    title="Mở cửa sổ giám sát riêng (ghim được, đặt sang màn hình 2)"
-                    onClick={() => { if (api.isTauri) void api.monitorToggle(true); }}>
-              ⧉
-            </button>
-            <button className="tp-x" data-testid="tp-close"
-                    onClick={() => setToolPanel(null)}>✕</button>
-          </header>
-          <div className="tp-body monitor">
-            <MonitorFeed />
-          </div>
-        </div>
       )}
 
       <div className="main" style={{
@@ -1025,7 +1011,7 @@ export default function App() {
             onAudioStop={() => void act(async () => {
               if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
             }, 'audio stop')}
-            onOpenPanel={setToolPanel}
+            onOpenMonitor={openMonitor}
             onChange={() => void refreshCues()} onStatus={setStatus}
           />
         ) : (
@@ -1042,7 +1028,7 @@ export default function App() {
             onAudioStop={() => void act(async () => {
               if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
             }, 'audio stop')}
-            onOpenPanel={setToolPanel}
+            onOpenMonitor={openMonitor}
             onChange={() => void refreshCues()} onStatus={setStatus}
           />
         )}

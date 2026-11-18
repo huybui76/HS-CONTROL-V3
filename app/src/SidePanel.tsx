@@ -13,7 +13,8 @@ export type { SideTab } from './sideTabs';
  *
  * The sidebar answers two questions that used to be spread over five stacked
  * panes: where do packets go (OSC), and what is being played into the show (MIDI).
- * The "what is happening right now" feed moved to the Giám sát OSC tool panel.
+ * The "what is happening right now" feed lives in the separate monitor window,
+ * opened from the GIÁM SÁT card.
  *
  * The SET button hides the entire sidebar instead of collapsing its content: the
  * reason to hide it is to give the timeline the width back, and a 34px strip of
@@ -35,8 +36,8 @@ interface Props {
   machine: string;
   onAudioStart: () => void;
   onAudioStop: () => void;
-  /** Opens the tool panel that now owns the MIDI/OSC feed. */
-  onOpenPanel: (p: 'osc') => void;
+  /** Opens the separate monitor window that owns the MIDI/OSC feed. */
+  onOpenMonitor: () => void;
   onChange: () => void;
   onStatus: (s: string) => void;
 }
@@ -71,7 +72,7 @@ function TabIcon({ tab }: { tab: SideTab }) {
 
 export default function SidePanel({
   tab, onTab, hidden, onHide, outputs, audio, system, machine,
-  onAudioStart, onAudioStop, onOpenPanel, onChange, onStatus,
+  onAudioStart, onAudioStop, onOpenMonitor, onChange, onStatus,
 }: Props) {
   const [midi, setMidi] = useState<MidiStatus | null>(null);
   const [ports, setPorts] = useState<string[]>([]);
@@ -170,7 +171,7 @@ export default function SidePanel({
             onRemove={(id) => void guard(() => api.removeOscOutput(id), 'xoá OSC out')}
             audio={audio} system={system} machine={machine}
             onAudioStart={onAudioStart} onAudioStop={onAudioStop}
-            onOpenPanel={onOpenPanel}
+            onOpenMonitor={onOpenMonitor}
           />
         )}
 
@@ -247,7 +248,7 @@ function DebouncedInput({
 
 function OscTab({
   outputs, pingBusy, onPing, onAdd, onField, onRemove,
-  audio, system, machine, onAudioStart, onAudioStop, onOpenPanel,
+  audio, system, machine, onAudioStart, onAudioStop, onOpenMonitor,
 }: {
   outputs: OscOutputInfo[];
   pingBusy: string | null;
@@ -260,16 +261,17 @@ function OscTab({
   machine: string;
   onAudioStart: () => void;
   onAudioStop: () => void;
-  onOpenPanel: (p: 'osc') => void;
+  onOpenMonitor: () => void;
 }) {
   return (
     <>
       <section className="sidecard" data-testid="open-monitor-card">
         <header><h4>GIÁM SÁT</h4><span className="spacer" /></header>
-        <div className="hint">MIDI và OSC vào/ra, bộ đếm và bộ lọc.</div>
+        <div className="hint">MIDI và OSC vào/ra — xem trong cửa sổ riêng.</div>
         <div className="rowbtns">
-          <button className="mini-btn pri" data-testid="open-monitor-panel"
-                  onClick={() => onOpenPanel('osc')}>Mở Giám sát OSC ↗</button>
+          <button className="mini-btn pri" data-testid="open-monitor-window"
+                  title="Mở cửa sổ MIDI/OSC riêng (ghim được, đặt sang màn hình 2)"
+                  onClick={onOpenMonitor}>Mở cửa sổ giám sát ↗</button>
         </div>
       </section>
 

@@ -1907,7 +1907,9 @@ fn monitor_toggle(app: tauri::AppHandle, show: Option<bool>) -> bool {
             let _ = w.show();
             let _ = w.set_focus();
         } else {
-            let _ = w.hide();
+            // Destroy rather than hide: a hidden webview keeps its 400 ms poll
+            // running, and this window has no state worth keeping warm.
+            let _ = w.destroy();
         }
         return want;
     }
@@ -1919,6 +1921,10 @@ fn monitor_toggle(app: tauri::AppHandle, show: Option<bool>) -> bool {
         // a dedicated diagnostic display on the second one.
         .inner_size(560.0, 520.0)
         .min_inner_size(380.0, 260.0)
+        // Without a position, macOS cascades each rebuilt window further right;
+        // by the second open it sat mostly off-screen. Centering is predictable
+        // and the operator moves it once.
+        .center()
         // Pinned only when the operator asks; it is a diagnostic, not the show.
         .always_on_top(false)
         .resizable(true)
@@ -2401,7 +2407,6 @@ fn redo(st: State<AppState>) -> bool {
 
 #[tauri::command]
 fn quit_now(app: tauri::AppHandle) {
-    eprintln!("[quit_now] invoked");
     if let Some(st) = app.try_state::<AppState>() {
         st.lock().dirty = false;
     }
@@ -2835,6 +2840,7 @@ fn osc_listen_status(st: State<AppState>) -> serde_json::Value {
             "received": s.received,
             "dropped": s.dropped,
             "decode_errors": s.decode_errors,
+            "filtered": s.filtered,
             "last_error": s.last_error,
         }),
         None => serde_json::json!({ "state": "off" }),
@@ -2900,6 +2906,12 @@ fn osc_bind(st: State<AppState>, address: String, action: String) -> Result<(), 
         "toggle" => OscAction::TogglePlay,
         other => return Err(format!("unknown action {other}")),
     };
+    // The listener drops these before they reach the map, so a binding on one
+    // would be a row that can never fire. Refuse it here instead of silently
+    // accepting dead configuration.
+    if showcore::osc_in::is_telemetry(address.trim()) {
+        return Err("địa chỉ .../position là telemetry Resolume, bị bỏ ngay khi nhận — không bind được".into());
+    }
     let mut g = st.lock();
     g.engine.osc_map_mut().bind(OscBinding::new(address, act));
     Ok(())
@@ -3095,19 +3107,23 @@ fn convert_cancel(st: State<convert::ConvertState>) {
 }
 
 /// Intercept a window close. A dirty project is never discarded silently: the
-/// window is kept open and the frontend is told to run its own unsaved guard.
+/// main window is kept open and the frontend is told to run its own unsaved guard.
+///
+/// This handler is registered app-wide, so it also sees the diagnostic windows
+/// (`watch`, `mini`). Those are views, not documents: closing one must never
+/// veto itself on the project's dirty flag, and must never raise the main
+/// window's "discard changes?" dialog — confirming it quits the entire app, so
+/// closing the monitor used to kill the show.
 fn handle_close_request(window: &tauri::Window, event: &tauri::WindowEvent) {
-    eprintln!("[close] event: {:?}", std::mem::discriminant(event));
-    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-        let st: tauri::State<AppState> = window.state();
-        let dirty = { st.lock().dirty };
-        eprintln!("[close] dirty = {dirty}");
-        if dirty {
-            api.prevent_close();
-            let r = window.emit("close-requested-dirty", ());
-            eprintln!("[close] prevented, emit = {:?}", r.is_ok());
-        }
-    }
+    let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
+    if window.label() != "main" { return; }
+    let st: tauri::State<AppState> = window.state();
+    let dirty = { st.lock().dirty };
+    if !dirty { return; }
+    api.prevent_close();
+    // Addressed to the main window only. A broadcast would reach the monitor and
+    // mini webviews too, which do not implement the guard.
+    let _ = window.emit_to(window.label(), "close-requested-dirty", ());
 }
 
 /// Pin the main window to the top-left on every launch.
@@ -3631,14 +3647,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            eprintln!("[runevent] {:?}", std::mem::discriminant(&event));
             match event {
+                // Only the main window closing means "quit". The monitor and mini
+                // windows are views: closing one leaves the show running.
                 tauri::RunEvent::ExitRequested { api, .. } => {
                     let st: tauri::State<AppState> = app.state();
                     let dirty = { st.lock().dirty };
-                    eprintln!("[exit] ExitRequested seen, dirty = {dirty}");
                     if dirty {
-                        eprintln!("[exit] vetoed: project is dirty");
                         api.prevent_exit();
                     }
                 }

@@ -48,6 +48,9 @@ pub struct ListenerStatus {
     pub received: u64,
     pub dropped: u64,
     pub decode_errors: u64,
+    /// Datagrams dropped on arrival because they only carry Resolume's
+    /// continuous telemetry; see [`is_telemetry`].
+    pub filtered: u64,
     pub last_error: Option<String>,
 }
 
@@ -56,6 +59,7 @@ struct Shared {
     received: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
     decode_errors: Arc<AtomicU64>,
+    filtered: Arc<AtomicU64>,
     state: Arc<Mutex<ListenerState>>,
     last_error: Arc<Mutex<Option<String>>>,
     bind_addr: Arc<Mutex<Option<SocketAddr>>>,
@@ -66,6 +70,11 @@ struct Shared {
 pub struct OscListener {
     shared: Shared,
     inbox: Mutex<Receiver<OscEvent>>,
+    /// Events queued but not yet drained. Enforces the capacity the listener was
+    /// bound with; it must fall as the consumer drains, or the queue would look
+    /// permanently full and every datagram after the first window would be
+    /// dropped.
+    backlog: Arc<AtomicU64>,
     thread: Option<std::thread::JoinHandle<()>>,
     started: Instant,
 }
@@ -88,6 +97,7 @@ impl OscListener {
         let received = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
         let decode_errors = Arc::new(AtomicU64::new(0));
+        let filtered = Arc::new(AtomicU64::new(0));
         let state = Arc::new(Mutex::new(ListenerState::Listening));
         let last_error = Arc::new(Mutex::new(None));
         let bind_addr = Arc::new(Mutex::new(local));
@@ -98,6 +108,7 @@ impl OscListener {
             received: received.clone(),
             dropped: dropped.clone(),
             decode_errors: decode_errors.clone(),
+            filtered: filtered.clone(),
             state: state.clone(),
             last_error: last_error.clone(),
             bind_addr: bind_addr.clone(),
@@ -119,6 +130,14 @@ impl OscListener {
                             let at = t0.elapsed().as_secs_f64();
                             match decode(&buf[..n]) {
                                 Some((address, args)) => {
+                                    // Dropped here, before a queue slot, a log line
+                                    // and a per-cue scan on the tick thread: an
+                                    // idle Resolume republishes these faders every
+                                    // frame for as long as it runs.
+                                    if is_telemetry(&address) {
+                                        filtered.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
                                     let pending = backlog_rx.load(Ordering::Relaxed);
                                     if pending >= shared.capacity as u64 {
                                         dropped.fetch_add(1, Ordering::Relaxed);
@@ -152,6 +171,7 @@ impl OscListener {
         Ok(OscListener {
             shared: Shared { capacity: queue_capacity.max(16), ..shared },
             inbox: Mutex::new(rx),
+            backlog,
             thread: Some(handle),
             started,
         })
@@ -168,6 +188,12 @@ impl OscListener {
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
+        if !out.is_empty() {
+            // Saturating: a counter that wrapped would look permanently full and
+            // re-create the freeze this decrement exists to prevent.
+            let _ = self.backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                |n| Some(n.saturating_sub(out.len() as u64)));
+        }
         out
     }
 
@@ -175,7 +201,11 @@ impl OscListener {
     pub fn recv_timeout(&mut self, dur: Duration) -> Option<OscEvent> {
         let rx = self.inbox.get_mut().unwrap();
         match rx.recv_timeout(dur) {
-            Ok(ev) => Some(ev),
+            Ok(ev) => {
+                let _ = self.backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                    |n| Some(n.saturating_sub(1)));
+                Some(ev)
+            }
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => None,
         }
     }
@@ -187,6 +217,7 @@ impl OscListener {
             received: self.shared.received.load(Ordering::Relaxed),
             dropped: self.shared.dropped.load(Ordering::Relaxed),
             decode_errors: self.shared.decode_errors.load(Ordering::Relaxed),
+            filtered: self.shared.filtered.load(Ordering::Relaxed),
             last_error: self.shared.last_error.lock().unwrap().clone(),
         }
     }
@@ -208,6 +239,20 @@ impl Drop for OscListener {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// True for the addresses Resolume republishes as telemetry rather than commands.
+///
+/// A running Resolume composition emits `/composition/selectedlayer/position`,
+/// `/composition/layers/N/position` and
+/// `/composition/layers/N/clips/M/transport/position` continuously — once per
+/// frame of playback, with nobody touching the machine. The show can never act on
+/// them: cues fire from `connect` addresses, transport bindings are explicit, and
+/// a 0..1 fader value is not a command. They are dropped in the socket thread so
+/// the flood never reaches the queue, the 1000-entry inbound log, or the tick
+/// thread's per-cue scan.
+pub fn is_telemetry(address: &str) -> bool {
+    address.starts_with("/composition/") && address.ends_with("/position")
 }
 
 /// Minimal OSC 1.0 decoder: address, type tags, and the four argument types the
@@ -391,6 +436,57 @@ mod tests {
         assert_eq!(ints, vec![0, 1, 2, 3, 4]);
         // second drain is empty and must not block
         assert!(l.drain(10).is_empty());
+        l.stop();
+    }
+
+    #[test]
+    fn draining_frees_capacity_so_the_queue_never_stays_full() {
+        // The first window of datagrams fills the queue; if draining does not
+        // lower the backlog counter, every later datagram is dropped forever and
+        // the monitor freezes at exactly `capacity` received — the bug an operator
+        // sees as "it worked for a while and then nothing".
+        let mut l = OscListener::bind("127.0.0.1", 0, 32).unwrap();
+        let port = l.status().bind_addr.unwrap().port();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for wave in 0..3 {
+            for i in 0..20 {
+                tx.send_to(&encode("/n", &[OscArgValue::Int(i)]), ("127.0.0.1", port)).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            let evs = l.drain(100);
+            assert_eq!(evs.len(), 20, "wave {wave} must be delivered in full");
+        }
+        let st = l.status();
+        assert_eq!(st.received, 60);
+        assert_eq!(st.dropped, 0, "nothing may be dropped while being drained");
+        l.stop();
+    }
+
+    #[test]
+    fn resolume_position_telemetry_never_reaches_the_queue() {
+        let mut l = OscListener::bind("127.0.0.1", 0, 64).unwrap();
+        let port = l.status().bind_addr.unwrap().port();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // The flood the operator sees on an idle machine.
+        for addr in [
+            "/composition/selectedlayer/position",
+            "/composition/layers/1/position",
+            "/composition/layers/1/clips/1/transport/position",
+        ] {
+            tx.send_to(&encode(addr, &[OscArgValue::Float(0.384)]), ("127.0.0.1", port)).unwrap();
+        }
+        // The same stream also carries the one message that matters.
+        tx.send_to(
+            &encode("/composition/layers/1/clips/1/connect", &[OscArgValue::Int(1)]),
+            ("127.0.0.1", port),
+        ).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let evs = l.drain(10);
+        assert_eq!(evs.len(), 1, "only connect survives, got {:?}", evs);
+        assert_eq!(evs[0].address, "/composition/layers/1/clips/1/connect");
+        let st = l.status();
+        assert_eq!(st.filtered, 3);
+        assert_eq!(st.received, 1);
         l.stop();
     }
 

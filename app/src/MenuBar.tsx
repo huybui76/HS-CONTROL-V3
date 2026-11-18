@@ -12,7 +12,7 @@ import {
 } from './viewScale';
 import type { LeftView } from './LeftColumn';
 
-export type ToolPanel = 'osc' | 'conv' | null;
+export type ToolPanel = 'conv' | null;
 
 interface Props {
   snap: Snapshot;
@@ -42,6 +42,7 @@ interface Props {
   onView: (v: LeftView) => void;
   onOpenCueLists: () => void;
   onOpenPanel: (p: ToolPanel) => void;
+  onOpenMonitor: () => void;
   onAfterChange: () => void;
   onStatus: (s: string) => void;
 }
@@ -228,8 +229,8 @@ export default function MenuBar(p: Props) {
               Công cụ<span className="cnt">2</span>
             </button>
             <div className={`drop${open === 'tool' ? ' show' : ''}`} data-testid="tool-menu">
-              <div className="mhead">Mở panel</div>
-              {rowItem('Giám sát OSC', 'MIDI + OSC feed — mở panel ngay trên timeline', () => pick(() => p.onOpenPanel('osc')), 't-osc')}
+              <div className="mhead">Mở</div>
+              {rowItem('Cửa sổ giám sát', 'MIDI + OSC — cửa sổ riêng, ghim được sang màn hình 2', () => pick(() => p.onOpenMonitor()), 't-mon')}
               {rowItem('Convert nhạc', 'panel trống — chuyển định dạng audio', () => pick(() => p.onOpenPanel('conv')), 't-conv')}
             </div>
           </div>
