@@ -1121,6 +1121,22 @@ impl Project {
     /// Validate internal consistency. Called after load and before save.
     pub fn validate(&self) -> Result<(), ProjectError> {
         self.rate.validate()?;
+        // Thresholds are hand-editable in the project file, and a zero-width window
+        // would silently classify nothing. Checked here rather than clamped, so a
+        // document that was edited to nonsense is reported instead of quietly
+        // rewritten behind the operator's back.
+        if self.midi.learn_window_ms < 80 || self.midi.learn_window_ms > 600 {
+            return Err(ProjectError::Invalid(format!(
+                "learn_window_ms {} is outside 80-600", self.midi.learn_window_ms)));
+        }
+        if self.midi.state_ring_capacity < 64 {
+            return Err(ProjectError::Invalid(format!(
+                "state_ring_capacity {} is too small", self.midi.state_ring_capacity)));
+        }
+        if self.midi.consistent_observations == 0 {
+            return Err(ProjectError::Invalid(
+                "consistent_observations must be at least 1".into()));
+        }
         if self.drop_frame && !self.rate.supports_drop_frame() {
             return Err(ProjectError::Invalid(format!(
                 "drop-frame is not valid at {}", self.rate
@@ -1435,6 +1451,35 @@ mod tests {
         let a = place(&mut p, "q1", 0, "v1");
         assert_eq!(p.set_instances_color(&[a.clone()], Some("#123456")), 1);
         assert_eq!(p.set_instances_color(&[a.clone()], Some("#123456")), 0);
+    }
+
+    #[test]
+    fn validate_rejects_a_window_that_would_classify_nothing() {
+        let mut p = Project::new("t");
+        p.midi.learn_window_ms = 0;
+        assert!(matches!(p.validate(), Err(ProjectError::Invalid(_))));
+        p.midi.learn_window_ms = 200;
+        assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_a_zero_observation_threshold() {
+        let mut p = Project::new("t");
+        p.midi.consistent_observations = 0;
+        assert!(matches!(p.validate(), Err(ProjectError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_fresh_project_starts_with_the_measured_thresholds() {
+        let p = Project::new("t");
+        assert_eq!(p.midi.state_lookback_ms, 100);
+        assert_eq!(p.midi.post_release_window_ms, 300);
+        assert_eq!(p.midi.learn_window_ms, 200);
+        assert_eq!(p.midi.release_grace_ms, 30);
+        assert_eq!(p.midi.end_of_clip_margin_ms, 300);
+        assert_eq!(p.midi.state_ring_capacity, 2000);
+        assert_eq!(p.midi.state_max_age_secs, 30.0);
+        assert_eq!(p.midi.consistent_observations, 2);
     }
 
     #[test]

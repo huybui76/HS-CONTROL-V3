@@ -3507,9 +3507,14 @@ fn midi_learn_arm(st: State<AppState>, cue_id: String, on: bool, osc_only: Optio
         };
         (key, kind)
     };
+    // A fresh arm must not inherit a refusal from the previous attempt: the
+    // operator is about to try again, and a stale message would accuse them of a
+    // mistake they have already responded to.
+    g.last_bind_reject = None;
     g.learn.arm(&cue_id, key, kind);
     Ok(())
 }
+
 
 /// The cue currently learning, if any.
 #[tauri::command]
@@ -3528,7 +3533,8 @@ fn midi_learn_status(st: State<AppState>) -> Option<String> {
 #[tauri::command]
 fn set_learn_window_ms(st: State<AppState>, ms: u64) -> Result<(), String> {
     let mut g = st.lock();
-    g.project.midi.learn_window_ms = ms.clamp(80, 600);
+    g.project.midi.learn_window_ms = ms;
+    g.project.midi.clamp();
     let window = g.project.midi.learn_window_ms;
     g.learn.set_window_ms(window);
     g.learn_epoch = std::time::Instant::now();
