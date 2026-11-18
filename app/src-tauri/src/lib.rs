@@ -117,6 +117,19 @@ pub struct Inner {
     pub learn_epoch: std::time::Instant,
     /// Resolume's composition map, re-read at most every few seconds.
     pub resolume: Option<(std::time::Instant, showcore::resolume_map::CompositionMap)>,
+    /// What Resolume last said each clip was doing. Written on the tick thread as
+    /// inbound OSC is drained, read by the learn machine and the press classifier.
+    pub clip_states: showcore::clip_state::ClipStateTable,
+    /// Presses waiting for their post-release window before they are classified.
+    pub presses: showcore::press_classify::PressQueue,
+    /// Why the last learn attempt refused to bind, for the MIDI REC status line.
+    pub last_bind_reject: Option<String>,
+    /// Monotonic origin shared by inbound OSC and MIDI timestamps.
+    pub io_epoch: std::time::Instant,
+    /// A key held down whose press has been recorded but whose clip state has not
+    /// been read yet: the cue, the blocks it created, and when it went down.
+    pub open_presses: std::collections::HashMap<
+        showcore::model::MidiControlKey, (String, Vec<String>, f64)>,
 }
 
 impl Inner {
@@ -126,14 +139,16 @@ impl Inner {
         (self.learn_epoch.elapsed().as_secs_f64() * rate) as u64
     }
 
-    /// Rebuild the learn machine for the current project's rate and window.
+    /// Rebuild the learn machine for the current project's thresholds.
     fn reset_learn(&mut self) {
-        let rate = self.project.rate.nominal().max(1);
-        let mut l = showcore::learn::OscLearn::new(rate);
-        l.set_window_ms(self.project.midi.learn_window_ms);
-        self.learn = l;
+        self.learn = showcore::learn::OscLearn::new(self.project.midi.settings());
         self.learn_epoch = std::time::Instant::now();
     }
+
+    /// Milliseconds since the shared I/O origin. Inbound OSC and MIDI both stamp
+    /// their events on their own clocks, and the clip-state table and the press
+    /// classifier must compare them, so everything is normalised through here.
+    fn now_secs(&self) -> f64 { self.io_epoch.elapsed().as_secs_f64() }
 
     /// Resolume's clip table, re-reading the `.avc` only when it could have
     /// changed. A show keeps this on a hot path (every learn and every inbound
@@ -270,6 +285,36 @@ fn connect_arg_one(ev: &showcore::osc_in::OscEvent) -> Option<i32> {
     }
 }
 
+/// The integer value of a `/connected` message, when this event is one.
+fn connected_value(ev: &showcore::osc_in::OscEvent) -> i32 {
+    if !ev.address.trim().ends_with("/connected") { return -1; }
+    match ev.args.first() {
+        Some(showcore::osc_in::OscArgValue::Int(v)) => *v,
+        Some(showcore::osc_in::OscArgValue::Float(v)) => v.round() as i32,
+        _ => -1,
+    }
+}
+
+/// The layer number of a `/layers/N/clear` message.
+fn clear_layer_of(ev: &showcore::osc_in::OscEvent) -> Option<u32> {
+    let a = ev.address.trim();
+    let rest = a.strip_prefix("/composition/layers/")?;
+    let mut parts = rest.split('/');
+    let layer: u32 = parts.next()?.parse().ok()?;
+    if parts.next()? != "clear" { return None; }
+    let pressed = match ev.args.first() {
+        Some(showcore::osc_in::OscArgValue::Int(v)) => *v == 1,
+        Some(showcore::osc_in::OscArgValue::Float(v)) => (*v - 1.0).abs() < 0.005,
+        _ => false,
+    };
+    if pressed { Some(layer) } else { None }
+}
+
+/// The cue that owns a recorded block.
+fn cue_of_block(project: &Project, block_id: &str) -> String {
+    project.instances.get(block_id).map(|i| i.cue_id.clone()).unwrap_or_default()
+}
+
 /// Faders and wheels are continuous; keys and program changes are not.
 fn keys_is_continuous(key: &showcore::model::MidiControlKey) -> bool {
     matches!(
@@ -307,20 +352,34 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     // for a clip heard for the first time) and the engine needs
                     // them for the binding map and AUTO TRIGGER.
                     // Learn windows are wall time; the transport may be stopped.
-                    let learn_now = g.learn_frame();
+                    let now = g.now_secs();
                     let osc_events = g.engine.pump_osc_events(64);
                     if !osc_events.is_empty() {
                         let mut touched = false;
+                        // Clip states first: the learn machine and the classifier
+                        // both read this table, and a state that arrived in this
+                        // very batch is evidence for a press in the same batch.
+                        for ev in &osc_events {
+                            if !g.clip_states.push_connected(ev.address.trim(), connected_value(ev), now) {
+                                if clear_layer_of(ev).is_some() {
+                                    g.clip_states.push_clear(ev.address.trim(), now);
+                                }
+                            }
+                        }
+                        g.clip_states.prune(now);
                         for ev in &osc_events {
                             // Learn: does this message belong to the armed cue?
+                            let states = g.clip_states.clone();
                             let result = g.learn.feed(showcore::learn::LearnInput::Osc {
-                                event: ev, frame: learn_now,
-                            });
+                                event: ev, at_secs: now,
+                            }, &states);
                             match result {
-                                showcore::learn::LearnResult::Bound { cue_id, address, args } => {
+                                showcore::learn::LearnResult::Bound { cue_id, address, args, confidence } => {
+                                    g.last_bind_reject = None;
                                     if let Some(cue) = g.project.cues.get_mut(&cue_id) {
                                         cue.osc_address = address.clone();
                                         cue.default_args = args;
+                                        cue.bind_confidence = Some(confidence.as_str().to_string());
                                     }
                                     // Clip name and length come from Resolume's own
                                     // composition file, which is where the reference
@@ -339,14 +398,9 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                     }
                                     touched = true;
                                 }
-                                showcore::learn::LearnResult::PianoHint { cue_id } => {
-                                    if let Some(cue) = g.project.cues.get_mut(&cue_id) {
-                                        if !cue.piano_choice_made {
-                                            cue.default_mode = showcore::CueMode::Hold;
-                                            cue.piano_detected = true;
-                                            touched = true;
-                                        }
-                                    }
+                                showcore::learn::LearnResult::Ambiguous { candidates, .. } => {
+                                    g.last_bind_reject = Some(format!(
+                                        "có {candidates} clip cùng lúc, hãy bấm riêng clip này"));
                                 }
                                 showcore::learn::LearnResult::Idle => {}
                             }
@@ -394,40 +448,83 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                         let evs = g.engine.pump_midi_input(256);
                         let mut touched = false;
                         for ev in &evs {
-                                // A press arms learn for a cue that has no address, so
-                                // the operator never has to aim first: press the key,
-                                // click the clip. A cue that is already mapped is left
-                                // alone, which is what stops a re-press from remapping.
-                                if ev.on {
-                                    let key = ev.key();
-                                    let unbound = g.project.cues.values().find(|c| {
-                                        c.folder_id.as_deref() == Some(song.as_str())
-                                            && c.midi_key.as_ref() == Some(&key)
-                                            && c.osc_address.trim().is_empty()
-                                    }).map(|c| c.id.clone());
-                                    if let Some(id) = unbound {
-                                        let kind = if keys_is_continuous(&key) {
-                                            showcore::learn::LearnKind::Cc
-                                        } else {
-                                            showcore::learn::LearnKind::Note
-                                        };
-                                        g.learn.arm(&id, Some(key.clone()), kind);
-                                    }
-                                    let _ = g.learn.feed(showcore::learn::LearnInput::Midi {
-                                        note_on: ev.on,
-                                        kind: ev.kind,
-                                        key: &ev.key(),
-                                        value: ev.value,
-                                        frame: learn_now,
-                                    });
+                            // The MIDI listener and the OSC listener each count from
+                            // their own start, so both are normalised through the one
+                            // origin the clip states are stamped with.
+                            let at_secs = now;
+                            // A press arms learn for a cue that has no address, so
+                            // the operator never has to aim first: press the key,
+                            // click the clip. A cue that is already mapped is left
+                            // alone, which is what stops a re-press from remapping.
+                            let key = ev.key();
+                            if ev.on {
+                                let unbound = g.project.cues.values().find(|c| {
+                                    c.folder_id.as_deref() == Some(song.as_str())
+                                        && c.midi_key.as_ref() == Some(&key)
+                                        && c.osc_address.trim().is_empty()
+                                }).map(|c| c.id.clone());
+                                if let Some(id) = unbound {
+                                    let kind = if keys_is_continuous(&key) {
+                                        showcore::learn::LearnKind::Cc
+                                    } else {
+                                        showcore::learn::LearnKind::Note
+                                    };
+                                    g.learn.arm(&id, Some(key.clone()), kind);
                                 }
-                                if g.engine.midi_recording() {
-                                    for gs in g.engine.record_midi_event(ev, frame) {
-                                        if showcore::midi_record::apply(&mut g.project, &song, &gs).is_ok() {
+                            }
+                            let states = g.clip_states.clone();
+                            let _ = g.learn.feed(showcore::learn::LearnInput::Midi {
+                                note_on: ev.on,
+                                kind: ev.kind,
+                                key: &key,
+                                value: ev.value,
+                                at_secs,
+                            }, &states);
+                            if g.engine.midi_recording() {
+                                let mut created: Vec<String> = Vec::new();
+                                for gs in g.engine.record_midi_event(ev, frame) {
+                                    match showcore::midi_record::apply(&mut g.project, &song, &gs) {
+                                        Ok(id) => {
                                             touched = true;
+                                            if let Some(id) = id { created.push(id); }
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                // Remember which cue this press belongs to, so its
+                                // release can be classified and, if the mode changes,
+                                // only that press's blocks are resized.
+                                if !keys_is_continuous(&key) {
+                                    if ev.on {
+                                        if let Some(id) = created.pop() {
+                                            let cue_id = cue_of_block(&g.project, &id);
+                                            g.open_presses.insert(
+                                                key.clone(), (cue_id, vec![id], at_secs));
+                                        }
+                                    } else if let Some((cue_id, mut blocks, t_on)) =
+                                        g.open_presses.remove(&key)
+                                    {
+                                        for id in created { blocks.push(id); }
+                                        if let Some(cue) = g.project.cues.get(&cue_id) {
+                                            if !cue.osc_address.trim().is_empty() {
+                                                let base = cue.osc_address.trim()
+                                                    .trim_end_matches("/connect").to_string();
+                                                let len = cue.video_length_frames
+                                                    .map(|f| f as f64 / g.project.rate.nominal().max(1) as f64);
+                                                let settings = g.project.midi.settings();
+                                                g.presses.push(showcore::press_classify::PendingPress {
+                                                    cue_id,
+                                                    block_ids: blocks,
+                                                    obs: showcore::press_classify::PressObservation {
+                                                        base, t_on, t_off: at_secs, video_len_secs: len,
+                                                    },
+                                                    deadline: 0.0,
+                                                }, &settings);
+                                            }
                                         }
                                     }
                                 }
+                            }
                         }
                         // A fader that stops moving must still close its block.
                         if g.engine.midi_recording() {
@@ -436,6 +533,45 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                 if showcore::midi_record::apply(&mut g.project, &song, &gs).is_ok() {
                                     g.touch_performance();
                                 }
+                            }
+                        }
+                        if touched { g.touch_performance(); }
+                    }
+
+                    // Settle presses whose post-release window has closed. The
+                    // queue was filled while draining MIDI, so this sees every
+                    // press from this tick too, and nothing sleeps.
+                    let settle_settings = g.project.midi.settings();
+                    let settle_states = g.clip_states.clone();
+                    let settled = g.presses.settle(now, &settle_settings, &settle_states);
+                    if !settled.is_empty() {
+                        let settings = g.project.midi.settings();
+                        let nominal = g.project.rate.nominal().max(1) as u64;
+                        let mut touched = false;
+                        for settled_press in settled {
+                            let class = match settled_press.outcome.class {
+                                showcore::press_classify::PressClass::Piano => Some(showcore::CueMode::Hold),
+                                showcore::press_classify::PressClass::Trigger => Some(showcore::CueMode::Trigger),
+                                showcore::press_classify::PressClass::Unknown => None,
+                            };
+                            let before = g.project.cues.get(&settled_press.cue_id)
+                                .map(|c| c.default_mode);
+                            let outcome = showcore::midi_record::apply_observation(
+                                &mut g.project, &settled_press.cue_id, class,
+                                settings.consistent_observations);
+                            if outcome == showcore::midi_record::ModeOutcome::Changed {
+                                if let Some(cue) = g.project.cues.get(&settled_press.cue_id) {
+                                    let mode = cue.default_mode;
+                                    let hold = (settled_press.obs.t_off - settled_press.obs.t_on)
+                                        * nominal as f64;
+                                    showcore::midi_record::resize_press_blocks(
+                                        &mut g.project, &settled_press.block_ids, mode,
+                                        Some(hold.round() as u64), nominal);
+                                }
+                                touched = true;
+                            }
+                            if before != g.project.cues.get(&settled_press.cue_id).map(|c| c.default_mode) {
+                                touched = true;
                             }
                         }
                         if touched { g.touch_performance(); }
@@ -628,6 +764,10 @@ fn cue_dtos(g: &Inner) -> Vec<CueDto> {
             showcore::model::LengthSource::Manual => "manual",
         },
         piano: c.default_mode == showcore::CueMode::Hold,
+        mode_source: c.mode_source.as_str(),
+        mode_observations: c.mode_observation.as_ref().map(|o| o.count),
+        observed_class: c.mode_observation.as_ref().map(|o| o.class.clone()),
+        bind_confidence: c.bind_confidence.clone(),
         recorded_cue: c.midi_key.is_some(),
     }).collect()
 }
@@ -845,6 +985,17 @@ struct CueDto {
     clip_name: Option<String>,
     /// Where the length came from: `default`, `resolume` or `manual`.
     length_source: &'static str,
+    /// Where the mode came from: `default`, `state`, `manual` or `inherit`.
+    mode_source: &'static str,
+    /// Identical classifications accumulated so far, when a change is pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode_observations: Option<u32>,
+    /// Which class that run is, when a change is pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_class: Option<String>,
+    /// How well the learned address was backed by clip state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bind_confidence: Option<String>,
     /// True when this cue is in Piano mode.
     piano: bool,
     /// True when this cue is a recorded (performance) cue, outside undo.
@@ -1400,8 +1551,9 @@ fn apply_cue_field(c: &mut Cue, field: &str, value: serde_json::Value) -> Result
             c.default_duration_frames = value.as_u64().unwrap_or(1).max(1),
         "default_mode" | "mode" => {
             c.default_mode = parse_mode(value.as_str().unwrap_or("trigger"));
-            // An explicit choice is final: Piano detection must not overwrite it.
-            c.piano_choice_made = true;
+            // An explicit choice is final: classification must not overwrite it.
+            c.mode_source = showcore::model::cue::ModeSource::Manual;
+            c.mode_observation = None;
         }
         "default_protocol" | "protocol" =>
             c.default_protocol = parse_protocol(value.as_str().unwrap_or("osc")),
@@ -3369,8 +3521,9 @@ fn midi_learn_status(st: State<AppState>) -> Option<String> {
     // Polling is the only place many sessions ever advance the clock: without
     // this, an arm that timed out still reported as "learning" until the next
     // note arrived, and the bar kept a green button that was open to nobody.
-    let frame = g.learn_frame();
-    let _ = g.learn.tick(frame);
+    let now = g.now_secs();
+    let states = g.clip_states.clone();
+    let _ = g.learn.tick(now, &states);
     g.learn.armed_cue().map(|s| s.to_string())
 }
 
@@ -3459,6 +3612,11 @@ fn midi_status(st: State<AppState>) -> serde_json::Value {
         "ignored": g.engine.midi_ignored(),
         "error": g.engine.midi_last_error(),
         "open_controls": g.engine.recorder().open_count(),
+        // Whether Resolume is publishing clip state at all. Without it no press
+        // can be classified, and the operator needs to know that rather than see
+        // a cue silently keep its old mode.
+        "clip_states_seen": g.clip_states.has_any_state(),
+        "bind_reject": g.last_bind_reject.clone(),
     })
 }
 
@@ -3597,7 +3755,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::time::Rate::FPS_30.nominal()), learn_epoch: std::time::Instant::now(), resolume: None }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new() }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {
