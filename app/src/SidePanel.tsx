@@ -465,6 +465,15 @@ function MidiTab({
         {midi?.open_controls ? (
           <div className="counters"><span>đang giữ <b>{midi.open_controls}</b></span></div>
         ) : null}
+        {midi?.bind_reject ? (
+          <div className="hint bad" data-testid="midi-bind-reject">{midi.bind_reject}</div>
+        ) : null}
+        {midi && midi.received > 0 && midi.clip_states_seen === false ? (
+          <div className="hint bad" data-testid="midi-no-connected">
+            Resolume chưa gửi /connected, bật OSC Output gửi đủ message
+            (preset đã đo: OutputAllMessages). Hiện giữ mode cũ.
+          </div>
+        ) : null}
       </section>
 
       <section className="sidecard" data-testid="midi-ports">

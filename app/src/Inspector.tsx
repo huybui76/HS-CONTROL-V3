@@ -95,6 +95,31 @@ interface Props {
   onChanged: () => void;
 }
 
+/**
+ * One line saying where a cue's mode came from.
+ *
+ * The distinction matters on stage: "chọn tay" is a decision, "suy ra từ
+ * /connected" is the app reading Resolume back, and "kế thừa" means the app had no
+ * evidence for the last press and deliberately left the mode alone. Showing a
+ * count while a change is pending tells the operator the app is watching, which is
+ * the difference between "it hasn't noticed" and "it isn't sure yet".
+ */
+function modeSourceText(cue: Cue): string {
+  switch (cue.mode_source) {
+    case 'manual':
+      return 'chọn tay';
+    case 'state':
+      return 'suy ra từ /connected, N lần quan sát'
+        .replace('N', String(cue.mode_observations ?? '≥2'));
+    case 'inherit':
+      return 'kế thừa, chưa rõ';
+    default:
+      return cue.mode_observations
+        ? `mặc định, đang chờ xác nhận (${cue.mode_observations} lần ${cue.observed_class === 'hold' ? 'Piano' : 'Trigger'})`
+        : 'mặc định';
+  }
+}
+
 export default function Inspector({
   mode, cue, instance, audio, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp,
 }: Props) {
@@ -531,6 +556,27 @@ export default function Inspector({
               <span className="cueinsp-dtext muted" data-testid="cue-rec-note">
                 bản ghi MIDI — không nằm trong undo
               </span>
+            </div>
+          )}
+
+          {/* Row 2c2 — why the mode is what it is. A mode the app inferred is
+              never presented as if the operator chose it, and a mode that came
+              from behaviour can be overridden by picking one above. */}
+          {cue.recorded_cue && (
+            <div className="cueinsp-row cueinsp-derived" data-testid="cue-mode-source">
+              <span className="cueinsp-lbl">
+                Chế độ này từ đâu
+                <i className="cueinsp-q" title="Trigger/Piano được suy ra từ những gì Resolume báo trên /connected, không phải từ một gói connect 0 lẻ.">?</i>
+              </span>
+              <span className="cueinsp-dtext">
+                {modeSourceText(cue)}
+              </span>
+              {cue.bind_confidence && (
+                <span className="cueinsp-dtext muted" data-testid="cue-bind-confidence">
+                  · độ tin cậy gán: {cue.bind_confidence === 'state'
+                    ? 'cao (clip báo đang chạy)' : 'thấp (chỉ thấy lệnh, chưa thấy trạng thái)'}
+                </span>
+              )}
             </div>
           )}
 

@@ -28,6 +28,15 @@ export interface Cue {
   length_source?: 'default' | 'resolume' | 'manual';
   /** True when the cue is in Piano mode. */
   piano?: boolean;
+  /** Where the mode came from: an operator choice, Resolume's clip state, a
+   *  fallback because nothing was observed, or nothing at all yet. */
+  mode_source?: 'default' | 'state' | 'manual' | 'inherit';
+  /** Identical classifications accumulated so far, when a mode change is pending. */
+  mode_observations?: number | null;
+  /** Which class that run is, when a mode change is pending. */
+  observed_class?: 'trigger' | 'hold' | null;
+  /** How well the learned address was backed by clip state. */
+  bind_confidence?: 'state' | 'low' | null;
   /** True when this is performance data: not covered by undo. */
   recorded_cue?: boolean;
 }
@@ -226,6 +235,10 @@ export interface MidiStatus {
   ignored: number;
   error?: string | null;
   open_controls: number;
+  /** True once Resolume has published any clip state at all. */
+  clip_states_seen?: boolean;
+  /** Why the last learn attempt refused to bind, when it did. */
+  bind_reject?: string | null;
 }
 
 /** One line in the monitor, whichever protocol produced it. */
@@ -312,6 +325,8 @@ export function makeMock(): Snapshot {
       args: [{ type: 'int', value: 1 }],
       enabled: i % 13 !== 0,
       duration_frames: 90, color: '#46f0b0',
+      mode_source: i % 7 === 0 ? 'state' : i % 5 === 0 ? 'manual' : 'default',
+      bind_confidence: i % 7 === 0 ? 'state' : null,
     });
   }
   const clips: AudioClipDto[] = [];
