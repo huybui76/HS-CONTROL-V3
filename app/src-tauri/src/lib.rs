@@ -458,11 +458,8 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                             // alone, which is what stops a re-press from remapping.
                             let key = ev.key();
                             if ev.on {
-                                let unbound = g.project.cues.values().find(|c| {
-                                    c.folder_id.as_deref() == Some(song.as_str())
-                                        && c.midi_key.as_ref() == Some(&key)
-                                        && c.osc_address.trim().is_empty()
-                                }).map(|c| c.id.clone());
+                                let unbound = g.project.cue_needing_learn(&song, &key)
+                                    .map(|c| c.id.clone());
                                 if let Some(id) = unbound {
                                     let kind = if keys_is_continuous(&key) {
                                         showcore::learn::LearnKind::Cc

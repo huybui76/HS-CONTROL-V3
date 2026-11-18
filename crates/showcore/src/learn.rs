@@ -47,6 +47,15 @@ pub enum BindConfidence {
     Low,
 }
 
+impl BindConfidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BindConfidence::State => "state",
+            BindConfidence::Low => "low",
+        }
+    }
+}
+
 /// One thing that can arrive at the learn state machine.
 pub enum LearnInput<'a> {
     Midi { note_on: bool, kind: MidiControlKind, key: &'a MidiControlKey, value: u8, at_secs: f64 },

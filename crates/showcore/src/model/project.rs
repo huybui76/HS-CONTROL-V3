@@ -647,6 +647,25 @@ impl Project {
         })
     }
 
+    /// The cue for `key` in `song` that still needs an address, if any.
+    ///
+    /// This is the rule that stops a re-press from remapping a cue: a press only
+    /// arms learning when the control's cue has no address yet, and a cue gains an
+    /// address exactly once (or when the operator clears it with "Bỏ gán"). Without
+    /// the emptiness test, pressing a working key would put it back into learning
+    /// and let the next clip the operator happens to click steal the binding.
+    pub fn cue_needing_learn(
+        &self,
+        song: &str,
+        key: &crate::model::midi_capture::MidiControlKey,
+    ) -> Option<&crate::model::Cue> {
+        self.cues.values().find(|c| {
+            c.folder_id.as_deref() == Some(song)
+                && c.midi_key.as_ref() == Some(key)
+                && c.osc_address.trim().is_empty()
+        })
+    }
+
     /// The cue that already speaks for an inbound `connect` address, or a new one.
     ///
     /// The operator's rule: the first time Resolume reports a clip or column being
@@ -2444,6 +2463,27 @@ mod song_identity_tests {
         let track = p.folders[0].tracks.iter().find(|t| t.id == lane.track).unwrap();
         assert_eq!(track.kind, crate::model::TrackKind::Record);
         assert!(track.name.contains("C4"), "header names the control: {}", track.name);
+    }
+
+    /// Test 10: a press on a cue that already has an address must not put it back
+    /// into learning, or the next clip the operator clicks would take the binding.
+    #[test]
+    fn a_press_never_reopens_learning_for_a_cue_that_has_an_address() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let key = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 60);
+        let mut cue = crate::model::Cue::new("c1", "C4");
+        cue.folder_id = Some(song.clone());
+        cue.midi_key = Some(key.clone());
+        p.cues.insert("c1".into(), cue);
+        assert!(p.cue_needing_learn(&song, &key).is_some(), "unbound: learning may start");
+        p.cues.get_mut("c1").unwrap().osc_address =
+            "/composition/layers/1/clips/2/connect".into();
+        assert!(p.cue_needing_learn(&song, &key).is_none(),
+                "a mapped cue is never reopened by a press");
+        p.cues.get_mut("c1").unwrap().osc_address = String::new();
+        assert!(p.cue_needing_learn(&song, &key).is_some(), "clearing the address re-arms it");
     }
 
     #[test]

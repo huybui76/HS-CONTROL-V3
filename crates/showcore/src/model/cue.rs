@@ -203,6 +203,11 @@ pub struct Cue {
     /// legacy `piano_choice_made` flag, which meant exactly that).
     #[serde(default)]
     pub mode_source: ModeSource,
+    /// How strongly the address was backed by Resolume's own state when it was
+    /// learned: `state` when the clip reported connected 3, `low` when only the
+    /// command echo was seen. Absent on a hand-typed address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_confidence: Option<String>,
     /// Consecutive identical classifications seen for this cue, and which class
     /// they were. A mode only changes when the count reaches the configured
     /// threshold, so one odd press cannot flip a cue back and forth.
@@ -256,6 +261,7 @@ impl Cue {
             clip_name: None,
             length_source: LengthSource::Default,
             mode_source: ModeSource::Default,
+            bind_confidence: None,
             mode_observation: None,
             auto_created: false,
         }
