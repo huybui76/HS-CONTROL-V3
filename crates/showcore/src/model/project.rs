@@ -7,7 +7,7 @@ use super::timeline::{Clip, Folder, TrackKind};
 use crate::time::Rate;
 
 /// Current schema version. Bump on any breaking model change and add a migration.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// A media reference. Media bytes never live in this document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2460,7 +2460,7 @@ mod song_identity_tests {
         assert!(c.midi_key.is_none());
         assert!(c.midi_track.is_none());
         assert_eq!(c.length_source, crate::model::cue::LengthSource::Default);
-        assert!(!c.piano_detected);
+        assert_eq!(c.mode_source, crate::model::cue::ModeSource::Default);
     }
 
     #[test]

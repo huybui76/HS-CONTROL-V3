@@ -50,6 +50,34 @@ impl CueMode {
     }
 }
 
+/// Where a cue's `default_mode` came from. Shown in the Inspector so the operator
+/// can tell a mode they chose from one the app inferred, and so detection knows
+/// never to overrule an explicit choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeSource {
+    /// Nothing has been observed and nobody has chosen: the Trigger default.
+    #[default]
+    Default,
+    /// Inferred from what Resolume reported on `/connected`.
+    State,
+    /// The operator picked it in the Inspector. Final.
+    Manual,
+    /// No evidence for this press, so the previous mode was kept.
+    Inherit,
+}
+
+impl ModeSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModeSource::Default => "default",
+            ModeSource::State => "state",
+            ModeSource::Manual => "manual",
+            ModeSource::Inherit => "inherit",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Protocol {
@@ -170,15 +198,16 @@ pub struct Cue {
     /// Provenance of `video_length_frames`.
     #[serde(default)]
     pub length_source: LengthSource,
-    /// One-shot hint: Resolume answered `connect 0` on this address, so the
-    /// control is momentary. Only ever *suggests* Piano; an explicit operator
-    /// choice (`piano_choice_made`) is final.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub piano_detected: bool,
-    /// The operator picked a mode in the Inspector, so detection must not
-    /// overwrite it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub piano_choice_made: bool,
+    /// Where `default_mode` came from. Additive: a project written before this
+    /// field existed loads as `Default` (or as `Manual` when it also carries the
+    /// legacy `piano_choice_made` flag, which meant exactly that).
+    #[serde(default)]
+    pub mode_source: ModeSource,
+    /// Consecutive identical classifications seen for this cue, and which class
+    /// they were. A mode only changes when the count reaches the configured
+    /// threshold, so one odd press cannot flip a cue back and forth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_observation: Option<ModeObservation>,
     /// This cue was created from an inbound `connect`, not by the operator.
     ///
     /// Inbound data is like a recording: Ctrl+Z aimed at an unrelated edit must
@@ -186,6 +215,15 @@ pub struct Cue {
     /// layer alongside recorded cues.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_created: bool,
+}
+
+/// The run of identical press classifications currently in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeObservation {
+    /// `crates::showcore::press_classify::PressClass::as_str`, so the document
+    /// stays independent of that module's enum.
+    pub class: String,
+    pub count: u32,
 }
 
 fn default_true() -> bool { true }
@@ -217,8 +255,8 @@ impl Cue {
             video_length_frames: None,
             clip_name: None,
             length_source: LengthSource::Default,
-            piano_detected: false,
-            piano_choice_made: false,
+            mode_source: ModeSource::Default,
+            mode_observation: None,
             auto_created: false,
         }
     }

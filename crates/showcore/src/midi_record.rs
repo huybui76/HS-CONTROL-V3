@@ -16,7 +16,7 @@
 //! Nothing here reads or writes anything outside `Project`, so every rule is
 //! testable without a MIDI port, a window or a router.
 
-use crate::model::cue::{Cue, CueMode};
+use crate::model::cue::{Cue, CueMode, ModeObservation, ModeSource};
 use crate::model::instance::{CueInstance, EnvPoint};
 use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
 use crate::model::project::{Project, ProjectError};
@@ -29,6 +29,108 @@ pub fn milli_of(v: u8) -> u16 {
 
 /// Colours a freshly recorded cue cycles through, so neighbouring rows differ.
 const PALETTE: [&str; 6] = ["#46f0b0", "#e0492f", "#e07b2f", "#3fbf6a", "#4aa3e0", "#b06fe0"];
+
+/// What a settled press should do to its cue's mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeOutcome {
+    /// The mode changed, and these blocks were resized to match.
+    Changed,
+    /// Not enough identical observations yet.
+    Waiting,
+    /// The operator chose this mode; nothing may overwrite it.
+    Manual,
+    /// No evidence, so the cue keeps the mode it had.
+    Inherited,
+}
+
+/// feed one classification into a cue and, when it is time, change the mode.
+///
+/// The rule is deliberately sticky: a classification only counts when it matches
+/// the previous one, and the mode only moves after `consistent` of them in a row.
+/// A Clip that answers `connected 1` once — because some other layer's operator
+/// cleared it, because Resolume hiccuped — must not flip the cue to Piano and back.
+///
+/// `class` is `PressClass::as_str`; `None` means "unknown", which neither counts
+/// nor resets the streak, so a run of Triggers broken by one unclear press still
+/// completes once two clear presses are seen.
+pub fn apply_observation(
+    project: &mut Project,
+    cue_id: &str,
+    class: Option<CueMode>,
+    consistent: u32,
+) -> ModeOutcome {
+    let Some(cue) = project.cues.get_mut(cue_id) else { return ModeOutcome::Inherited };
+    if cue.mode_source == ModeSource::Manual {
+        return ModeOutcome::Manual;
+    }
+    let Some(want) = class else {
+        // No evidence: keep the mode, and say so. The streak survives, because an
+        // unreadable press is not a contradicting one.
+        if cue.mode_source == ModeSource::Default {
+            cue.mode_source = ModeSource::Inherit;
+            project.revision += 1;
+        }
+        return ModeOutcome::Inherited;
+    };
+    if cue.default_mode == want && cue.mode_source == ModeSource::State {
+        // Already right: do not churn the document on every press.
+        cue.mode_observation = None;
+        return ModeOutcome::Waiting;
+    }
+    let key = want.as_str().to_string();
+    let count = match &cue.mode_observation {
+        Some(o) if o.class == key => o.count + 1,
+        _ => 1,
+    };
+    let threshold = consistent.max(1);
+    if count < threshold {
+        cue.mode_observation = Some(ModeObservation { class: key, count });
+        project.revision += 1;
+        return ModeOutcome::Waiting;
+    }
+    cue.mode_observation = None;
+    let changed = cue.default_mode != want;
+    cue.default_mode = want;
+    cue.mode_source = ModeSource::State;
+    project.revision += 1;
+    if changed { ModeOutcome::Changed } else { ModeOutcome::Waiting }
+}
+
+/// Resize the blocks a single press created so they match a mode set after the
+/// fact. Only that press's blocks are touched: earlier takes keep the length they
+/// were recorded with.
+pub fn resize_press_blocks(
+    project: &mut Project,
+    block_ids: &[String],
+    mode: CueMode,
+    hold_frames: Option<u64>,
+    default_frames: u64,
+) {
+    for id in block_ids {
+        let Some(inst) = project.instances.get_mut(id) else { continue };
+        match mode {
+            CueMode::Hold => {
+                let target = hold_frames.unwrap_or(inst.duration_frames)
+                    .max(crate::record::MIN_CAPTURE_FRAMES);
+                if inst.duration_frames != target {
+                    inst.duration_frames = target;
+                    inst.mode = CueMode::Hold;
+                    project.revision += 1;
+                }
+            }
+            // A Trigger block is the fixed default length. Shorten only; stretching
+            // would run into the next block on the row.
+            CueMode::Trigger => {
+                if inst.duration_frames > default_frames {
+                    inst.duration_frames = default_frames.max(crate::record::MIN_CAPTURE_FRAMES);
+                    inst.mode = CueMode::Trigger;
+                    project.revision += 1;
+                }
+            }
+            CueMode::Float => {}
+        }
+    }
+}
 
 /// Apply one gesture. Returns the id of the block it touched, when it touched one.
 pub fn apply(project: &mut Project, song: &str, g: &Gesture) -> Result<Option<String>, ProjectError> {
@@ -371,5 +473,161 @@ mod tests {
         let c = p.cue_for_inbound_connect(&song, "/composition/layers/1/clips/3/connect", None).unwrap();
         assert_ne!(a, c);
         assert_eq!(p.cues.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    //! Tests 11 and 12 of the MIDI-REC spec: a mode never flips on one press, an
+    //! explicit choice is final, and a project written before `mode_source` loads.
+    use super::*;
+    use crate::model::cue::{ModeSource, Protocol};
+
+    fn project_with_cue(id: &str) -> Project {
+        let mut p = Project::new("t");
+        let mut cue = Cue::new(id, "MIDI C4 (60) · ch1");
+        cue.folder_id = Some(p.active_folder_id.clone());
+        cue.default_protocol = Protocol::Osc;
+        p.cues.insert(id.to_string(), cue);
+        p
+    }
+
+    #[test]
+    fn one_observation_never_changes_the_mode() {
+        let mut p = project_with_cue("c1");
+        let out = apply_observation(&mut p, "c1", Some(CueMode::Hold), 2);
+        assert_eq!(out, ModeOutcome::Waiting);
+        assert_eq!(p.cues["c1"].default_mode, CueMode::Trigger, "one press is not proof");
+    }
+
+    #[test]
+    fn two_identical_observations_change_the_mode() {
+        let mut p = project_with_cue("c1");
+        assert_eq!(apply_observation(&mut p, "c1", Some(CueMode::Hold), 2), ModeOutcome::Waiting);
+        assert_eq!(apply_observation(&mut p, "c1", Some(CueMode::Hold), 2), ModeOutcome::Changed);
+        assert_eq!(p.cues["c1"].default_mode, CueMode::Hold);
+        assert_eq!(p.cues["c1"].mode_source, ModeSource::State);
+    }
+
+    #[test]
+    fn a_contradicting_observation_resets_the_streak() {
+        let mut p = project_with_cue("c1");
+        apply_observation(&mut p, "c1", Some(CueMode::Hold), 2);
+        apply_observation(&mut p, "c1", Some(CueMode::Trigger), 2);
+        apply_observation(&mut p, "c1", Some(CueMode::Hold), 2);
+        assert_eq!(p.cues["c1"].default_mode, CueMode::Trigger, "the streak restarted");
+        apply_observation(&mut p, "c1", Some(CueMode::Hold), 2);
+        assert_eq!(p.cues["c1"].default_mode, CueMode::Hold);
+    }
+
+    #[test]
+    fn an_unknown_press_neither_counts_nor_resets_the_streak() {
+        let mut p = project_with_cue("c1");
+        apply_observation(&mut p, "c1", Some(CueMode::Hold), 2);
+        apply_observation(&mut p, "c1", None, 2);
+        apply_observation(&mut p, "c1", Some(CueMode::Hold), 2);
+        assert_eq!(p.cues["c1"].default_mode, CueMode::Hold,
+                   "an unreadable press must not throw away the run");
+    }
+
+    #[test]
+    fn a_manual_choice_is_never_overwritten() {
+        let mut p = project_with_cue("c1");
+        p.cues.get_mut("c1").unwrap().mode_source = ModeSource::Manual;
+        p.cues.get_mut("c1").unwrap().default_mode = CueMode::Trigger;
+        for _ in 0..5 {
+            assert_eq!(apply_observation(&mut p, "c1", Some(CueMode::Hold), 2), ModeOutcome::Manual);
+        }
+        assert_eq!(p.cues["c1"].default_mode, CueMode::Trigger);
+        assert_eq!(p.cues["c1"].mode_source, ModeSource::Manual);
+    }
+
+    #[test]
+    fn an_unknown_press_keeps_the_mode_and_marks_it_inherited() {
+        let mut p = project_with_cue("c1");
+        p.cues.get_mut("c1").unwrap().default_mode = CueMode::Hold;
+        let out = apply_observation(&mut p, "c1", None, 2);
+        assert_eq!(out, ModeOutcome::Inherited);
+        assert_eq!(p.cues["c1"].default_mode, CueMode::Hold);
+        assert_eq!(p.cues["c1"].mode_source, ModeSource::Inherit);
+    }
+
+    #[test]
+    fn an_already_inferred_mode_is_not_rewritten_on_every_press() {
+        let mut p = project_with_cue("c1");
+        p.cues.get_mut("c1").unwrap().default_mode = CueMode::Hold;
+        p.cues.get_mut("c1").unwrap().mode_source = ModeSource::State;
+        let before = p.revision;
+        assert_eq!(apply_observation(&mut p, "c1", Some(CueMode::Hold), 2), ModeOutcome::Waiting);
+        assert_eq!(p.revision, before, "no churn when nothing changed");
+    }
+
+    #[test]
+    fn a_deleted_cue_is_not_an_error() {
+        let mut p = project_with_cue("c1");
+        assert_eq!(apply_observation(&mut p, "gone", Some(CueMode::Hold), 2), ModeOutcome::Inherited);
+    }
+
+    #[test]
+    fn resizing_only_touches_the_press_that_produced_them() {
+        let mut p = project_with_cue("c1");
+        let song = p.active_folder_id.clone();
+        let k = MidiControlKey::new("K", 1, MidiControlKind::Note, 60);
+        let old = apply(&mut p, &song, &gesture_of(&k, GesturePhase::Press, 0, 30)).unwrap().unwrap();
+        let new = apply(&mut p, &song, &gesture_of(&k, GesturePhase::Press, 200, 30)).unwrap().unwrap();
+        assert_eq!(p.instances[&old].duration_frames, 30);
+        resize_press_blocks(&mut p, &[new.clone()], CueMode::Hold, Some(75), 30);
+        assert_eq!(p.instances[&new].duration_frames, 75);
+        assert_eq!(p.instances[&new].mode, CueMode::Hold);
+        assert_eq!(p.instances[&old].duration_frames, 30, "an earlier take keeps its length");
+    }
+
+    #[test]
+    fn a_trigger_never_stretches_a_block_past_the_default() {
+        let mut p = project_with_cue("c1");
+        let song = p.active_folder_id.clone();
+        let k = MidiControlKey::new("K", 1, MidiControlKind::Note, 60);
+        let id = apply(&mut p, &song, &gesture_of(&k, GesturePhase::Press, 0, 30)).unwrap().unwrap();
+        p.instances.get_mut(&id).unwrap().duration_frames = 90;
+        resize_press_blocks(&mut p, &[id.clone()], CueMode::Trigger, Some(200), 30);
+        assert_eq!(p.instances[&id].duration_frames, 30);
+    }
+
+    fn gesture_of(k: &MidiControlKey, phase: GesturePhase, start: u64, dur: u64) -> Gesture {
+        Gesture { key: k.clone(), channel: 1, kind: k.kind, phase, start_frame: start,
+                  duration_frames: dur, value_start: 100, value_end: if phase == GesturePhase::Release { 0 } else { 100 } }
+    }
+
+    #[test]
+    fn a_legacy_document_with_piano_flags_migrates_to_mode_source() {
+        let json = serde_json::json!({
+            "schema_version": 6, "name": "t", "rate": {"num": 30, "den": 1},
+            "active_folder_id": "main",
+            "folders": [{"id": "main", "name": "Chính", "children": [], "tracks": []}],
+            "cues": {
+                "a": {"id": "a", "folder_id": "main", "name": "CHOSEN", "piano_choice_made": true},
+                "b": {"id": "b", "folder_id": "main", "name": "DETECTED", "piano_detected": true}
+            },
+            "instances": {}
+        });
+        let loaded = crate::persist::migrate(json).unwrap();
+        assert_eq!(loaded.project.cues["a"].mode_source, ModeSource::Manual,
+                   "an explicit choice must survive the migration");
+        assert_eq!(loaded.project.cues["b"].mode_source, ModeSource::Default,
+                   "an inference was never a choice");
+    }
+
+    #[test]
+    fn a_document_without_mode_source_opens_without_error() {
+        let json = serde_json::json!({
+            "schema_version": 6, "name": "t", "rate": {"num": 30, "den": 1},
+            "active_folder_id": "main",
+            "folders": [{"id": "main", "name": "Chính", "children": [], "tracks": []}],
+            "cues": {"c1": {"id": "c1", "folder_id": "main", "name": "OLD"}},
+            "instances": {}
+        });
+        let loaded = crate::persist::migrate(json).unwrap();
+        assert_eq!(loaded.project.cues["c1"].mode_source, ModeSource::Default);
+        assert!(loaded.project.cues["c1"].mode_observation.is_none());
     }
 }

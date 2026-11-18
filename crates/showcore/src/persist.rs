@@ -103,6 +103,27 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
         value["schema_version"] = serde_json::json!(2);
     }
 
+    // v6 -> v7: a cue's mode gained a provenance (`mode_source`). Documents written
+    // before it distinguished nothing, except that the legacy `piano_choice_made`
+    // flag meant "the operator chose this mode" — that is exactly `manual`, so it
+    // is translated here instead of being lost. Everything else reads as the
+    // `default` above, which is the truth: nobody chose and nothing was observed.
+    if found < 7 {
+        if let Some(cues) = value.get_mut("cues").and_then(|c| c.as_object_mut()) {
+            for cue in cues.values_mut() {
+                let Some(o) = cue.as_object_mut() else { continue };
+                let chosen = o.get("piano_choice_made")
+                    .and_then(|v| v.as_bool()).unwrap_or(false);
+                if chosen {
+                    o.insert("mode_source".into(), serde_json::json!("manual"));
+                }
+                o.remove("piano_choice_made");
+                o.remove("piano_detected");
+            }
+        }
+        value["schema_version"] = serde_json::json!(7);
+    }
+
     // v2 -> v3: cue instances became a first-class table. A v2 document put every
     // cue straight on the timeline (`placed` + `trigger_frame`), with `Clip` rows
     // as a second, parallel way to do the same for cues and the only way to do it

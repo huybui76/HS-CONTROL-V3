@@ -31,6 +31,7 @@ pub mod recovery;
 pub mod resolume_map;
 pub mod model;
 pub mod persist;
+pub mod press_classify;
 pub mod router;
 pub mod scheduler;
 pub mod time;
