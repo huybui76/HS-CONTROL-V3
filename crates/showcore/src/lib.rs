@@ -13,6 +13,7 @@ pub mod cue_list;
 pub mod edit;
 pub mod engine;
 pub mod chase;
+pub mod clip_state;
 pub mod ltc;
 pub mod ltc_input;
 pub mod ltc_capture;
