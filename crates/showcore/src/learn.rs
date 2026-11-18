@@ -1,29 +1,35 @@
 //! Learning a control's OSC address from Resolume.
 //!
 //! A MIDI key does not carry its OSC address; the operator teaches it by pressing
-//! the key and then the clip. This module is that state machine and nothing else:
-//! it decides *which* inbound message belongs to the armed cue, and the host writes
-//! the result into the document.
+//! the key and then the clip. This module decides *which* of the addresses that
+//! arrive during that press belongs to the armed cue, and the host writes the
+//! result into the document.
 //!
-//! Two rules earn their complexity:
+//! Three rules earn their complexity:
 //!
-//!   * **a short window.** 200 ms is longer than one round trip to Resolume and far
-//!     shorter than two notes played in succession, so the next key cannot inherit
-//!     this key's address. It is configurable, and it closes immediately on an event
-//!     from any other control.
-//!   * **a narrow discriminator.** Only `/composition/…/connect` with an `int 1`
-//!     (or `float 1.0` — Resolume sends either depending on its output setting) can
-//!     bind a key, and only a float close to the captured value can bind a fader.
-//!     Position or opacity feedback from another layer is logged and ignored.
+//!   * **a short window, closed at its end.** Resolume echoes a command within
+//!     ~20 ms, but pressing one clip can make several addresses report at once:
+//!     a column trigger and every layer under it. The window (default 200 ms) is
+//!     therefore a *collection* window, and the choice is made when it closes —
+//!     never on the first packet that arrives.
+//!   * **state decides between candidates.** `/connected` is the authority on
+//!     what each clip is doing (3 = playing). A candidate that reported 3 in the
+//!     window is the clip that actually started; one that did not is a claim with
+//!     no evidence behind it.
+//!   * **refuse rather than guess.** If two clips can equally claim the press, the
+//!     operator is told which count was seen and asked to press that clip alone.
+//!     A wrong binding is worse than a missing one: it fires a clip the operator
+//!     never chose, on stage, for the rest of the show.
 
+use crate::clip_state::ClipStateTable;
 use crate::model::cue::OscArg;
-use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
+use crate::model::midi_capture::{MidiControlKey, MidiControlKind, MidiRecSettings};
 use crate::osc_in::{OscArgValue, OscEvent};
 
 /// What kind of control is being learned, which decides what may bind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LearnKind {
-    /// A key: expects a momentary `connect`.
+    /// A key: collects `connect` candidates and picks one when the window closes.
     Note,
     /// A fader: expects a float near the captured value.
     Cc,
@@ -31,22 +37,31 @@ pub enum LearnKind {
     OscOnly,
 }
 
+/// How much the address choice is backed by Resolume's own state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindConfidence {
+    /// Exactly one candidate reported `connected 3` inside the window.
+    State,
+    /// Exactly one candidate, but it never reported a state. Kept so the operator
+    /// can see the difference; the cue records it.
+    Low,
+}
+
 /// One thing that can arrive at the learn state machine.
 pub enum LearnInput<'a> {
-    Midi { note_on: bool, kind: MidiControlKind, key: &'a MidiControlKey, value: u8, frame: u64 },
-    Osc { event: &'a OscEvent, frame: u64 },
+    Midi { note_on: bool, kind: MidiControlKind, key: &'a MidiControlKey, value: u8, at_secs: f64 },
+    Osc { event: &'a OscEvent, at_secs: f64 },
 }
 
 /// What the machine decided.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LearnResult {
-    /// Nothing happened (or the window closed).
+    /// Nothing happened (or the window closed with nothing to bind).
     Idle,
     /// Bind this address (and these args) to the armed cue.
-    Bound { cue_id: String, address: String, args: Vec<OscArg> },
-    /// The address answered `connect 0` while held: the control is momentary, so
-    /// the cue should suggest Piano.
-    PianoHint { cue_id: String },
+    Bound { cue_id: String, address: String, args: Vec<OscArg>, confidence: BindConfidence },
+    /// Several clips could be the one the operator pressed. Nothing is bound.
+    Ambiguous { cue_id: String, candidates: usize },
 }
 
 /// One armed cue and its window.
@@ -57,46 +72,53 @@ struct Armed {
     key: Option<MidiControlKey>,
     /// Value captured from the MIDI press, for a fader's float match.
     captured: Option<u8>,
-    /// Frame the window opened. `None` until the MIDI press arrives, which is what
-    /// makes "arm now, press later" work for `OscOnly`.
-    opened: Option<u64>,
+    /// Seconds the window opened. `None` until the MIDI press arrives, which is
+    /// what makes "arm now, press later" work for `OscOnly`.
+    opened: Option<f64>,
 }
 
-/// Last bound address, watched for a `connect 0` that proves Piano.
+/// Addresses heard inside an open window, awaiting the decision at its end.
 #[derive(Debug, Clone)]
-struct PianoWatch {
+struct Collecting {
     cue_id: String,
+    opened: f64,
+    deadline: f64,
+    candidates: Vec<Candidate>,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
     address: String,
-    until: u64,
+    args: Vec<OscArg>,
 }
 
 /// The learn state machine. One arm at a time, by design.
 #[derive(Debug)]
 pub struct OscLearn {
-    rate: u32,
-    window_frames: u64,
+    settings: MidiRecSettings,
     armed: Option<Armed>,
-    watch: Option<PianoWatch>,
+    collecting: Option<Collecting>,
+    /// Recent clip `connect 1` echoes, so one that arrived a few milliseconds
+    /// before the MIDI press was read still counts. The two streams are
+    /// independent and measured skew is ~20 ms.
+    recent_echoes: Vec<(f64, Candidate)>,
 }
 
 impl OscLearn {
-    pub fn new(rate: u32) -> Self {
-        let rate = rate.max(1);
-        OscLearn {
-            rate,
-            window_frames: frames_for_ms(200, rate),
-            armed: None,
-            watch: None,
-        }
+    pub fn new(settings: MidiRecSettings) -> Self {
+        OscLearn { settings, armed: None, collecting: None, recent_echoes: Vec::new() }
     }
 
-    /// Change the window. An open window is left alone; the next press uses the
-    /// new value, so a settings change never re-times a message already in flight.
+    pub fn settings(&self) -> &MidiRecSettings { &self.settings }
+
+    /// Window length in milliseconds, for the settings UI.
+    pub fn window_ms(&self) -> u64 { self.settings.bind_window_ms }
+
+    /// Change the bind window. An open window is left alone; the next press uses
+    /// the new value, so a settings change never re-times a message in flight.
     pub fn set_window_ms(&mut self, ms: u64) {
-        self.window_frames = frames_for_ms(ms.clamp(80, 600), self.rate);
+        self.settings.bind_window_ms = ms.clamp(80, 600);
     }
-
-    pub fn window_frames(&self) -> u64 { self.window_frames }
 
     pub fn arm(&mut self, cue_id: &str, key: Option<MidiControlKey>, kind: LearnKind) {
         self.armed = Some(Armed {
@@ -106,23 +128,20 @@ impl OscLearn {
             captured: None,
             opened: None,
         });
-        self.watch = None;
+        self.collecting = None;
     }
 
-    pub fn disarm(&mut self) { self.armed = None; self.watch = None; }
+    pub fn disarm(&mut self) { self.armed = None; self.collecting = None; }
 
     pub fn armed_cue(&self) -> Option<&str> {
         self.armed.as_ref().map(|a| a.cue_id.as_str())
     }
 
     /// Feed one input. Returns what the host should do, if anything.
-    pub fn feed(&mut self, input: LearnInput<'_>) -> LearnResult {
+    pub fn feed(&mut self, input: LearnInput<'_>, states: &ClipStateTable) -> LearnResult {
         match input {
-            LearnInput::Midi { note_on: _, kind, key, value, frame } => {
-                let Some(armed) = self.armed.clone() else {
-                    self.expire(frame);
-                    return LearnResult::Idle;
-                };
+            LearnInput::Midi { note_on: _, kind, key, value, at_secs } => {
+                let Some(armed) = self.armed.clone() else { return LearnResult::Idle };
                 // Any event from a control that is not the armed one closes the
                 // window: this is the rule that stops the next key's address being
                 // bound to the key that was just learned. A second event from the
@@ -130,16 +149,20 @@ impl OscLearn {
                 match &armed.key {
                     Some(own) if own == key => {
                         if armed.opened.is_none() {
+                            let is_fader = matches!(
+                                kind, MidiControlKind::ControlChange | MidiControlKind::PitchBend);
                             if let Some(a) = self.armed.as_mut() {
-                                a.opened = Some(frame);
+                                a.opened = Some(at_secs);
                                 a.captured = Some(value);
-                                a.kind = if matches!(kind, MidiControlKind::ControlChange | MidiControlKind::PitchBend) {
-                                    LearnKind::Cc
-                                } else {
-                                    LearnKind::Note
-                                };
+                                a.kind = if is_fader { LearnKind::Cc } else { LearnKind::Note };
                             }
-                        } else if matches!(kind, MidiControlKind::ControlChange | MidiControlKind::PitchBend) {
+                            if !is_fader {
+                                self.open_collection(at_secs);
+                                self.seed_from_pre_roll(at_secs);
+                            }
+                        } else if matches!(
+                            kind, MidiControlKind::ControlChange | MidiControlKind::PitchBend)
+                        {
                             // A fader is a *stream*: its own later values are the
                             // gesture being learned, not a rival control stealing
                             // the window. Refresh what the OSC reply must match
@@ -151,107 +174,186 @@ impl OscLearn {
                             // A second press of a key means the operator moved on;
                             // the address that arrives now belongs to whatever they
                             // play next, so it must not bind this cue.
-                            self.armed = None;
+                            self.disarm();
                         }
                     }
-                    Some(_) => { self.armed = None; }
+                    Some(_) => { self.disarm(); }
                     // `OscOnly` has no key: the first press or an address may bind.
                     None => {}
                 }
-                // Bound the elapsed time even when the event was the armed key's.
-                self.expire(frame);
                 LearnResult::Idle
             }
-            LearnInput::Osc { event, frame } => {
-                if self.expire(frame) { return LearnResult::Idle; }
-
-                // A released "connect 1" on the address we just learned proves the
-                // control is momentary. This outlives the learn window on purpose.
-                if let Some(w) = self.watch.clone() {
-                    if event.address.trim() == w.address && frame <= w.until {
-                        if connect_value(event) == Some(0) {
-                            self.watch = None;
-                            return LearnResult::PianoHint { cue_id: w.cue_id };
-                        }
+            LearnInput::Osc { event, at_secs } => {
+                if let Some(value) = clip_connect_argument(event) {
+                    if value == 1 {
+                        self.remember_echo(at_secs, Candidate {
+                            address: event.address.trim().to_string(),
+                            args: vec![OscArg::Int(1)],
+                        });
                     }
                 }
-
-                let Some(armed) = self.armed.clone() else { return LearnResult::Idle };
-                // "Bấm = bản OSC" has no MIDI press to open a window: the arm itself
-                // is the window, so the click may come as late as the operator likes.
-                let opened = match armed.opened {
-                    Some(f) => f,
-                    None if armed.kind == LearnKind::OscOnly => frame,
-                    None => return LearnResult::Idle,
-                };
-                if frame > opened + self.window_frames { self.armed = None; return LearnResult::Idle; }
-
-                match armed.kind {
-                    LearnKind::Note | LearnKind::OscOnly => {
-                        if connect_value(event) != Some(1) && connect_value(event) != Some(2) {
+                if let Some(armed) = self.armed.clone() {
+                    match armed.kind {
+                        LearnKind::Cc => {
+                            return self.feed_fader(event, &armed);
+                        }
+                        LearnKind::Note | LearnKind::OscOnly => {
+                            let Some(opened) = armed.opened else {
+                                // "Bấm = bản OSC": the arm itself is the window, so
+                                // the click may come as late as the operator likes.
+                                if !is_clip_connect(event) { return LearnResult::Idle; }
+                                self.open_collection(at_secs);
+                                self.push_candidate(event);
+                                return LearnResult::Idle;
+                            };
+                            // Allow a candidate that echoed a moment before the press
+                            // was read: the two streams are independent, and measured
+                            // skew is ~20 ms. An address long after the window is a
+                            // different gesture.
+                            let earliest = opened - self.settings.bind_pre_roll_secs();
+                            let latest = opened + self.settings.bind_window_secs();
+                            if at_secs < earliest || at_secs > latest { return LearnResult::Idle; }
+                            if self.collecting.is_none() { self.open_collection(opened); }
+                            self.push_candidate(event);
                             return LearnResult::Idle;
                         }
-                        self.armed = None;
-                        self.watch = Some(PianoWatch {
-                            cue_id: armed.cue_id.clone(),
-                            address: event.address.clone(),
-                            // Five seconds: a release can come far later than the
-                            // learn window, and it is the only proof of Piano.
-                            until: frame + 5 * self.rate as u64,
-                        });
-                        LearnResult::Bound {
-                            cue_id: armed.cue_id,
-                            address: event.address.clone(),
-                            args: vec![OscArg::Int(1)],
-                        }
-                    }
-                    LearnKind::Cc => {
-                        let Some(captured) = armed.captured else { return LearnResult::Idle };
-                        let want = captured as f32 / 127.0;
-                        let Some(v) = first_float(event) else { return LearnResult::Idle };
-                        if (v - want).abs() > 3.0 / 127.0 { return LearnResult::Idle; }
-                        self.armed = None;
-                        LearnResult::Bound {
-                            cue_id: armed.cue_id,
-                            address: event.address.clone(),
-                            args: vec![OscArg::Float(v)],
-                        }
                     }
                 }
+                // No arm: the state table is built by the host, not here.
+                let _ = states;
+                LearnResult::Idle
             }
         }
     }
 
-    /// Close an expired window. Returns true when the window was open and has now
-    /// closed, which lets a caller stop treating the cue as "learning".
-    fn expire(&mut self, frame: u64) -> bool {
-        let mut closed = false;
-        if let Some(a) = &self.armed {
-            if let Some(opened) = a.opened {
-                if frame > opened + self.window_frames { closed = true; }
-            }
+    /// Advance the clock. When a collection window has closed, decide — with the
+    /// clip states as evidence — and clear the arm.
+    pub fn tick(&mut self, at_secs: f64, states: &ClipStateTable) -> LearnResult {
+        let Some(c) = self.collecting.clone() else { return LearnResult::Idle };
+        if at_secs < c.deadline { return LearnResult::Idle; }
+        self.collecting = None;
+        self.armed = None;
+
+        let decision = decide(&c, &self.settings, states);
+        match decision {
+            Decision::Bind { address, args, confidence } =>
+                LearnResult::Bound { cue_id: c.cue_id, address, args, confidence },
+            Decision::Ambiguous { count } =>
+                LearnResult::Ambiguous { cue_id: c.cue_id, candidates: count },
+            Decision::Nothing => LearnResult::Idle,
         }
-        if closed { self.armed = None; }
-        if let Some(w) = &self.watch {
-            if frame > w.until { self.watch = None; }
-        }
-        closed
     }
 
-    /// Close an expired window.
-    pub fn tick(&mut self, frame: u64) -> LearnResult {
-        self.expire(frame);
-        LearnResult::Idle
+    /// Buffered echoes remember the last couple of seconds only: an address from
+    /// a press the operator has already moved on from must not leak forward.
+    fn remember_echo(&mut self, at_secs: f64, candidate: Candidate) {
+        self.recent_echoes.push((at_secs, candidate));
+        let cutoff = at_secs - 2.0;
+        self.recent_echoes.retain(|(t, _)| *t >= cutoff);
+        if self.recent_echoes.len() > 32 { self.recent_echoes.remove(0); }
+    }
+
+    /// Seed a just-opened window with echoes received inside the pre-roll.
+    fn seed_from_pre_roll(&mut self, opened: f64) {
+        let earliest = opened - self.settings.bind_pre_roll_secs();
+        let seeds: Vec<(f64, Candidate)> = self.recent_echoes.iter()
+            .filter(|(t, _)| *t >= earliest && *t <= opened)
+            .cloned()
+            .collect();
+        for (_, cand) in seeds {
+            if let Some(c) = self.collecting.as_mut() {
+                if c.candidates.iter().any(|x| x.address == cand.address) { continue; }
+                c.candidates.push(cand);
+            }
+        }
+    }
+
+    fn open_collection(&mut self, opened: f64) {
+        let Some(armed) = self.armed.clone() else { return };
+        self.collecting = Some(Collecting {
+            cue_id: armed.cue_id,
+            opened,
+            deadline: opened + self.settings.bind_window_secs(),
+            candidates: Vec::new(),
+        });
+    }
+
+    fn push_candidate(&mut self, event: &OscEvent) {
+        let Some(value) = clip_connect_argument(event) else { return };
+        if value != 1 { return; }
+        let address = event.address.trim().to_string();
+        let Some(c) = self.collecting.as_mut() else { return };
+        // One address, one candidate: a retrigger echoes the same `connect` twice.
+        if c.candidates.iter().any(|x| x.address == address) { return; }
+        c.candidates.push(Candidate { address, args: vec![OscArg::Int(1)] });
+    }
+
+    /// A fader binds immediately: its gesture is a continuous stream, not a set of
+    /// rival addresses, so there is nothing to decide between.
+    fn feed_fader(&mut self, event: &OscEvent, armed: &Armed) -> LearnResult {
+        let Some(captured) = armed.captured else { return LearnResult::Idle };
+        let want = captured as f32 / 127.0;
+        let Some(v) = first_float(event) else { return LearnResult::Idle };
+        if (v - want).abs() > 3.0 / 127.0 { return LearnResult::Idle; }
+        self.disarm();
+        LearnResult::Bound {
+            cue_id: armed.cue_id.clone(),
+            address: event.address.trim().to_string(),
+            args: vec![OscArg::Float(v)],
+            confidence: BindConfidence::Low,
+        }
     }
 }
 
-/// The value of a `connect` message, when this event is one.
-///
-/// Both encodings count: Resolume sends an `int` on some outputs and a `float` on
-/// others, and a float `1.0` means exactly what an int `1` means here.
-fn connect_value(ev: &OscEvent) -> Option<i32> {
+/// What a closed collection window resolves to.
+enum Decision {
+    Bind { address: String, args: Vec<OscArg>, confidence: BindConfidence },
+    Ambiguous { count: usize },
+    Nothing,
+}
+
+fn decide(c: &Collecting, settings: &MidiRecSettings, states: &ClipStateTable) -> Decision {
+    if c.candidates.is_empty() { return Decision::Nothing; }
+
+    // The clip that actually started is the one that reported 3. A candidate that
+    // stayed at 1 (or said nothing) only echoed the command.
+    let from = c.opened - settings.state_lookback_secs();
+    let to = c.deadline;
+    let mut running: Vec<&Candidate> = Vec::new();
+    for cand in &c.candidates {
+        let base = cand.address.trim_end_matches("/connect");
+        if states.has_value_between(base, 3, from, to) { running.push(cand); }
+    }
+
+    match running.len() {
+        1 => Decision::Bind {
+            address: running[0].address.clone(),
+            args: running[0].args.clone(),
+            confidence: BindConfidence::State,
+        },
+        // Two clips claim the press and both were seen playing. Refusing is the
+        // only honest answer.
+        2.. => Decision::Ambiguous { count: running.len() },
+        0 => match c.candidates.len() {
+            // One address, no state: bind, but record that it is unverified.
+            1 => Decision::Bind {
+                address: c.candidates[0].address.clone(),
+                args: c.candidates[0].args.clone(),
+                confidence: BindConfidence::Low,
+            },
+            // Several addresses and no evidence to choose between them.
+            n => Decision::Ambiguous { count: n },
+        },
+    }
+}
+
+/// A `connect` on a clip address, with its value. Columns, selected-layer and any
+/// other `/composition/` address are not candidates: only `layers/L/clips/M`.
+fn clip_connect_argument(ev: &OscEvent) -> Option<i32> {
     let a = ev.address.trim();
-    if !a.starts_with("/composition/") || !a.ends_with("/connect") { return None; }
+    if !is_clip_connect(ev) { return None; }
+    let base = a.strip_suffix("/connect")?;
+    crate::clip_state::parse_clip_path(base)?;
     match ev.args.first()? {
         OscArgValue::Int(v) => Some(*v),
         OscArgValue::Float(v) if (*v - 1.0).abs() < 0.005 => Some(1),
@@ -262,17 +364,18 @@ fn connect_value(ev: &OscEvent) -> Option<i32> {
     }
 }
 
+fn is_clip_connect(ev: &OscEvent) -> bool {
+    let a = ev.address.trim();
+    let Some(base) = a.strip_suffix("/connect") else { return false };
+    crate::clip_state::parse_clip_path(base).is_some()
+}
+
 /// The first float in a message, whatever precedes it.
 fn first_float(ev: &OscEvent) -> Option<f32> {
     ev.args.iter().find_map(|a| match a {
         OscArgValue::Float(v) => Some(*v),
         _ => None,
     })
-}
-
-/// Milliseconds as frames, never zero: a zero-frame window could never bind.
-pub fn frames_for_ms(ms: u64, rate: u32) -> u64 {
-    ((ms as u64 * rate.max(1) as u64) / 1000).max(1)
 }
 
 #[cfg(test)]
@@ -285,123 +388,241 @@ mod tests {
         OscEvent { address: address.into(), args: vec![arg], at_secs: at, from: None }
     }
 
+    fn settings() -> MidiRecSettings { MidiRecSettings::default() }
+
+    fn press(l: &mut OscLearn, k: &MidiControlKey, at: f64) {
+        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::Note, key: k,
+            value: 100, at_secs: at }, &ClipStateTable::default());
+    }
+
+    fn states_with(base: &str, value: i32, at: f64) -> ClipStateTable {
+        let mut t = ClipStateTable::default();
+        t.push_connected(&format!("{base}/connected"), value, at);
+        t
+    }
+
     #[test]
-    fn a_bound_key_takes_the_connect_address_inside_the_window() {
-        let mut l = OscLearn::new(30);
-        l.arm("c1", Some(key(60)), LearnKind::Note);
-        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::Note, key: &key(60), value: 100, frame: 0 });
-        let r = l.feed(LearnInput::Osc {
-            event: &osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 0.0), frame: 1,
-        });
+    fn a_single_address_with_state_is_bound_when_the_window_closes() {
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.01);
+        assert_eq!(l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default()),
+                   LearnResult::Idle, "nothing binds before the window closes");
+        let states = states_with("/composition/layers/1/clips/2", 3, 10.02);
+        // 200 ms later.
+        let r = l.tick(10.21, &states);
         match r {
-            LearnResult::Bound { cue_id, address, .. } => {
+            LearnResult::Bound { cue_id, address, confidence, .. } => {
                 assert_eq!(cue_id, "c1");
                 assert_eq!(address, "/composition/layers/1/clips/2/connect");
+                assert_eq!(confidence, BindConfidence::State);
             }
             other => panic!("expected Bound, got {other:?}"),
         }
     }
 
     #[test]
-    fn float_one_counts_as_a_connect() {
-        let mut l = OscLearn::new(30);
-        l.arm("c1", Some(key(60)), LearnKind::Note);
-        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::Note, key: &key(60), value: 100, frame: 0 });
-        let r = l.feed(LearnInput::Osc {
-            event: &osc("/composition/layers/1/clips/2/connect", OscArgValue::Float(1.0), 0.0), frame: 1,
-        });
-        assert!(matches!(r, LearnResult::Bound { .. }));
+    fn a_candidate_echoing_before_the_press_still_counts() {
+        // The MIDI and OSC streams are independent; measured skew is ~20 ms.
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 9.99);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 9.99 }, &ClipStateTable::default());
+        press(&mut l, &k, 10.0);
+        let states = states_with("/composition/layers/1/clips/2", 3, 10.01);
+        assert!(matches!(l.tick(10.21, &states), LearnResult::Bound { .. }));
     }
 
     #[test]
-    fn an_address_outside_the_window_is_ignored() {
-        let mut l = OscLearn::new(30);
-        l.arm("c1", Some(key(60)), LearnKind::Note);
-        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::Note, key: &key(60), value: 100, frame: 0 });
-        // 200 ms at 30 fps = 6 frames
-        let r = l.feed(LearnInput::Osc {
-            event: &osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 0.0), frame: 7,
-        });
-        assert!(matches!(r, LearnResult::Idle), "window closed at 6 frames, got {r:?}");
+    fn an_address_after_the_window_is_never_a_candidate() {
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.30);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.30 }, &ClipStateTable::default());
+        assert_eq!(l.tick(10.21, &ClipStateTable::default()), LearnResult::Idle,
+                   "the window closed before the address arrived");
+    }
+
+    #[test]
+    fn two_clips_claiming_the_press_are_refused() {
+        // Measured: pressing two clips on different layers in the same millisecond
+        // echoes connect 1 for both, and both report connected 3.
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        for addr in ["/composition/layers/1/clips/1/connect",
+                     "/composition/layers/2/clips/1/connect"] {
+            let ev = osc(addr, OscArgValue::Int(1), 10.01);
+            l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
+        }
+        let mut states = ClipStateTable::default();
+        states.push_connected("/composition/layers/1/clips/1/connected", 3, 10.01);
+        states.push_connected("/composition/layers/2/clips/1/connected", 3, 10.01);
+        match l.tick(10.21, &states) {
+            LearnResult::Ambiguous { candidates, .. } => assert_eq!(candidates, 2),
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+        assert!(l.armed_cue().is_none(), "a refusal still closes the arm");
+    }
+
+    #[test]
+    fn two_candidates_are_separated_by_who_reported_state() {
+        // Same layer, one clip wins: only the winner reports 3.
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        for c in 1..=2 {
+            let ev = osc(&format!("/composition/layers/1/clips/{c}/connect"), OscArgValue::Int(1), 10.01);
+            l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
+        }
+        let states = states_with("/composition/layers/1/clips/2", 3, 10.01);
+        match l.tick(10.21, &states) {
+            LearnResult::Bound { address, .. } =>
+                assert_eq!(address, "/composition/layers/1/clips/2/connect"),
+            other => panic!("expected Bound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_single_candidate_without_state_binds_at_low_confidence() {
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.01);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
+        match l.tick(10.21, &ClipStateTable::default()) {
+            LearnResult::Bound { confidence, .. } => assert_eq!(confidence, BindConfidence::Low),
+            other => panic!("expected Bound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn columns_selected_layer_and_value_two_are_never_candidates() {
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        for (addr, arg) in [
+            ("/composition/columns/2/connect", OscArgValue::Int(1)),
+            ("/composition/selectedlayer/clips/1/connect", OscArgValue::Int(1)),
+            ("/composition/layers/1/clips/2/connect", OscArgValue::Int(2)),
+        ] {
+            let ev = osc(addr, arg, 10.01);
+            l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
+        }
+        assert_eq!(l.tick(10.21, &ClipStateTable::default()), LearnResult::Idle);
+    }
+
+    #[test]
+    fn the_same_address_twice_is_one_candidate() {
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        for _ in 0..2 {
+            let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.01);
+            l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
+        }
+        let states = states_with("/composition/layers/1/clips/2", 3, 10.01);
+        assert!(matches!(l.tick(10.21, &states), LearnResult::Bound { .. }),
+                "an echo must not look like a second clip");
+    }
+
+    #[test]
+    fn a_float_one_counts_as_a_connect() {
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Float(1.0), 10.01);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
+        let states = states_with("/composition/layers/1/clips/2", 3, 10.01);
+        assert!(matches!(l.tick(10.21, &states), LearnResult::Bound { .. }));
     }
 
     #[test]
     fn a_foreign_control_closes_the_window_and_never_binds() {
-        let mut l = OscLearn::new(30);
-        l.arm("c1", Some(key(60)), LearnKind::Note);
-        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::Note, key: &key(60), value: 100, frame: 0 });
-        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::Note, key: &key(62), value: 100, frame: 1 });
-        let r = l.feed(LearnInput::Osc {
-            event: &osc("/composition/layers/1/clips/3/connect", OscArgValue::Int(1), 0.0), frame: 2,
-        });
-        assert!(matches!(r, LearnResult::Idle), "the other key must not inherit this address");
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        let other = key(62);
+        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::Note, key: &other,
+            value: 100, at_secs: 10.05 }, &ClipStateTable::default());
+        let ev = osc("/composition/layers/1/clips/3/connect", OscArgValue::Int(1), 10.06);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.06 }, &ClipStateTable::default());
+        let states = states_with("/composition/layers/1/clips/3", 3, 10.06);
+        assert_eq!(l.tick(10.30, &states), LearnResult::Idle);
         assert!(l.armed_cue().is_none());
     }
 
     #[test]
+    fn a_second_press_of_the_armed_key_abandons_the_window() {
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        press(&mut l, &k, 10.05);
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.06);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.06 }, &ClipStateTable::default());
+        let states = states_with("/composition/layers/1/clips/2", 3, 10.06);
+        assert_eq!(l.tick(10.30, &states), LearnResult::Idle);
+    }
+
+    #[test]
     fn a_cc_binds_only_a_float_close_to_the_captured_value() {
-        let mut l = OscLearn::new(30);
+        let mut l = OscLearn::new(settings());
         let cc = MidiControlKey::new("K", 1, MidiControlKind::ControlChange, 1);
         l.arm("c1", Some(cc.clone()), LearnKind::Cc);
-        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::ControlChange, key: &cc, value: 64, frame: 0 });
-        let far = l.feed(LearnInput::Osc {
-            event: &osc("/composition/layers/1/video/opacity", OscArgValue::Float(0.9), 0.0), frame: 1,
-        });
-        assert!(matches!(far, LearnResult::Idle));
-        let near = l.feed(LearnInput::Osc {
-            event: &osc("/composition/layers/1/video/opacity", OscArgValue::Float(64.0 / 127.0), 0.0), frame: 2,
-        });
-        assert!(matches!(near, LearnResult::Bound { .. }));
-    }
-
-    #[test]
-    fn a_connect_zero_after_the_bind_is_a_piano_hint() {
-        let mut l = OscLearn::new(30);
-        l.arm("c1", Some(key(60)), LearnKind::Note);
-        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::Note, key: &key(60), value: 100, frame: 0 });
-        l.feed(LearnInput::Osc { event: &osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 0.0), frame: 1 });
-        let r = l.feed(LearnInput::Osc {
-            event: &osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(0), 0.0), frame: 40,
-        });
-        assert!(matches!(r, LearnResult::PianoHint { .. }));
-    }
-
-    #[test]
-    fn the_window_is_two_hundred_milliseconds_by_default() {
-        assert_eq!(OscLearn::new(30).window_frames(), 6);
-        assert_eq!(OscLearn::new(25).window_frames(), 5);
-        assert_eq!(frames_for_ms(0, 30), 1, "a zero-frame window would never bind");
-    }
-
-    #[test]
-    fn an_osc_only_arm_binds_the_next_connect_without_a_midi_press() {
-        let mut l = OscLearn::new(30);
-        l.arm("c1", None, LearnKind::OscOnly);
-        // "Bấm = bản OSC": the operator arms, then clicks the clip in Resolume.
-        // There is no MIDI press to open a window, and the click can come long
-        // after 200 ms, so the first qualifying address is the whole window.
-        let r = l.feed(LearnInput::Osc {
-            event: &osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 0.0),
-            frame: 300,
-        });
-        assert!(matches!(r, LearnResult::Bound { .. }), "got {r:?}");
-        assert!(l.armed_cue().is_none(), "a bind always clears the arm");
+        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::ControlChange, key: &cc,
+            value: 64, at_secs: 10.0 }, &ClipStateTable::default());
+        let far = osc("/composition/layers/1/video/opacity", OscArgValue::Float(0.9), 10.01);
+        assert_eq!(l.feed(LearnInput::Osc { event: &far, at_secs: 10.01 }, &ClipStateTable::default()),
+                   LearnResult::Idle);
+        let near = osc("/composition/layers/1/video/opacity", OscArgValue::Float(64.0 / 127.0), 10.02);
+        assert!(matches!(
+            l.feed(LearnInput::Osc { event: &near, at_secs: 10.02 }, &ClipStateTable::default()),
+            LearnResult::Bound { .. }));
     }
 
     #[test]
     fn a_fader_may_move_inside_its_own_window() {
-        let mut l = OscLearn::new(30);
+        let mut l = OscLearn::new(settings());
         let cc = MidiControlKey::new("K", 1, MidiControlKind::ControlChange, 1);
         l.arm("c1", Some(cc.clone()), LearnKind::Cc);
-        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::ControlChange, key: &cc, value: 64, frame: 0 });
-        // A real fader sends a stream, not one message. The same control's later
-        // values are the gesture being learned, not a rival control stealing the
-        // window, and the float match compares against the latest one.
-        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::ControlChange, key: &cc, value: 65, frame: 1 });
-        let near = l.feed(LearnInput::Osc {
-            event: &osc("/composition/layers/1/video/opacity", OscArgValue::Float(65.0 / 127.0), 0.0),
-            frame: 2,
-        });
-        assert!(matches!(near, LearnResult::Bound { .. }), "got {near:?}");
+        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::ControlChange, key: &cc,
+            value: 64, at_secs: 10.0 }, &ClipStateTable::default());
+        l.feed(LearnInput::Midi { note_on: true, kind: MidiControlKind::ControlChange, key: &cc,
+            value: 65, at_secs: 10.01 }, &ClipStateTable::default());
+        let near = osc("/composition/layers/1/video/opacity", OscArgValue::Float(65.0 / 127.0), 10.02);
+        assert!(matches!(
+            l.feed(LearnInput::Osc { event: &near, at_secs: 10.02 }, &ClipStateTable::default()),
+            LearnResult::Bound { .. }));
+    }
+
+    #[test]
+    fn an_osc_only_arm_binds_the_next_connect_without_a_midi_press() {
+        let mut l = OscLearn::new(settings());
+        l.arm("c1", None, LearnKind::OscOnly);
+        // The operator armed, then clicks the clip in Resolume. The click can come
+        // long after the arm, so the first qualifying address opens the window.
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 20.0);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 20.0 }, &ClipStateTable::default());
+        let states = states_with("/composition/layers/1/clips/2", 3, 20.01);
+        assert!(matches!(l.tick(20.21, &states), LearnResult::Bound { .. }));
+        assert!(l.armed_cue().is_none(), "a bind always clears the arm");
+    }
+
+    #[test]
+    fn the_default_window_is_two_hundred_milliseconds() {
+        assert_eq!(OscLearn::new(MidiRecSettings::default()).window_ms(), 200);
     }
 }

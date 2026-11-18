@@ -150,7 +150,7 @@ impl MidiCapture {
 }
 
 /// Which MIDI input ports the operator has armed, by port name.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MidiConfig {
     /// Armed port names. Empty means nothing is captured, which is the safe
     /// default: opening a show must not start listening to a keyboard.
@@ -160,12 +160,131 @@ pub struct MidiConfig {
     ///
     /// Short on purpose: a long window lets the next key's OSC bind itself to the
     /// key that was just learned. 200 ms is comfortably longer than one round trip
-    /// to Resolume and far shorter than two notes played in succession.
+    /// to Resolume and far shorter than two notes in succession.
     #[serde(default = "default_learn_window_ms")]
     pub learn_window_ms: u64,
+    /// How much earlier than the note-on an OSC echo may have been received.
+    ///
+    /// The two streams are independent: a `connect` can be read a few milliseconds
+    /// before the MIDI press that caused it. Measured skew is ~20 ms, so 30 ms
+    /// leaves room without admitting the previous press's echo.
+    #[serde(default = "default_bind_pre_roll_ms")]
+    pub bind_pre_roll_ms: u64,
+    /// How far back before the press a clip state still counts as "before".
+    #[serde(default = "default_state_lookback_ms")]
+    pub state_lookback_ms: u64,
+    /// How long after the release a clip may still report that it stopped.
+    #[serde(default = "default_post_release_window_ms")]
+    pub post_release_window_ms: u64,
+    /// Slack around the release instant when reading states.
+    #[serde(default = "default_release_grace_ms")]
+    pub release_grace_ms: u64,
+    /// Distance from the end of the clip inside which a release is ambiguous:
+    /// the clip could have ended on its own rather than because the key came up.
+    #[serde(default = "default_end_of_clip_margin_ms")]
+    pub end_of_clip_margin_ms: u64,
+    /// Entries kept in the clip-state history.
+    #[serde(default = "default_state_ring_capacity")]
+    pub state_ring_capacity: u64,
+    /// How long a clip state stays useful, in seconds.
+    #[serde(default = "default_state_max_age_secs")]
+    pub state_max_age_secs: f64,
+    /// Identical classifications needed before a cue's mode is changed.
+    #[serde(default = "default_consistent_observations")]
+    pub consistent_observations: u32,
 }
 
 fn default_learn_window_ms() -> u64 { 200 }
+fn default_bind_pre_roll_ms() -> u64 { 30 }
+fn default_state_lookback_ms() -> u64 { 100 }
+fn default_post_release_window_ms() -> u64 { 300 }
+fn default_release_grace_ms() -> u64 { 30 }
+fn default_end_of_clip_margin_ms() -> u64 { 300 }
+fn default_state_ring_capacity() -> u64 { 2000 }
+fn default_state_max_age_secs() -> f64 { 30.0 }
+fn default_consistent_observations() -> u32 { 2 }
+
+/// Written out rather than derived: `#[serde(default)]` only applies while
+/// *deserialising*, so a derived `Default` would hand a fresh project zeroes and
+/// every window would be zero milliseconds wide.
+impl Default for MidiConfig {
+    fn default() -> Self {
+        MidiConfig {
+            ports: Vec::new(),
+            learn_window_ms: default_learn_window_ms(),
+            bind_pre_roll_ms: default_bind_pre_roll_ms(),
+            state_lookback_ms: default_state_lookback_ms(),
+            post_release_window_ms: default_post_release_window_ms(),
+            release_grace_ms: default_release_grace_ms(),
+            end_of_clip_margin_ms: default_end_of_clip_margin_ms(),
+            state_ring_capacity: default_state_ring_capacity(),
+            state_max_age_secs: default_state_max_age_secs(),
+            consistent_observations: default_consistent_observations(),
+        }
+    }
+}
+
+impl MidiConfig {
+    /// The thresholds as one value, for the pure showcore functions.
+    pub fn settings(&self) -> MidiRecSettings {
+        MidiRecSettings {
+            bind_window_ms: self.learn_window_ms,
+            bind_pre_roll_ms: self.bind_pre_roll_ms,
+            state_lookback_ms: self.state_lookback_ms,
+            post_release_window_ms: self.post_release_window_ms,
+            release_grace_ms: self.release_grace_ms,
+            end_of_clip_margin_ms: self.end_of_clip_margin_ms,
+            state_ring_capacity: self.state_ring_capacity,
+            state_max_age_secs: self.state_max_age_secs,
+            consistent_observations: self.consistent_observations,
+        }
+    }
+
+    /// Accept thresholds from the UI without letting them reach values that make
+    /// the classifier meaningless (a zero window classifies nothing).
+    pub fn clamp(&mut self) {
+        self.learn_window_ms = self.learn_window_ms.clamp(80, 600);
+        self.bind_pre_roll_ms = self.bind_pre_roll_ms.clamp(0, 200);
+        self.state_lookback_ms = self.state_lookback_ms.clamp(0, 1000);
+        self.post_release_window_ms = self.post_release_window_ms.clamp(50, 2000);
+        self.release_grace_ms = self.release_grace_ms.clamp(0, 200);
+        self.end_of_clip_margin_ms = self.end_of_clip_margin_ms.clamp(0, 5000);
+        self.state_ring_capacity = self.state_ring_capacity.clamp(64, 100_000);
+        self.state_max_age_secs = self.state_max_age_secs.clamp(2.0, 300.0);
+        self.consistent_observations = self.consistent_observations.clamp(1, 50);
+    }
+}
+
+/// The thresholds the learn and classification functions take, in milliseconds.
+///
+/// A plain copied value rather than a borrow of the project: the pure functions in
+/// `learn` and `midi_record` must not reach into the document, and a copy means a
+/// settings change mid-press cannot alter a decision already in flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MidiRecSettings {
+    pub bind_window_ms: u64,
+    pub bind_pre_roll_ms: u64,
+    pub state_lookback_ms: u64,
+    pub post_release_window_ms: u64,
+    pub release_grace_ms: u64,
+    pub end_of_clip_margin_ms: u64,
+    pub state_ring_capacity: u64,
+    pub state_max_age_secs: f64,
+    pub consistent_observations: u32,
+}
+
+impl Default for MidiRecSettings {
+    fn default() -> Self { MidiConfig::default().settings() }
+}
+
+impl MidiRecSettings {
+    pub fn bind_window_secs(&self) -> f64 { self.bind_window_ms as f64 / 1000.0 }
+    pub fn bind_pre_roll_secs(&self) -> f64 { self.bind_pre_roll_ms as f64 / 1000.0 }
+    pub fn state_lookback_secs(&self) -> f64 { self.state_lookback_ms as f64 / 1000.0 }
+    pub fn post_release_window_secs(&self) -> f64 { self.post_release_window_ms as f64 / 1000.0 }
+    pub fn release_grace_secs(&self) -> f64 { self.release_grace_ms as f64 / 1000.0 }
+    pub fn end_of_clip_margin_secs(&self) -> f64 { self.end_of_clip_margin_ms as f64 / 1000.0 }
+}
 
 #[cfg(test)]
 mod tests {
