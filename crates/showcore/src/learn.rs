@@ -107,6 +107,10 @@ pub struct OscLearn {
     settings: MidiRecSettings,
     armed: Option<Armed>,
     collecting: Option<Collecting>,
+    /// Addresses already spoken for by other cues. A press may not take an address
+    /// another cue already answers to, or two keys would fire one clip and the
+    /// second cue could never be triggered on its own.
+    taken: Vec<String>,
     /// Recent clip `connect 1` echoes, so one that arrived a few milliseconds
     /// before the MIDI press was read still counts. The two streams are
     /// independent and measured skew is ~20 ms.
@@ -115,7 +119,9 @@ pub struct OscLearn {
 
 impl OscLearn {
     pub fn new(settings: MidiRecSettings) -> Self {
-        OscLearn { settings, armed: None, collecting: None, recent_echoes: Vec::new() }
+        OscLearn {
+            settings, armed: None, collecting: None, recent_echoes: Vec::new(), taken: Vec::new(),
+        }
     }
 
     pub fn settings(&self) -> &MidiRecSettings { &self.settings }
@@ -127,6 +133,15 @@ impl OscLearn {
     /// the new value, so a settings change never re-times a message in flight.
     pub fn set_window_ms(&mut self, ms: u64) {
         self.settings.bind_window_ms = ms.clamp(80, 600);
+    }
+
+    /// Addresses other cues already use. Recomputed by the host before every arm,
+    /// so a cue that was unbound in the meantime frees its address again.
+    pub fn set_taken_addresses(&mut self, addresses: Vec<String>) {
+        self.taken = addresses.into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
     }
 
     pub fn arm(&mut self, cue_id: &str, key: Option<MidiControlKey>, kind: LearnKind) {
@@ -291,6 +306,10 @@ impl OscLearn {
         let Some(value) = clip_connect_argument(event) else { return };
         if value != 1 { return; }
         let address = event.address.trim().to_string();
+        // An address another cue already owns is not a candidate. Otherwise a
+        // second key pressed near the first would bind to the same clip and the
+        // two cues could not be played apart.
+        if self.taken.iter().any(|t| t == &address) { return; }
         let Some(c) = self.collecting.as_mut() else { return };
         // One address, one candidate: a retrigger echoes the same `connect` twice.
         if c.candidates.iter().any(|x| x.address == address) { return; }
@@ -628,6 +647,36 @@ mod tests {
         let states = states_with("/composition/layers/1/clips/2", 3, 20.01);
         assert!(matches!(l.tick(20.21, &states), LearnResult::Bound { .. }));
         assert!(l.armed_cue().is_none(), "a bind always clears the arm");
+    }
+
+    #[test]
+    fn an_address_another_cue_already_owns_is_not_a_candidate() {
+        let mut l = OscLearn::new(settings());
+        l.set_taken_addresses(vec![
+            "/composition/layers/1/clips/2/connect".to_string(),
+            "  ".to_string(),
+        ]);
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.01);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
+        let states = states_with("/composition/layers/1/clips/2", 3, 10.01);
+        assert_eq!(l.tick(10.21, &states), LearnResult::Idle,
+                   "a taken address must not be bound a second time");
+    }
+
+    #[test]
+    fn an_address_is_free_again_once_no_cue_claims_it() {
+        let mut l = OscLearn::new(settings());
+        l.set_taken_addresses(Vec::new());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.01);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
+        let states = states_with("/composition/layers/1/clips/2", 3, 10.01);
+        assert!(matches!(l.tick(10.21, &states), LearnResult::Bound { .. }));
     }
 
     #[test]

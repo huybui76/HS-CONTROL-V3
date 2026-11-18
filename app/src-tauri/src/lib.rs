@@ -466,6 +466,16 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                     } else {
                                         showcore::learn::LearnKind::Note
                                     };
+                                    // Every address another cue already answers to is
+                                    // off limits for this press, so two keys can never
+                                    // end up firing one clip.
+                                    let taken: Vec<String> = g.project.cues.values()
+                                        .filter(|c| c.id != id)
+                                        .map(|c| c.osc_address.trim().to_string())
+                                        .filter(|a| !a.is_empty())
+                                        .collect();
+                                    g.learn.set_taken_addresses(taken);
+                                    g.last_bind_reject = None;
                                     g.learn.arm(&id, Some(key.clone()), kind);
                                 }
                             }
