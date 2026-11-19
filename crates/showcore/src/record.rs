@@ -104,6 +104,17 @@ impl MidiRecorder {
 
     pub fn default_frames(&self) -> u64 { self.default_frames }
 
+    /// Forget every control currently held.
+    ///
+    /// A fader has no release: the recorder decides a fader has ended only after
+    /// it has been silent for a second. That state is meaningless across a song
+    /// change — the take it belonged to is over — and keeping it made the first
+    /// move in the next song arrive as a *sample* of a block that does not exist
+    /// there, so it recorded nothing at all.
+    pub fn reset(&mut self) {
+        self.open.clear();
+    }
+
     /// The controls currently held down, for the MIDI tab's live readout.
     pub fn open_count(&self) -> usize { self.open.len() }
 
@@ -146,6 +157,14 @@ impl MidiRecorder {
                 }
             }
             MidiControlKind::ControlChange | MidiControlKind::PitchBend => {
+                // A fader that has been quiet for longer than the default block is
+                // a *new* stroke: it starts its own block, so moving the same fader
+                // twice leaves two blocks rather than stretching one across the
+                // whole take. `tick` normally closes it first; this covers the case
+                // where the next event arrives before the next tick.
+                let restarted = self.open.get(&key)
+                    .is_some_and(|rec| frame >= rec.last_sample + self.default_frames);
+                if restarted { self.open.remove(&key); }
                 match self.open.get_mut(&key) {
                     Some(rec) => {
                         // Only report a sample once the window has elapsed, so a
@@ -269,6 +288,46 @@ mod tests {
             port: port.into(), channel: 1, kind: MidiControlKind::ControlChange,
             number: num, value, on: true, at_secs: at,
         }
+    }
+
+    #[test]
+    fn a_reset_forgets_controls_held_across_a_song_change() {
+        // A fader has no release: it stays open until it has been silent for a
+        // second. Across a song change that state is meaningless, and leaving it
+        // made the next song's first move arrive as a sample of a block that does
+        // not exist, so nothing was recorded.
+        let mut r = MidiRecorder::new();
+        r.set_default_frames(30);
+        r.feed(&cc("K", 40, 100, 0.0), 0);
+        assert_eq!(r.open_count(), 1);
+        r.reset();
+        assert_eq!(r.open_count(), 0, "the new take starts clean");
+        let out = r.feed(&cc("K", 40, 90, 0.0), 0);
+        assert_eq!(out.gestures[0].phase, GesturePhase::Press,
+                   "the first move is a new block, not a sample of a stale one");
+    }
+
+    #[test]
+    fn a_fader_moved_again_after_a_pause_starts_a_second_block() {
+        let mut r = MidiRecorder::new();
+        r.set_default_frames(30);
+        r.feed(&cc("K", 40, 100, 0.0), 0);
+        // Long enough to be a new stroke, without a tick in between.
+        let out = r.feed(&cc("K", 40, 20, 1.0), 60);
+        assert_eq!(out.gestures.len(), 1);
+        assert_eq!(out.gestures[0].phase, GesturePhase::Press);
+        assert_eq!(out.gestures[0].start_frame, 60);
+    }
+
+    #[test]
+    fn a_fader_still_moving_keeps_one_block() {
+        let mut r = MidiRecorder::new();
+        r.set_default_frames(30);
+        r.feed(&cc("K", 40, 100, 0.0), 0);
+        // Sampling is rate-limited to one point per CC_WINDOW_FRAMES.
+        let out = r.feed(&cc("K", 40, 90, 1.0), CC_WINDOW_FRAMES);
+        assert_eq!(out.gestures[0].phase, GesturePhase::Sample,
+                   "a dense stream is one block with an envelope");
     }
 
     #[test]

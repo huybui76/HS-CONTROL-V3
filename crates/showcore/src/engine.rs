@@ -838,6 +838,13 @@ impl PlaybackEngine {
     pub fn midi_in_log(&self) -> &[crate::midi_in::MidiInEvent] { &self.midi_in_log }
 
     pub fn set_midi_recording(&mut self, on: bool) { self.midi_recording = on; }
+
+    /// Start a take from a clean slate.
+    ///
+    /// A control left "open" by the previous take — a fader, which has no release
+    /// — would otherwise make the first move of the new take arrive as a sample of
+    /// a block that does not exist, and record nothing.
+    pub fn reset_midi_recorder(&mut self) { self.recorder.reset(); }
     pub fn midi_recording(&self) -> bool { self.midi_recording }
     pub fn recorder(&self) -> &crate::record::MidiRecorder { &self.recorder }
 
