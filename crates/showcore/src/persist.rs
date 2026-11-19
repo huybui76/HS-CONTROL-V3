@@ -187,6 +187,7 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
     // reference lanes while the model would only gain one when +V ran, which was
     // how the default lanes disappeared. Normalise on every load.
     project.ensure_default_lanes();
+    project.normalise_record_lane_names();
     project.migrate_midi_captures();
     project.validate()?;
     Ok(Loaded { project, migrated_from })

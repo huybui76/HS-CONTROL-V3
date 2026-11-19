@@ -259,6 +259,24 @@ impl Project {
     /// Loaded documents can be missing lanes (they were written while
     /// `add_folder` forgot them). The timeline's fallback would draw lanes the
     /// model does not have, so normalise on load rather than let the two disagree.
+    /// Strip the control name older builds wrote into a record lane's header.
+    ///
+    /// A lane header is its row id ("R3"); the control belongs to the cue. Shows
+    /// saved by an earlier build carry "R3 E0", which reads as noise next to the
+    /// block that already names the key.
+    pub fn normalise_record_lane_names(&mut self) -> bool {
+        let mut changed = false;
+        for f in &mut self.folders {
+            for t in &mut f.tracks {
+                if t.kind == crate::model::TrackKind::Record && t.name.trim() != t.id.to_uppercase() {
+                    let want = t.id.to_uppercase();
+                    if t.name != want { t.name = want; changed = true; }
+                }
+            }
+        }
+        changed
+    }
+
     pub fn ensure_default_lanes(&mut self) -> bool {
         let template = Folder::new("_", "_").with_default_tracks().tracks;
         let mut changed = false;
@@ -631,13 +649,25 @@ impl Project {
                 .add_lane(crate::model::TrackKind::Record)
                 .map_err(ProjectError::Invalid)?,
         };
-        if let Some(f) = self.folders.iter_mut().find(|f| f.id == song) {
-            if let Some(t) = f.tracks.iter_mut().find(|t| t.id == track) {
-                t.name = format!("{} {}", track.to_uppercase(), key.short());
-            }
-        }
+        // The lane header is the row id alone ("R3"). The control that owns the
+        // row is named on its cue and drawn inside the blocks, so repeating it in
+        // the header only made the header longer than the row is wide.
+        let _ = key;
         self.revision += 1;
         Ok(track)
+    }
+
+    /// The cue that already answers to `address`, whatever created it.
+    ///
+    /// When Resolume reports a clip being connected and that clip was already
+    /// taught to a key, the block that lands on the timeline belongs to *that*
+    /// cue: the operator pressed a clip, not a key, but it is the same clip and
+    /// the same take. Creating a second cue for it would split one clip's history
+    /// across two rows and leave the key's lane empty.
+    pub fn cue_for_address(&self, address: &str) -> Option<&crate::model::Cue> {
+        let address = address.trim();
+        if address.is_empty() { return None; }
+        self.cues.values().find(|c| c.osc_address.trim() == address)
     }
 
     /// The cue recorded for one control in one song, if any.
@@ -711,9 +741,12 @@ impl Project {
         }) {
             return Some(c.id.clone());
         }
-        let label = name.filter(|n| !n.trim().is_empty())
-            .map(|n| n.trim().to_string())
-            .unwrap_or_else(|| name_from_address(address));
+        // The name is the clip's position in Resolume's own vocabulary. A clip
+        // name from the .avc file is metadata for the Inspector, not the label on
+        // the cue list: two clips can share a file name, and a lane full of film
+        // titles is unreadable on stage.
+        let _ = name;
+        let label = name_from_address(address);
         let mut n = self.cues.len() + 1;
         let id = loop {
             let candidate = format!("osc-cue-{n}");
@@ -1270,16 +1303,34 @@ fn milli_of(v: u8) -> u16 {
 }
 
 
+/// The operator-facing position of a clip address: `Layer 1 · Column 4 · Clip 4`.
+///
+/// This is the name a MIDI- or OSC-created cue gets, and the one the Inspector
+/// shows under "TÊN (TỪ MAPPING RESOLUME)". The three numbers are the same number
+/// twice by construction — Resolume addresses clips by column, and a clip sits in
+/// exactly one column — so the repetition is information, not a bug: it is the
+/// vocabulary the operator sees in Resolume itself.
+///
+/// Returns `None` for anything that is not a clip address, so the caller can fall
+/// back to the raw path rather than inventing a position.
+pub fn clip_position_label(address: &str) -> Option<String> {
+    let parts: Vec<&str> = address.trim().split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 5 || parts[0] != "composition" || parts[1] != "layers" || parts[3] != "clips" {
+        return None;
+    }
+    let layer: u32 = parts[2].parse().ok()?;
+    let column: u32 = parts[4].parse().ok()?;
+    Some(format!("Layer {layer} · Column {column} · Clip {column}"))
+}
+
 /// A readable name for a Resolume address, used when the `.avc` table has none.
 ///
 /// `/composition/layers/1/clips/2/connect` → `Layer 1 · Clip 2`; a column address
 /// becomes `Column 3`. Anything unrecognised keeps its last two meaningful parts
 /// rather than showing the operator a raw path.
 fn name_from_address(address: &str) -> String {
+    if let Some(label) = clip_position_label(address) { return label; }
     let parts: Vec<&str> = address.trim().split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() >= 5 && parts[1] == "layers" && parts[3] == "clips" {
-        return format!("Layer {} · Clip {}", parts[2], parts[4]);
-    }
     let cols = parts.iter().position(|p| *p == "columns");
     if let Some(i) = cols {
         if let Some(n) = parts.get(i + 1) {
@@ -2530,6 +2581,67 @@ mod song_identity_tests {
         let track = p.folders[0].tracks.iter().find(|t| t.id == lane.track).unwrap();
         assert_eq!(track.kind, crate::model::TrackKind::Record);
         assert!(track.name.contains("C4"), "header names the control: {}", track.name);
+    }
+
+    #[test]
+    fn a_clip_address_reads_as_its_position() {
+        // The operator's label, and the name a MIDI/OSC cue is given.
+        assert_eq!(
+            clip_position_label("/composition/layers/1/clips/4/connect").as_deref(),
+            Some("Layer 1 · Column 4 · Clip 4"));
+        assert_eq!(
+            clip_position_label("/composition/layers/12/clips/3/connected").as_deref(),
+            Some("Layer 12 · Column 3 · Clip 3"));
+        // Anything that is not a clip address has no position, so the caller can
+        // fall back instead of inventing one.
+        assert_eq!(clip_position_label("/composition/columns/2/connect"), None);
+        assert_eq!(clip_position_label("/composition/layers/1/video/opacity"), None);
+        assert_eq!(clip_position_label("/composition/layers/x/clips/1/connect"), None);
+    }
+
+    #[test]
+    fn an_inbound_connect_cue_is_named_by_position_not_by_the_avc_file() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let id = p.cue_for_inbound_connect(
+            &song, "/composition/layers/2/clips/5/connect", Some("3D sóng")).unwrap();
+        assert_eq!(p.cues[&id].name, "Layer 2 · Column 5 · Clip 5");
+    }
+
+    #[test]
+    fn a_record_lane_header_is_its_row_id() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let key = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 16);
+        let row = p.midi_row_for(&song, &key).unwrap();
+        let t = p.folders[0].tracks.iter().find(|t| t.id == row).unwrap();
+        assert_eq!(t.name, row.to_uppercase(), "the header is R3, not R3 E0");
+        assert!(!t.name.contains(' '), "no control name in the header");
+    }
+
+    #[test]
+    fn an_old_lane_header_with_a_note_name_is_normalised_on_load() {
+        let mut p = Project::new("t");
+        let i = p.folders[0].tracks.iter().position(|t| t.kind == crate::model::TrackKind::Record).unwrap();
+        p.folders[0].tracks[i].name = "R1 E0".into();
+        assert!(p.normalise_record_lane_names());
+        assert_eq!(p.folders[0].tracks[i].name, "R1");
+        assert!(!p.normalise_record_lane_names(), "a second pass changes nothing");
+    }
+
+    #[test]
+    fn a_clip_already_bound_to_a_key_is_found_by_its_address() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let mut cue = crate::model::Cue::new("k1", "MIDI E0 (16) · ch1");
+        cue.folder_id = Some(song);
+        cue.osc_address = "/composition/layers/1/clips/2/connect".into();
+        p.cues.insert("k1".into(), cue);
+        assert_eq!(p.cue_for_address("/composition/layers/1/clips/2/connect").map(|c| c.id.as_str()),
+                   Some("k1"));
+        assert!(p.cue_for_address("/composition/layers/1/clips/9/connect").is_none());
+        assert!(p.cue_for_address("").is_none(), "an empty address matches nothing");
     }
 
     #[test]

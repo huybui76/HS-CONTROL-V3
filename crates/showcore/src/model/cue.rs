@@ -267,6 +267,26 @@ impl Cue {
         }
     }
 
+    /// Rename a recorded cue after the clip it targets.
+    ///
+    /// A key's cue is born before its address is known, so it is born named after
+    /// the control ("MIDI E0 (16) · ch1"). Once the address is learned the cue is
+    /// about a clip, and the operator reads clips by position — the same label the
+    /// Inspector shows under "TÊN (TỪ MAPPING RESOLUME)". A name the operator typed
+    /// by hand is never replaced, so this only renames when the current name is
+    /// still the one the recorder generated.
+    pub fn rename_after_clip(&mut self, address: &str) -> bool {
+        let generated = self.midi_key.as_ref()
+            .map(|k| k.cue_name())
+            .map(|n| n == self.name)
+            .unwrap_or(false);
+        if !generated { return false; }
+        let Some(label) = crate::model::project::clip_position_label(address) else { return false; };
+        if self.name == label { return false; }
+        self.name = label;
+        true
+    }
+
     /// True when this cue belongs to the performance layer: recorded from MIDI, or
     /// conjured by inbound OSC. Both are data the operator did not type, so undo
     /// must neither delete nor duplicate them.
@@ -292,6 +312,7 @@ impl Cue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::midi_capture::MidiControlKind;
 
     #[test]
     fn defaults_match_reference() {
@@ -317,6 +338,32 @@ mod tests {
         assert_eq!(serde_json::to_string(&CueMode::Hold).unwrap(), "\"hold\"");
         let m: CueMode = serde_json::from_str("\"hold\"").unwrap();
         assert_eq!(m, CueMode::Hold);
+    }
+
+    #[test]
+    fn a_recorded_cue_takes_the_clip_position_once_it_is_bound() {
+        let mut c = Cue::new("c1", "MIDI E0 (16) · ch1");
+        c.midi_key = Some(MidiControlKey::new("K", 1, MidiControlKind::Note, 16));
+        assert!(c.rename_after_clip("/composition/layers/1/clips/4/connect"));
+        assert_eq!(c.name, "Layer 1 · Column 4 · Clip 4");
+        assert!(!c.rename_after_clip("/composition/layers/1/clips/4/connect"),
+                "an unchanged name is not a change");
+    }
+
+    #[test]
+    fn a_name_the_operator_typed_survives_binding() {
+        let mut c = Cue::new("c1", "Opening — hero shot");
+        c.midi_key = Some(MidiControlKey::new("K", 1, MidiControlKind::Note, 16));
+        assert!(!c.rename_after_clip("/composition/layers/1/clips/4/connect"));
+        assert_eq!(c.name, "Opening — hero shot");
+    }
+
+    #[test]
+    fn a_non_clip_address_never_renames_a_cue() {
+        let mut c = Cue::new("c1", "MIDI E0 (16) · ch1");
+        c.midi_key = Some(MidiControlKey::new("K", 1, MidiControlKind::Note, 16));
+        assert!(!c.rename_after_clip("/composition/layers/1/video/opacity"));
+        assert_eq!(c.name, "MIDI E0 (16) · ch1");
     }
 
     #[test]

@@ -299,6 +299,9 @@ fn apply_learn_result(g: &mut Inner, result: showcore::learn::LearnResult) -> bo
                 cue.osc_address = address.clone();
                 cue.default_args = args;
                 cue.bind_confidence = Some(confidence.as_str().to_string());
+                // The cue is about a clip now, so it is named after that clip's
+                // position. A name the operator typed is left alone.
+                cue.rename_after_clip(&address);
             }
             // Clip name and length come from Resolume's own composition file, which
             // is where the reference gets its "6.999 s".
@@ -428,14 +431,33 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                             // would leave the operator with a duplicate the moment
                             // the bind lands.
                             if g.learn.armed_cue().is_some() { continue; }
-                            if let Some(v) = connect_arg_one(ev) {
-                                let _ = v;
-                                let name = showcore::resolume_map::clip_for_address(
-                                        &g.resolume_map(false).clips, ev.address.trim())
-                                    .map(|c| c.name.clone());
+                            if let Some(_) = connect_arg_one(ev) {
+                                let address = ev.address.trim().to_string();
+                                // A clip already taught to a key belongs to that
+                                // cue. Pressing it in Resolume is a take of the
+                                // same cue, so it records a block on the key's row
+                                // instead of splitting it into a second cue.
+                                let owned = g.project.cue_for_address(&address)
+                                    .filter(|c| c.midi_key.is_some())
+                                    .map(|c| c.id.clone());
+                                if let Some(cue_id) = owned {
+                                    if g.engine.midi_recording() {
+                                        let frame = g.engine.playhead(&g.project.active_folder_id);
+                                        if showcore::midi_record::record_connect_block(
+                                            &mut g.project, &cue_id, frame).is_ok()
+                                        {
+                                            touched = true;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                // The cue's name is its position, which is the
+                                // vocabulary the operator reads in Resolume; the
+                                // .avc clip name stays available for the Inspector.
+                                let name = showcore::model::project::clip_position_label(&address);
                                 let song = g.project.active_folder_id.clone();
                                 if let Some(id) = g.project.cue_for_inbound_connect(
-                                    &song, ev.address.trim(), name.as_deref()) {
+                                    &song, &address, name.as_deref()) {
                                     // Fill in the clip length the first time only.
                                     let map = g.resolume_map(false);
                                     let nominal = g.project.rate.nominal().max(1) as f64;

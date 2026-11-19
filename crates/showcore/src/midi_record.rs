@@ -205,6 +205,31 @@ pub fn apply(project: &mut Project, song: &str, g: &Gesture) -> Result<Option<St
     }
 }
 
+/// Record one block on an **already existing** cue, from an inbound `connect`.
+///
+/// Resolume reports the clip it started the moment the operator clicks it in
+/// Resolume itself, with no MIDI involved. If that clip is already taught to a key,
+/// the block belongs to that key's cue and its lane: same take, same row, and the
+/// block inherits the cue's mode and address. `Trigger` cuts the previous block at
+/// the new start, exactly as a key press does, so a row never holds two overlapping
+/// blocks of one cue.
+///
+/// Returns the id of the block it created.
+pub fn record_connect_block(
+    project: &mut Project,
+    cue_id: &str,
+    start_frame: u64,
+) -> Result<String, ProjectError> {
+    let default_frames = project.rate.nominal().max(1) as u64;
+    let mode = project.cues.get(cue_id).map(|c| c.default_mode).unwrap_or_default();
+    if mode != CueMode::Hold {
+        trim_at(project, cue_id, start_frame);
+    }
+    let id = new_instance(project, cue_id, start_frame, default_frames)?;
+    project.revision += 1;
+    Ok(id)
+}
+
 /// Find the cue for a control, creating it — and its row — the first time.
 fn ensure_cue(
     project: &mut Project,
@@ -596,6 +621,49 @@ mod mode_tests {
     fn gesture_of(k: &MidiControlKey, phase: GesturePhase, start: u64, dur: u64) -> Gesture {
         Gesture { key: k.clone(), channel: 1, kind: k.kind, phase, start_frame: start,
                   duration_frames: dur, value_start: 100, value_end: if phase == GesturePhase::Release { 0 } else { 100 } }
+    }
+
+    #[test]
+    fn a_clip_pressed_in_resolume_records_on_the_key_that_already_owns_it() {
+        // Resolume reports the clip the operator clicked, with no MIDI involved.
+        // The clip is taught to a key, so the block belongs on that key's row.
+        let mut p = project_with_cue("k1");
+        let song = p.active_folder_id.clone();
+        p.cues.get_mut("k1").unwrap().midi_key =
+            Some(MidiControlKey::new("K", 1, MidiControlKind::Note, 16));
+        p.cues.get_mut("k1").unwrap().osc_address =
+            "/composition/layers/1/clips/2/connect".into();
+        let row = p.midi_row_for(&song, &p.cues["k1"].midi_key.clone().unwrap()).unwrap();
+
+        let before = p.cues.len();
+        let id = record_connect_block(&mut p, "k1", 300).unwrap();
+        assert_eq!(p.cues.len(), before, "no second cue is created for one clip");
+        let inst = &p.instances[&id];
+        assert_eq!(inst.cue_id, "k1");
+        assert_eq!(inst.track, row, "the block lands on the key's R lane");
+        assert!(inst.recorded);
+    }
+
+    #[test]
+    fn a_connect_block_cuts_the_previous_one_at_its_start() {
+        // A Trigger row never holds two overlapping blocks: clicking the clip
+        // again ends the block it lands inside, exactly like a key press.
+        let mut p = project_with_cue("c1");
+        p.cues.get_mut("c1").unwrap().default_mode = CueMode::Trigger;
+        let first = record_connect_block(&mut p, "c1", 0).unwrap();
+        let second = record_connect_block(&mut p, "c1", 10).unwrap();
+        assert_eq!(p.instances[&first].duration_frames, 10);
+        assert_eq!(p.instances[&second].duration_frames, 30);
+    }
+
+    #[test]
+    fn a_piano_connect_block_does_not_cut_the_previous_one() {
+        let mut p = project_with_cue("c1");
+        p.cues.get_mut("c1").unwrap().default_mode = CueMode::Hold;
+        let first = record_connect_block(&mut p, "c1", 0).unwrap();
+        let second = record_connect_block(&mut p, "c1", 10).unwrap();
+        assert_eq!(p.instances[&first].duration_frames, 30, "Piano blocks may overlap");
+        assert_eq!(p.instances[&second].duration_frames, 30);
     }
 
     #[test]
