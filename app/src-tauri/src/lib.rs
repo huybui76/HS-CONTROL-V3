@@ -117,6 +117,8 @@ pub struct Inner {
     pub learn_epoch: std::time::Instant,
     /// Resolume's composition map, re-read at most every few seconds.
     pub resolume: Option<(std::time::Instant, showcore::resolume_map::CompositionMap)>,
+    /// What keys Resolume already has mapped, read from its own shortcut files.
+    pub shortcuts: Option<(std::time::Instant, showcore::resolume_shortcuts::ShortcutMap)>,
     /// What Resolume last said each clip was doing. Written on the tick thread as
     /// inbound OSC is drained, read by the learn machine and the press classifier.
     pub clip_states: showcore::clip_state::ClipStateTable,
@@ -162,6 +164,25 @@ impl Inner {
             self.resolume = Some((std::time::Instant::now(), showcore::resolume_map::load(None)));
         }
         self.resolume.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+    }
+
+    /// Resolume's MIDI assignments, re-read at most every few seconds.
+    ///
+    /// The file changes when the operator edits Resolume, which is rare but does
+    /// happen while the show app is open, so it is cached like the composition map
+    /// rather than read on every message.
+    fn shortcut_map(&mut self, force: bool) -> showcore::resolume_shortcuts::ShortcutMap {
+        let stale = match &self.shortcuts {
+            Some((at, _)) => force || at.elapsed() > std::time::Duration::from_secs(2),
+            None => true,
+        };
+        if stale {
+            self.shortcuts = Some((
+                std::time::Instant::now(),
+                showcore::resolume_shortcuts::load(None),
+            ));
+        }
+        self.shortcuts.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
     }
 
     /// Publish a document mutation that happened outside `edit()`.
@@ -431,6 +452,27 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                             // would leave the operator with a duplicate the moment
                             // the bind lands.
                             if g.learn.armed_cue().is_some() { continue; }
+                            // A command the operator pressed — clearing a layer,
+                            // disconnecting everything — is a stage action worth a
+                            // cue even though it is not a clip.
+                            if showcore::model::project::is_command_address(ev.address.trim()) {
+                                let song = g.project.active_folder_id.clone();
+                                let address = ev.address.trim().to_string();
+                                let name = showcore::model::project::command_address_label(&address);
+                                let existing = g.project.cue_for_address_in(&song, &address)
+                                    .is_some();
+                                if let Some(id) = g.project.cue_for_inbound_connect(
+                                    &song, &address, name.as_deref())
+                                {
+                                    if g.engine.midi_recording() {
+                                        let frame = g.engine.playhead(&song);
+                                        let _ = showcore::midi_record::record_connect_block(
+                                            &mut g.project, &id, frame);
+                                    }
+                                    let _ = existing;
+                                    touched = true;
+                                }
+                            }
                             if let Some(_) = connect_arg_one(ev) {
                                 let address = ev.address.trim().to_string();
                                 let song = g.project.active_folder_id.clone();
@@ -470,6 +512,28 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                                 Some((clip.duration_secs * nominal).round() as u64);
                                             cue.length_source = showcore::model::LengthSource::Resolume;
                                         }
+                                    }
+                                    // The first click that creates the cue is also a
+                                    // take: without this the operator had to press the
+                                    // clip a second time before anything appeared on the
+                                    // timeline, which read as "recording does not work".
+                                    // Resolume already knows which key drives this
+                                    // clip; the operator mapped it there long before
+                                    // opening this app. Reading its shortcut file means
+                                    // the cue shows the key without anyone pressing it.
+                                    let shortcut_key = g.shortcut_map(false)
+                                        .unique_key_for(&address).cloned();
+                                    if let Some(key) = shortcut_key {
+                                        if let Some(cue) = g.project.cues.get_mut(&id) {
+                                            if cue.midi_key.is_none() {
+                                                cue.midi_key = Some(key);
+                                            }
+                                        }
+                                    }
+                                    if g.engine.midi_recording() {
+                                        let frame = g.engine.playhead(&song);
+                                        let _ = showcore::midi_record::record_connect_block(
+                                            &mut g.project, &id, frame);
                                     }
                                     touched = true;
                                 }
@@ -1721,6 +1785,10 @@ fn add_folder(st: State<AppState>) -> Result<String, String> {
     // The previous song's decoders must not survive into the new song, even when
     // the transport was already stopped (they would still be in the scheduler).
     g.reset_timeline_audio();
+    // Neither may the recorder's idea of which controls are held: a fader from the
+    // previous song would otherwise consume this song's first move.
+    g.engine.reset_midi_recorder();
+    g.open_presses.clear();
     g.drop_timeline_voices_for(&previous);
     let n = g.project.folders.len() + 1;
     let mut created = String::new();
@@ -3683,6 +3751,9 @@ fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
         // "One second" is the project's rate, never a literal 30 frames.
         let one_second = g.project.rate.nominal().max(1) as u64;
         g.engine.set_midi_default_frames(one_second);
+        // A take starts clean: a fader still "open" from the previous take would
+        // swallow the first move of this one.
+        g.engine.reset_midi_recorder();
         g.engine.set_midi_recording(true);
         return Ok(());
     }
@@ -3857,7 +3928,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new() }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new() }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {
