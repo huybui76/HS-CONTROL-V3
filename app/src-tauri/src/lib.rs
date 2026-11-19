@@ -477,6 +477,19 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                             // click the clip. A cue that is already mapped is left
                             // alone, which is what stops a re-press from remapping.
                             let key = ev.key();
+                            // Recording runs before the arm, because on the very
+                            // first press of a key the cue does not exist yet: the
+                            // recorder is what creates it, and arming first found
+                            // nothing to arm and quietly learned nothing.
+                            let mut created: Vec<String> = Vec::new();
+                            if g.engine.midi_recording() {
+                                for gs in g.engine.record_midi_event(ev, frame) {
+                                    if let Ok(id) = showcore::midi_record::apply(&mut g.project, &song, &gs) {
+                                        touched = true;
+                                        if let Some(id) = id { created.push(id); }
+                                    }
+                                }
+                            }
                             if ev.on {
                                 let unbound = g.project.cue_needing_learn(&song, &key)
                                     .map(|c| c.id.clone());
@@ -508,16 +521,6 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                 at_secs,
                             }, &states);
                             if g.engine.midi_recording() {
-                                let mut created: Vec<String> = Vec::new();
-                                for gs in g.engine.record_midi_event(ev, frame) {
-                                    match showcore::midi_record::apply(&mut g.project, &song, &gs) {
-                                        Ok(id) => {
-                                            touched = true;
-                                            if let Some(id) = id { created.push(id); }
-                                        }
-                                        Err(_) => {}
-                                    }
-                                }
                                 // Remember which cue this press belongs to, so its
                                 // release can be classified and, if the mode changes,
                                 // only that press's blocks are resized.

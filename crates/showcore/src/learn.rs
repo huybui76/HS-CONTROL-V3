@@ -164,11 +164,17 @@ impl OscLearn {
     /// Feed one input. Returns what the host should do, if anything.
     pub fn feed(&mut self, input: LearnInput<'_>, states: &ClipStateTable) -> LearnResult {
         match input {
-            LearnInput::Midi { note_on: _, kind, key, value, at_secs } => {
+            LearnInput::Midi { note_on, kind, key, value, at_secs } => {
                 let Some(armed) = self.armed.clone() else { return LearnResult::Idle };
-                // Any event from a control that is not the armed one closes the
+                // A release is not a new gesture. The operator presses a key and
+                // lets go well inside the collection window — a 100 ms tap is
+                // normal — so treating the note-off as "another control arrived"
+                // disarmed the window before it could close, which is why a press
+                // never learned anything.
+                if !note_on { return LearnResult::Idle; }
+                // Any *press* of a control that is not the armed one closes the
                 // window: this is the rule that stops the next key's address being
-                // bound to the key that was just learned. A second event from the
+                // bound to the key that was just learned. A second press of the
                 // armed control does not extend it either.
                 match &armed.key {
                     Some(own) if own == key => {
@@ -677,6 +683,24 @@ mod tests {
         l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
         let states = states_with("/composition/layers/1/clips/2", 3, 10.01);
         assert!(matches!(l.tick(10.21, &states), LearnResult::Bound { .. }));
+    }
+
+    #[test]
+    fn the_release_of_the_key_does_not_cancel_its_own_window() {
+        // A 100 ms tap is normal, and its note-off lands well inside the 200 ms
+        // window. Treating it as a foreign event disarmed the window before it
+        // could close, so a press learned nothing.
+        let mut l = OscLearn::new(settings());
+        let k = key(60);
+        l.arm("c1", Some(k.clone()), LearnKind::Note);
+        press(&mut l, &k, 10.0);
+        l.feed(LearnInput::Midi { note_on: false, kind: MidiControlKind::Note, key: &k,
+            value: 0, at_secs: 10.1 }, &ClipStateTable::default());
+        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.11);
+        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.11 }, &ClipStateTable::default());
+        let states = states_with("/composition/layers/1/clips/2", 3, 10.11);
+        assert!(matches!(l.tick(10.21, &states), LearnResult::Bound { .. }),
+                "the tap's release must not cancel the bind");
     }
 
     #[test]
