@@ -433,16 +433,17 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                             if g.learn.armed_cue().is_some() { continue; }
                             if let Some(_) = connect_arg_one(ev) {
                                 let address = ev.address.trim().to_string();
-                                // A clip already taught to a key belongs to that
-                                // cue. Pressing it in Resolume is a take of the
-                                // same cue, so it records a block on the key's row
-                                // instead of splitting it into a second cue.
-                                let owned = g.project.cue_for_address(&address)
-                                    .filter(|c| c.midi_key.is_some())
+                                let song = g.project.active_folder_id.clone();
+                                // A clip a cue in this song already answers to
+                                // belongs to that cue, whatever created it. Pressing
+                                // it in Resolume is a take of the same clip, so it
+                                // records a block on that cue's row instead of
+                                // splitting one clip across two cues.
+                                let owned = g.project.cue_for_address_in(&song, &address)
                                     .map(|c| c.id.clone());
                                 if let Some(cue_id) = owned {
                                     if g.engine.midi_recording() {
-                                        let frame = g.engine.playhead(&g.project.active_folder_id);
+                                        let frame = g.engine.playhead(&song);
                                         if showcore::midi_record::record_connect_block(
                                             &mut g.project, &cue_id, frame).is_ok()
                                         {
@@ -455,7 +456,6 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                 // vocabulary the operator reads in Resolume; the
                                 // .avc clip name stays available for the Inspector.
                                 let name = showcore::model::project::clip_position_label(&address);
-                                let song = g.project.active_folder_id.clone();
                                 if let Some(id) = g.project.cue_for_inbound_connect(
                                     &song, &address, name.as_deref()) {
                                     // Fill in the clip length the first time only.
@@ -513,6 +513,37 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                 }
                             }
                             if ev.on {
+                                // One key drives one clip for the whole show, so a key
+                                // already bound in another song inherits that binding
+                                // instead of being taught again. Without this the
+                                // second song's cue stayed unbound: its window
+                                // collected an address that `taken` refused because
+                                // the first song's cue already owned it.
+                                let inherited = g.project.cue_for_key_anywhere(&key)
+                                    .filter(|c| c.folder_id.as_deref() != Some(song.as_str()))
+                                    .map(|c| c.osc_address.trim().to_string());
+                                if let Some(address) = inherited {
+                                    let mine = g.project.cue_needing_learn(&song, &key)
+                                        .map(|c| c.id.clone());
+                                    if let Some(id) = mine {
+                                        let source = g.project.cue_for_address(&address).cloned();
+                                        if let Some(cue) = g.project.cues.get_mut(&id) {
+                                            cue.osc_address = address.clone();
+                                            cue.bind_confidence = Some("state".into());
+                                            cue.rename_after_clip(&address);
+                                            if let Some(src) = source {
+                                                cue.default_args = src.default_args.clone();
+                                                if cue.clip_name.is_none() { cue.clip_name = src.clip_name.clone(); }
+                                                if cue.video_length_frames.is_none() {
+                                                    cue.video_length_frames = src.video_length_frames;
+                                                    cue.length_source = src.length_source;
+                                                }
+                                            }
+                                        }
+                                        g.project.revision += 1;
+                                        touched = true;
+                                    }
+                                }
                                 let unbound = g.project.cue_needing_learn(&song, &key)
                                     .map(|c| c.id.clone());
                                 if let Some(id) = unbound {
@@ -521,9 +552,11 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                     } else {
                                         showcore::learn::LearnKind::Note
                                     };
-                                    // Every address another cue already answers to is
-                                    // off limits for this press, so two keys can never
-                                    // end up firing one clip.
+                                    // One clip belongs to one key for the whole show,
+                                    // so an address another cue answers to is off
+                                    // limits. A cue in another song that already owns
+                                    // this control is the same key: its binding is
+                                    // reused rather than taught again.
                                     let taken: Vec<String> = g.project.cues.values()
                                         .filter(|c| c.id != id)
                                         .map(|c| c.osc_address.trim().to_string())

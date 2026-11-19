@@ -621,6 +621,40 @@ impl Project {
     /// an `R2` below an empty row; later controls get fresh rows in creation order.
     /// The row's header is renamed after the control so the timeline says which key
     /// a block belongs to.
+    /// The record row a cue that has no control should use.
+    ///
+    /// A cue created from an inbound `connect` has no key, so it cannot use
+    /// `midi_row_for`: that function is about controls. It still records blocks,
+    /// and those blocks belong on a record lane, so this claims a free one (or
+    /// appends a new row) exactly the way a keyed cue does.
+    pub fn record_row_for(
+        &mut self,
+        song: &str,
+        key: Option<&crate::model::midi_capture::MidiControlKey>,
+    ) -> Result<String, ProjectError> {
+        if let Some(key) = key { return self.midi_row_for(song, key); }
+        let owned: Vec<String> = self.cues.values()
+            .filter(|c| c.folder_id.as_deref() == Some(song))
+            .filter_map(|c| c.midi_track.clone())
+            .collect();
+        let free = self.folders.iter().find(|f| f.id == song).and_then(|f| {
+            f.tracks.iter()
+                .find(|t| t.kind == crate::model::TrackKind::Record
+                    && !owned.iter().any(|o| o.eq_ignore_ascii_case(&t.id))
+                    && !self.instances.values().any(|i| i.folder_id == song && i.track.eq_ignore_ascii_case(&t.id)))
+                .map(|t| t.id.clone())
+        });
+        let track = match free {
+            Some(t) => t,
+            None => self.folders.iter_mut().find(|f| f.id == song)
+                .ok_or_else(|| ProjectError::UnknownFolder(song.to_string()))?
+                .add_lane(crate::model::TrackKind::Record)
+                .map_err(ProjectError::Invalid)?,
+        };
+        self.revision += 1;
+        Ok(track)
+    }
+
     pub fn midi_row_for(&mut self, song: &str, key: &crate::model::midi_capture::MidiControlKey) -> Result<String, ProjectError> {
         // A cue already owning a row keeps it.
         if let Some(c) = self.cues.values().find(|c| {
@@ -632,7 +666,12 @@ impl Project {
                 }
             }
         }
+        // Only this song's cues and blocks claim its rows. Without the folder
+        // filter a lane id like "r1" looks taken by another song's cue, so the
+        // second song created by the operator could reuse a row that already had
+        // blocks on it and new takes landed on top of old ones.
         let owned: Vec<String> = self.cues.values()
+            .filter(|c| c.folder_id.as_deref() == Some(song))
             .filter_map(|c| c.midi_track.clone())
             .collect();
         let free = self.folders.iter().find(|f| f.id == song).and_then(|f| {
@@ -670,6 +709,32 @@ impl Project {
         self.cues.values().find(|c| c.osc_address.trim() == address)
     }
 
+    /// The cue in one song that answers to `address`.
+    ///
+    /// Several songs may each hold a cue for the same clip: a bind belongs to the
+    /// show, but the *cue* belongs to a song, and pressing a clip while Bài 2 is
+    /// open must land on Bài 2's cue rather than reach back into Bài 1.
+    pub fn cue_for_address_in(&self, song: &str, address: &str) -> Option<&crate::model::Cue> {
+        let address = address.trim();
+        if address.is_empty() { return None; }
+        self.cues.values().find(|c| {
+            c.folder_id.as_deref() == Some(song) && c.osc_address.trim() == address
+        })
+    }
+
+    /// The cue that owns a control anywhere in the show, if any.
+    ///
+    /// One key drives one clip for the whole show: a second song reusing the same
+    /// key must reuse the binding, not teach a different clip to the same key.
+    pub fn cue_for_key_anywhere(
+        &self,
+        key: &crate::model::midi_capture::MidiControlKey,
+    ) -> Option<&crate::model::Cue> {
+        self.cues.values().find(|c| {
+            c.midi_key.as_ref() == Some(key) && !c.osc_address.trim().is_empty()
+        })
+    }
+
     /// The cue recorded for one control in one song, if any.
     pub fn midi_cue_in(&self, song: &str, key: &crate::model::midi_capture::MidiControlKey) -> Option<&crate::model::Cue> {
         self.cues.values().find(|c| {
@@ -688,6 +753,10 @@ impl Project {
     /// else (which it cannot be, since addresses are unique per cue).
     pub fn drop_auto_cue_for_address(&mut self, keep_cue_id: &str, address: &str) -> Option<String> {
         let address = address.trim();
+        // `auto_created` is the discriminator, and it is exact: a cue this app made
+        // for an echo is a recording cue, while anything the operator placed on a V
+        // lane was made by hand and is never flagged. Their cue may legitimately
+        // share the address, so it is left where they put it.
         let doomed = self.cues.values().find(|c| {
             c.id != keep_cue_id && c.auto_created && c.midi_key.is_none()
                 && c.osc_address.trim() == address
@@ -736,9 +805,7 @@ impl Project {
     ) -> Option<String> {
         let address = address.trim();
         if !address.starts_with('/') || !address.ends_with("/connect") { return None; }
-        if let Some(c) = self.cues.values().find(|c| {
-            c.folder_id.as_deref() == Some(song) && c.osc_address.trim() == address
-        }) {
+        if let Some(c) = self.cue_for_address_in(song, address) {
             return Some(c.id.clone());
         }
         // The name is the clip's position in Resolume's own vocabulary. A clip
@@ -2583,6 +2650,86 @@ mod song_identity_tests {
         assert!(track.name.contains("C4"), "header names the control: {}", track.name);
     }
 
+    /// Bug 3: a second song must not be blocked by the first song's binding.
+    #[test]
+    fn a_key_bound_in_one_song_is_found_for_the_next_song() {
+        let mut p = Project::new("t");
+        let key = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 16);
+        let mut cue = crate::model::Cue::new("c1", "Layer 1 · Column 2 · Clip 2");
+        cue.folder_id = Some(p.active_folder_id.clone());
+        cue.midi_key = Some(key.clone());
+        cue.osc_address = "/composition/layers/1/clips/2/connect".into();
+        p.cues.insert("c1".into(), cue);
+        assert_eq!(p.cue_for_key_anywhere(&key).map(|c| c.osc_address.as_str()),
+                   Some("/composition/layers/1/clips/2/connect"));
+        // A key nobody has bound is not inherited.
+        let other = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 20);
+        assert!(p.cue_for_key_anywhere(&other).is_none());
+    }
+
+    /// Bug 3, second half: an address lookup for one song never reaches into another.
+    #[test]
+    fn two_songs_may_each_hold_a_cue_for_the_same_clip() {
+        let mut p = Project::new("t");
+        let song_a = p.active_folder_id.clone();
+        let song_b = p.create_folder("Bài 2").unwrap();
+        p.active_folder_id = song_b.clone();
+        let a = p.cue_for_inbound_connect(
+            &song_a, "/composition/layers/1/clips/2/connect", None).unwrap();
+        let b = p.cue_for_inbound_connect(
+            &song_b, "/composition/layers/1/clips/2/connect", None).unwrap();
+        assert_ne!(a, b, "each song keeps its own cue for the clip");
+        assert_eq!(p.cue_for_address_in(&song_a, "/composition/layers/1/clips/2/connect")
+                       .map(|c| c.id.clone()), Some(a));
+        assert_eq!(p.cue_for_address_in(&song_b, "/composition/layers/1/clips/2/connect")
+                       .map(|c| c.id.clone()), Some(b));
+    }
+
+    /// Bug 3's timeline half: a new song's record lanes are free even though the
+    /// first song already uses r1.
+    #[test]
+    fn a_new_song_gets_its_own_free_record_row() {
+        let mut p = Project::new("t");
+        let song_a = p.active_folder_id.clone();
+        let key_a = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 16);
+        let row_a = p.midi_row_for(&song_a, &key_a).unwrap();
+        assert_eq!(row_a, "r1", "the reserved row is adopted");
+
+        let song_b = p.create_folder("Bài 2").unwrap();
+        let key_b = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 20);
+        let row_b = p.midi_row_for(&song_b, &key_b).unwrap();
+        assert_eq!(row_b, "r1", "the new song's own R1 is free in the new song");
+        // And they are different lanes in different folders, not one shared lane.
+        let tracks_a: Vec<&str> = p.folders.iter().find(|f| f.id == song_a).unwrap()
+            .tracks.iter().map(|t| t.id.as_str()).collect();
+        assert!(tracks_a.contains(&"r1"));
+    }
+
+    /// Bug 1: a cue with no key still records onto a record lane.
+    #[test]
+    fn a_cue_with_no_key_claims_a_record_row() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let row = p.record_row_for(&song, None).unwrap();
+        let t = p.folders[0].tracks.iter().find(|t| t.id == row).unwrap();
+        assert_eq!(t.kind, crate::model::TrackKind::Record);
+        assert_eq!(row, "r1", "the reserved empty row is used first");
+    }
+
+    #[test]
+    fn a_record_row_for_a_key_delegates_to_the_keyed_rule() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let key = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 16);
+        assert_eq!(p.record_row_for(&song, Some(&key)).unwrap(),
+                   p.midi_row_for(&song, &key).unwrap());
+    }
+
     #[test]
     fn a_clip_address_reads_as_its_position() {
         // The operator's label, and the name a MIDI/OSC cue is given.
@@ -2670,6 +2817,26 @@ mod song_identity_tests {
         assert!(!p.folders[0].children.iter().any(|c| c == &auto),
                "and it leaves the song's list");
         assert!(p.validate().is_ok(), "no dangling reference is left behind");
+    }
+
+    #[test]
+    fn a_hand_made_cue_sharing_the_address_survives_a_bind() {
+        // The operator's own cue may live on a V lane and answer the same address as
+        // a keyed recording cue. It is their work: only the cue this app invented
+        // for the echo may be removed.
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let mut hand = crate::model::Cue::new("hand", "My clip");
+        hand.folder_id = Some(song.clone());
+        hand.osc_address = "/composition/layers/1/clips/2/connect".into();
+        hand.midi_track = Some("v1".into());
+        p.cues.insert("hand".into(), hand);
+        let auto = p.cue_for_inbound_connect(
+            &song, "/composition/layers/1/clips/2/connect", None).unwrap();
+        // The auto call reused nothing, because `hand` is not auto and the lookup
+        // is by address: it returns the hand-made cue, so no auto cue is made.
+        assert_eq!(auto, "hand", "an existing cue answers the echo");
+        assert_eq!(p.cues.len(), 1);
     }
 
     #[test]

@@ -286,13 +286,13 @@ fn new_instance(
     let track = match cue.midi_track.clone() {
         Some(t) if project.folders.iter().any(|f| f.tracks.iter().any(|x| x.id == t)) => t,
         _ => {
-            // The row was deleted underneath us: recreate it so the block always
-            // has somewhere to live.
-            if let (Some(song), Some(key)) = (cue.folder_id.clone(), cue.midi_key.clone()) {
-                project.midi_row_for(&song, &key)?
-            } else {
-                "r1".to_string()
-            }
+            // The row is missing: a deleted lane, or a cue created from an inbound
+            // connect that was never given a row. Either way the block needs a real
+            // record lane, so one is claimed rather than defaulting to a hard-coded
+            // id that may not exist in this song.
+            let song = cue.folder_id.clone().unwrap_or_default();
+            let key = cue.midi_key.clone();
+            project.record_row_for(&song, key.as_ref())?
         }
     };
     if let Some(c) = project.cues.get_mut(cue_id) {
