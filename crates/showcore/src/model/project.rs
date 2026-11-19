@@ -627,6 +627,55 @@ impl Project {
     /// `midi_row_for`: that function is about controls. It still records blocks,
     /// and those blocks belong on a record lane, so this claims a free one (or
     /// appends a new row) exactly the way a keyed cue does.
+    /// The record row a **specific cue** records on, allocating one if it has none.
+    ///
+    /// Per cue, not per control: one key may drive several addresses, and each of
+    /// those cues needs its own row. Resolving by control would hand every cue of
+    /// that key the same row, which is how three faders' blocks collapsed onto one
+    /// lane.
+    pub fn ensure_row_for_cue(&mut self, cue_id: &str) -> Result<String, ProjectError> {
+        let song = match self.cues.get(cue_id) {
+            Some(c) => c.folder_id.clone().unwrap_or_default(),
+            None => return Err(ProjectError::UnknownFolder(cue_id.to_string())),
+        };
+        let existing = self.cues.get(cue_id).and_then(|c| c.midi_track.clone());
+        if let Some(t) = existing {
+            if !t.is_empty()
+                && self.folders.iter().any(|f| f.id == song && f.tracks.iter().any(|x| x.id == t))
+            {
+                return Ok(t);
+            }
+        }
+        let track = self.claim_free_record_row(&song)?;
+        if let Some(c) = self.cues.get_mut(cue_id) { c.midi_track = Some(track.clone()); }
+        self.revision += 1;
+        Ok(track)
+    }
+
+    /// A free record row in this song, appending one when every row is spoken for.
+    fn claim_free_record_row(&mut self, song: &str) -> Result<String, ProjectError> {
+        let owned: Vec<String> = self.cues.values()
+            .filter(|c| c.folder_id.as_deref() == Some(song))
+            .filter_map(|c| c.midi_track.clone())
+            .collect();
+        let free = self.folders.iter().find(|f| f.id == song).and_then(|f| {
+            f.tracks.iter()
+                .find(|t| t.kind == crate::model::TrackKind::Record
+                    && !owned.iter().any(|o| o.eq_ignore_ascii_case(&t.id))
+                    && !self.instances.values().any(|i| i.folder_id == song && i.track.eq_ignore_ascii_case(&t.id)))
+                .map(|t| t.id.clone())
+        });
+        let track = match free {
+            Some(t) => t,
+            None => self.folders.iter_mut().find(|f| f.id == song)
+                .ok_or_else(|| ProjectError::UnknownFolder(song.to_string()))?
+                .add_lane(crate::model::TrackKind::Record)
+                .map_err(ProjectError::Invalid)?,
+        };
+        self.revision += 1;
+        Ok(track)
+    }
+
     pub fn record_row_for(
         &mut self,
         song: &str,
@@ -722,6 +771,20 @@ impl Project {
         })
     }
 
+    /// Every cue in one song driven by the same control.
+    ///
+    /// One key may be mapped to several controls in Resolume — a single CC moving
+    /// three layers' opacity — and the operator's rule is one cue per address, all
+    /// sharing the key. A press therefore records on every cue of that key, which
+    /// is why this returns a list rather than an `Option`.
+    pub fn cues_of_key_in(&self, song: &str, key: &crate::model::midi_capture::MidiControlKey)
+        -> Vec<&crate::model::Cue>
+    {
+        self.cues.values()
+            .filter(|c| c.folder_id.as_deref() == Some(song) && c.midi_key.as_ref() == Some(key))
+            .collect()
+    }
+
     /// The cue that owns a control anywhere in the show, if any.
     ///
     /// One key drives one clip for the whole show: a second song reusing the same
@@ -804,7 +867,10 @@ impl Project {
         name: Option<&str>,
     ) -> Option<String> {
         let address = address.trim();
-        if !address.starts_with('/') || !address.ends_with("/connect") { return None; }
+        let is_clip = address.starts_with('/') && address.ends_with("/connect")
+            && clip_position_label(address).is_some();
+        let is_command = is_command_address(address);
+        if !is_clip && !is_command { return None; }
         if let Some(c) = self.cue_for_address_in(song, address) {
             return Some(c.id.clone());
         }
@@ -813,7 +879,8 @@ impl Project {
         // the cue list: two clips can share a file name, and a lane full of film
         // titles is unreadable on stage.
         let _ = name;
-        let label = name_from_address(address);
+        let label = command_address_label(address)
+            .unwrap_or_else(|| name_from_address(address));
         let mut n = self.cues.len() + 1;
         let id = loop {
             let candidate = format!("osc-cue-{n}");
@@ -1369,6 +1436,34 @@ fn milli_of(v: u8) -> u16 {
     ((v as u32 * 1000) / 127).min(1000) as u16
 }
 
+
+/// A command address that still deserves a cue when Resolume reports it.
+///
+/// The operator pressed something in Resolume and expects it on the timeline, even
+/// though it is not a clip: clearing a layer and disconnecting everything are real
+/// stage actions. They arrive without the `/connect` suffix that marks a clip, so
+/// the ordinary clip rule refuses them and they were silently dropped.
+pub fn command_address_label(address: &str) -> Option<String> {
+    let a = address.trim();
+    if a == "/composition/disconnectall" {
+        return Some("Ngắt tất cả clip".to_string());
+    }
+    let rest = a.strip_prefix("/composition/layers/")?;
+    let mut parts = rest.split('/');
+    let layer: u32 = parts.next()?.parse().ok()?;
+    match parts.next()? {
+        "clear" => return Some(format!("Layer {layer} · Xoá layer")),
+        "connect" => return Some(format!("Layer {layer} · Nối layer")),
+        "disconnect" => return Some(format!("Layer {layer} · Ngắt layer")),
+        _ => None,
+    }
+}
+
+/// True when this address is one Resolume reports as an action rather than a
+/// clip, and that should therefore become a cue when it is heard.
+pub fn is_command_address(address: &str) -> bool {
+    command_address_label(address).is_some()
+}
 
 /// The operator-facing position of a clip address: `Layer 1 · Column 4 · Clip 4`.
 ///

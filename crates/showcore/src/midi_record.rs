@@ -134,7 +134,32 @@ pub fn resize_press_blocks(
 
 /// Apply one gesture. Returns the id of the block it touched, when it touched one.
 pub fn apply(project: &mut Project, song: &str, g: &Gesture) -> Result<Option<String>, ProjectError> {
-    let cue_id = ensure_cue(project, song, &g.key, g.kind)?;
+    // One key may drive several addresses in Resolume, and each address has its own
+    // cue. A press therefore writes to every cue of that key, not just the first:
+    // otherwise moving CC40 would record layer 1's opacity and silently drop layer
+    // 2's, which is exactly what the operator saw.
+    let existing: Vec<String> = project.cues_of_key_in(song, &g.key)
+        .iter().map(|c| c.id.clone()).collect();
+    if existing.len() > 1 {
+        let mut last = None;
+        for cue_id in existing {
+            if let Ok(Some(id)) = apply_to_cue(project, &cue_id, g) { last = Some(id); }
+        }
+        return Ok(last);
+    }
+    let cue_id = match existing.first() {
+        Some(id) => id.clone(),
+        None => ensure_cue(project, song, &g.key, g.kind)?,
+    };
+    apply_to_cue(project, &cue_id, g)
+}
+
+/// Write one gesture to one cue. Split out so a key bound to several cues can fan
+/// out without duplicating the phase logic.
+fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
+    -> Result<Option<String>, ProjectError>
+{
+    let cue_id = cue_id.to_string();
     let default_frames = project.rate.nominal().max(1) as u64;
     let continuous = !matches!(g.kind, MidiControlKind::Note | MidiControlKind::ProgramChange);
 
@@ -283,21 +308,9 @@ fn new_instance(
 ) -> Result<String, ProjectError> {
     let cue = project.cues.get(cue_id).cloned()
         .ok_or_else(|| ProjectError::UnknownFolder(cue_id.to_string()))?;
-    let track = match cue.midi_track.clone() {
-        Some(t) if project.folders.iter().any(|f| f.tracks.iter().any(|x| x.id == t)) => t,
-        _ => {
-            // The row is missing: a deleted lane, or a cue created from an inbound
-            // connect that was never given a row. Either way the block needs a real
-            // record lane, so one is claimed rather than defaulting to a hard-coded
-            // id that may not exist in this song.
-            let song = cue.folder_id.clone().unwrap_or_default();
-            let key = cue.midi_key.clone();
-            project.record_row_for(&song, key.as_ref())?
-        }
-    };
-    if let Some(c) = project.cues.get_mut(cue_id) {
-        c.midi_track = Some(track.clone());
-    }
+    // Resolved per cue, never per control: one key may drive several addresses and
+    // each cue must keep its own row, or three faders' blocks land on one lane.
+    let track = project.ensure_row_for_cue(cue_id)?;
     let mut n = project.instances.len() + 1;
     let id = loop {
         let candidate = format!("midi-inst-{n}");
@@ -621,6 +634,40 @@ mod mode_tests {
     fn gesture_of(k: &MidiControlKey, phase: GesturePhase, start: u64, dur: u64) -> Gesture {
         Gesture { key: k.clone(), channel: 1, kind: k.kind, phase, start_frame: start,
                   duration_frames: dur, value_start: 100, value_end: if phase == GesturePhase::Release { 0 } else { 100 } }
+    }
+
+    #[test]
+    fn one_key_bound_to_three_addresses_records_three_cues() {
+        // The operator mapped CC40 to three controls in Resolume. Each address has
+        // its own cue and row; one move of the fader must write all three.
+        let mut p = project_with_cue("c1");
+        let song = p.active_folder_id.clone();
+        p.cues.remove("c1");
+        let key = MidiControlKey::new("K", 1, MidiControlKind::ControlChange, 40);
+        for (i, addr) in [
+            "/composition/layers/1/video/opacity",
+            "/composition/layers/2/video/opacity",
+            "/composition/layers/3/video/opacity",
+        ].iter().enumerate() {
+            let id = format!("c{i}");
+            let mut cue = Cue::new(id.clone(), format!("Layer {} · Opacity", i + 1));
+            cue.folder_id = Some(song.clone());
+            cue.midi_key = Some(key.clone());
+            cue.osc_address = addr.to_string();
+            p.cues.insert(id.clone(), cue);
+            // Rows are claimed per cue: one key may drive three addresses, and each
+            // of those cues records on its own lane.
+            p.ensure_row_for_cue(&id).unwrap();
+        }
+        let press = Gesture { key: key.clone(), channel: 1, kind: MidiControlKind::ControlChange,
+            phase: GesturePhase::Press, start_frame: 0, duration_frames: 30,
+            value_start: 100, value_end: 100 };
+        apply(&mut p, &song, &press).unwrap();
+        let blocks = p.instances.values().filter(|i| i.folder_id == song).count();
+        assert_eq!(blocks, 3, "every address of the key records its own block");
+        let rows: std::collections::HashSet<&str> =
+            p.instances.values().map(|i| i.track.as_str()).collect();
+        assert_eq!(rows.len(), 3, "and each block is on its own row");
     }
 
     #[test]
