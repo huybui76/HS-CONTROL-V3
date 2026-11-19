@@ -285,6 +285,50 @@ fn connect_arg_one(ev: &showcore::osc_in::OscEvent) -> Option<i32> {
     }
 }
 
+/// Apply whatever the learn machine decided. Returns true when the document
+/// changed.
+///
+/// Both the tick thread and the UI poll can close a window (`tick`), so the
+/// decision is applied here rather than inside the OSC loop: a bind that only
+/// happened to close on a poll must still reach the cue.
+fn apply_learn_result(g: &mut Inner, result: showcore::learn::LearnResult) -> bool {
+    match result {
+        showcore::learn::LearnResult::Bound { cue_id, address, args, confidence } => {
+            g.last_bind_reject = None;
+            if let Some(cue) = g.project.cues.get_mut(&cue_id) {
+                cue.osc_address = address.clone();
+                cue.default_args = args;
+                cue.bind_confidence = Some(confidence.as_str().to_string());
+            }
+            // Clip name and length come from Resolume's own composition file, which
+            // is where the reference gets its "6.999 s".
+            let map = g.resolume_map(false);
+            let nominal = g.project.rate.nominal().max(1) as f64;
+            let clip = showcore::resolume_map::clip_for_address(&map.clips, &address).cloned();
+            if let (Some(cue), Some(clip)) = (g.project.cues.get_mut(&cue_id), clip) {
+                cue.clip_name = Some(clip.name.clone());
+                if clip.duration_secs > 0.0 {
+                    cue.video_length_frames =
+                        Some((clip.duration_secs * nominal).round() as u64);
+                    cue.length_source = showcore::model::LengthSource::Resolume;
+                }
+            }
+            // The echo that taught this address may already have conjured a
+            // stand-alone cue for it (`cue_for_inbound_connect`). That cue exists
+            // only because the address was not yet known to belong to a key, so it
+            // is a duplicate of this one, not a second binding: drop it.
+            g.project.drop_auto_cue_for_address(&cue_id, &address);
+            true
+        }
+        showcore::learn::LearnResult::Ambiguous { candidates, .. } => {
+            g.last_bind_reject = Some(format!(
+                "có {candidates} clip cùng lúc, hãy bấm riêng clip này"));
+            false
+        }
+        showcore::learn::LearnResult::Idle => false,
+    }
+}
+
 /// The integer value of a `/connected` message, when this event is one.
 fn connected_value(ev: &showcore::osc_in::OscEvent) -> i32 {
     if !ev.address.trim().ends_with("/connected") { return -1; }
@@ -373,41 +417,17 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                             let result = g.learn.feed(showcore::learn::LearnInput::Osc {
                                 event: ev, at_secs: now,
                             }, &states);
-                            match result {
-                                showcore::learn::LearnResult::Bound { cue_id, address, args, confidence } => {
-                                    g.last_bind_reject = None;
-                                    if let Some(cue) = g.project.cues.get_mut(&cue_id) {
-                                        cue.osc_address = address.clone();
-                                        cue.default_args = args;
-                                        cue.bind_confidence = Some(confidence.as_str().to_string());
-                                    }
-                                    // Clip name and length come from Resolume's own
-                                    // composition file, which is where the reference
-                                    // gets its "6.999 s".
-                                    let map = g.resolume_map(false);
-                                    let nominal = g.project.rate.nominal().max(1) as f64;
-                                    let clip = showcore::resolume_map::clip_for_address(&map.clips, &address)
-                                        .cloned();
-                                    if let (Some(cue), Some(clip)) = (g.project.cues.get_mut(&cue_id), clip) {
-                                        cue.clip_name = Some(clip.name.clone());
-                                        if clip.duration_secs > 0.0 {
-                                            cue.video_length_frames =
-                                                Some((clip.duration_secs * nominal).round() as u64);
-                                            cue.length_source = showcore::model::LengthSource::Resolume;
-                                        }
-                                    }
-                                    touched = true;
-                                }
-                                showcore::learn::LearnResult::Ambiguous { candidates, .. } => {
-                                    g.last_bind_reject = Some(format!(
-                                        "có {candidates} clip cùng lúc, hãy bấm riêng clip này"));
-                                }
-                                showcore::learn::LearnResult::Idle => {}
-                            }
+                            if apply_learn_result(&mut g, result) { touched = true; }
 
                             // The first time a connect address is heard, it becomes
                             // a real cue in the song's list. Deduped by address, so
                             // an echo adds nothing.
+                            //
+                            // Not while a key is learning: the address belongs to
+                            // the cue being taught, and creating a second cue for it
+                            // would leave the operator with a duplicate the moment
+                            // the bind lands.
+                            if g.learn.armed_cue().is_some() { continue; }
                             if let Some(v) = connect_arg_one(ev) {
                                 let _ = v;
                                 let name = showcore::resolume_map::clip_for_address(
@@ -543,6 +563,16 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                             }
                         }
                         if touched { g.touch_performance(); }
+                    }
+
+                    // Close a learn window that has run out, even when no further
+                    // OSC arrives: the decision may already be made from evidence
+                    // collected earlier, and leaving it open is what made a press
+                    // learn nothing unless the Inspector happened to be polling.
+                    {
+                        let states = g.clip_states.clone();
+                        let result = g.learn.tick(now, &states);
+                        if apply_learn_result(&mut g, result) { g.touch_performance(); }
                     }
 
                     // Settle presses whose post-release window has closed. The
@@ -3535,7 +3565,8 @@ fn midi_learn_status(st: State<AppState>) -> Option<String> {
     // note arrived, and the bar kept a green button that was open to nobody.
     let now = g.now_secs();
     let states = g.clip_states.clone();
-    let _ = g.learn.tick(now, &states);
+    let result = g.learn.tick(now, &states);
+    if apply_learn_result(&mut g, result) { g.touch_performance(); }
     g.learn.armed_cue().map(|s| s.to_string())
 }
 

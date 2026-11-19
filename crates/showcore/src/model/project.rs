@@ -647,6 +647,28 @@ impl Project {
         })
     }
 
+    /// Delete the stand-alone cue that inbound-connect auto-creation made for
+    /// `address`, once that address turns out to belong to a keyed cue.
+    ///
+    /// `cue_for_inbound_connect` runs on every echo and has no idea a key is being
+    /// taught, so a clip heard while learning produces both the keyed cue and an
+    /// auto cue. When the bind lands, the auto cue is a duplicate of the keyed one:
+    /// same address, no key, no row. It is removed here, along with its appearances
+    /// and its place in the song's list, unless it is also the target of anything
+    /// else (which it cannot be, since addresses are unique per cue).
+    pub fn drop_auto_cue_for_address(&mut self, keep_cue_id: &str, address: &str) -> Option<String> {
+        let address = address.trim();
+        let doomed = self.cues.values().find(|c| {
+            c.id != keep_cue_id && c.auto_created && c.midi_key.is_none()
+                && c.osc_address.trim() == address
+        }).map(|c| c.id.clone())?;
+        self.cues.remove(&doomed);
+        self.instances.retain(|_, i| i.cue_id != doomed);
+        for f in self.folders.iter_mut() { f.children.retain(|c| c != &doomed); }
+        self.revision += 1;
+        Some(doomed)
+    }
+
     /// The cue for `key` in `song` that still needs an address, if any.
     ///
     /// This is the rule that stops a re-press from remapping a cue: a press only
@@ -2508,6 +2530,48 @@ mod song_identity_tests {
         let track = p.folders[0].tracks.iter().find(|t| t.id == lane.track).unwrap();
         assert_eq!(track.kind, crate::model::TrackKind::Record);
         assert!(track.name.contains("C4"), "header names the control: {}", track.name);
+    }
+
+    #[test]
+    fn the_auto_cue_made_from_an_echo_is_dropped_when_a_key_claims_the_address() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        // The echo arrives while the key is being taught, so the auto cue is made.
+        let auto = p.cue_for_inbound_connect(
+            &song, "/composition/layers/1/clips/2/connect", Some("Clip 2")).unwrap();
+        assert!(p.cues[&auto].auto_created);
+        // The bind then lands on the keyed cue.
+        let key = crate::model::midi_capture::MidiControlKey::new(
+            "K", 1, crate::model::midi_capture::MidiControlKind::Note, 16);
+        let mut keyed = crate::model::Cue::new("midi-cue", "MIDI E0 (16) · ch1");
+        keyed.folder_id = Some(song.clone());
+        keyed.midi_key = Some(key);
+        p.cues.insert("midi-cue".into(), keyed);
+        p.folders[0].children.push("midi-cue".into());
+
+        let dropped = p.drop_auto_cue_for_address(
+            "midi-cue", "/composition/layers/1/clips/2/connect");
+        assert_eq!(dropped.as_deref(), Some(auto.as_str()),
+                   "the echo's stand-alone cue is a duplicate, not a second binding");
+        assert!(!p.cues.contains_key(&auto));
+        assert!(p.cues.contains_key("midi-cue"), "the keyed cue is kept");
+        assert!(!p.folders[0].children.iter().any(|c| c == &auto),
+               "and it leaves the song's list");
+        assert!(p.validate().is_ok(), "no dangling reference is left behind");
+    }
+
+    #[test]
+    fn a_cue_the_operator_made_is_never_dropped_as_a_duplicate() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let mut hand = crate::model::Cue::new("hand", "My clip");
+        hand.folder_id = Some(song.clone());
+        hand.osc_address = "/composition/layers/1/clips/2/connect".into();
+        p.cues.insert("hand".into(), hand);
+        assert!(p.drop_auto_cue_for_address(
+            "other", "/composition/layers/1/clips/2/connect").is_none(),
+            "only cues this app created for an echo may be removed");
+        assert!(p.cues.contains_key("hand"));
     }
 
     /// Test 10: a press on a cue that already has an address must not put it back
