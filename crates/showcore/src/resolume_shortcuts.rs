@@ -1,0 +1,364 @@
+//! What Resolume already knows about a clip's MIDI key.
+//!
+//! Resolume stores every MIDI assignment in `Shortcuts/MIDI/*.xml`, and the
+//! operator has usually wired the controller there long before opening this app.
+//! Reading that file is the only way to answer "which key drives this clip?"
+//! without asking the operator to press it: the clip's OSC address appears in the
+//! file next to the encoded MIDI message.
+//!
+//! One key may be bound to several addresses — `CC40` on this show drives both
+//! `/composition/layers/1/connectspecificclip` and `/composition/layers/1/video/opacity`
+//! — so the mapping is one-to-many and the caller must not assume otherwise.
+//!
+//! The file is a side channel, never the authority: it describes what Resolume
+//! *will* do with a key, while the clip state table describes what it *did*. A
+//! learn still comes from the wire, and a key read here only prefills a cue.
+
+use std::collections::HashMap;
+
+use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
+
+/// One `<Shortcut>` that maps a MIDI message to an OSC address.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MidiShortcut {
+    /// MIDI port the operator mapped, by name. Empty when Resolume stored none.
+    pub port: String,
+    pub key: MidiControlKey,
+    /// The address Resolume sends when the control moves, e.g.
+    /// `/composition/layers/1/clips/2/connect`.
+    pub address: String,
+}
+
+/// Every MIDI assignment Resolume has stored.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShortcutMap {
+    pub shortcuts: Vec<MidiShortcut>,
+    /// File that was read, for the Inspector's provenance line.
+    pub file: Option<std::path::PathBuf>,
+    /// Why there is nothing to show, when there is nothing to show.
+    pub error: Option<String>,
+}
+
+impl ShortcutMap {
+    /// The key that drives `address`, if exactly one does.
+    ///
+    /// `None` for "no key" and for "several keys", because a cue can hold only one
+    /// and picking one of two would be a guess the operator cannot see.
+    pub fn unique_key_for(&self, address: &str) -> Option<&MidiControlKey> {
+        let want = address.trim();
+        let mut found: Option<&MidiControlKey> = None;
+        for s in self.shortcuts.iter().filter(|s| s.address.trim() == want) {
+            match found {
+                None => found = Some(&s.key),
+                Some(existing) if existing == &s.key => {}
+                Some(_) => return None,
+            }
+        }
+        found
+    }
+
+    /// Every address driven by one key, in file order.
+    pub fn addresses_for(&self, key: &MidiControlKey) -> Vec<&str> {
+        self.shortcuts.iter()
+            .filter(|s| &s.key == key)
+            .map(|s| s.address.as_str())
+            .collect()
+    }
+
+    /// True when this key appears in the file at all.
+    pub fn has_key(&self, key: &MidiControlKey) -> bool {
+        self.shortcuts.iter().any(|s| &s.key == key)
+    }
+
+    /// How many addresses one key drives. The Inspector warns above one, because
+    /// the operator may not have realised they copied a key across controls.
+    pub fn count_for(&self, key: &MidiControlKey) -> usize {
+        self.shortcuts.iter().filter(|s| &s.key == key).count()
+    }
+}
+
+/// Read every MIDI shortcut file Resolume keeps for the usual installs.
+///
+/// Never fails: a missing file is the normal case for an operator who mapped
+/// nothing, and is reported in `error` rather than treated as a fault.
+pub fn load(dir: Option<&std::path::Path>) -> ShortcutMap {
+    let files = shortcut_files(dir);
+    if files.is_empty() {
+        return ShortcutMap {
+            shortcuts: Vec::new(),
+            file: None,
+            error: Some("không thấy file Shortcuts/MIDI nào của Resolume".into()),
+        };
+    }
+    let mut map = ShortcutMap::default();
+    for path in files {
+        let Ok(xml) = std::fs::read_to_string(&path) else { continue };
+        let found = parse(&xml);
+        if found.is_empty() { continue; }
+        map.file.get_or_insert(path);
+        for s in found {
+            // The same assignment can appear in two files when the operator has
+            // several presets; keep one.
+            if map.shortcuts.iter().any(|x| x.key == s.key && x.address == s.address) { continue; }
+            map.shortcuts.push(s);
+        }
+    }
+    if map.shortcuts.is_empty() {
+        map.error = Some("file shortcut không có phím MIDI nào".into());
+    }
+    map
+}
+
+/// Every file the operator might have saved a preset in.
+fn shortcut_files(dir: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = dir {
+        dirs.push(d.to_path_buf());
+    } else if let Some(env) = std::env::var_os("TC404_RESOLUME_DIR") {
+        // The override points at a compositions directory; the shortcuts live one
+        // level up, which is how Resolume lays out its document folder.
+        let p = std::path::PathBuf::from(env);
+        if let Some(parent) = p.parent() { dirs.push(parent.join("Shortcuts").join("MIDI")); }
+        dirs.push(p.join("Shortcuts").join("MIDI"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        for app in ["Resolume Arena", "Resolume Avenue"] {
+            dirs.push(home.join("Documents").join(app).join("Shortcuts").join("MIDI"));
+        }
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("xml")) != Some(true) {
+                continue;
+            }
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Parse one Resolume shortcuts file.
+///
+/// Only `<Shortcut>` elements that carry both a `RawInputMessage` and an
+/// `InputPath` are assignments: the file also stores UI actions and empty rows.
+pub fn parse(xml: &str) -> Vec<MidiShortcut> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut out = Vec::new();
+    let mut device = String::new();
+    let mut address: Option<String> = None;
+    let mut raw: Option<(i64, u8)> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                match e.name().local_name().into_inner() {
+                    "Shortcut" => {
+                        device.clear();
+                        address = None;
+                        raw = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == "inputDeviceName" {
+                                device = attr.unescape_value().unwrap_or_default().to_string();
+                            }
+                        }
+                    }
+                    "ShortcutPath" => {
+                        let mut is_input = false;
+                        let mut path = String::new();
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                "name" => is_input = attr.unescape_value().unwrap_or_default() == "InputPath",
+                                "path" => path = attr.unescape_value().unwrap_or_default().to_string(),
+                                _ => {}
+                            }
+                        }
+                        if is_input && !path.is_empty() { address = Some(path); }
+                    }
+                    "RawInputMessage" => {
+                        let mut key_raw: Option<i64> = None;
+                        let mut value: u8 = 0;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                "key" => key_raw = attr.unescape_value().ok().and_then(|v| v.parse().ok()),
+                                "value" => {
+                                    value = attr.unescape_value().ok()
+                                        .and_then(|v| v.trim().parse::<f64>().ok())
+                                        .map(|v| v.clamp(0.0, 127.0) as u8)
+                                        .unwrap_or(0);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(k) = key_raw { raw = Some((k, value)); }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) if e.name().local_name().into_inner() == "Shortcut" => {
+                if let (Some(addr), Some((key_raw, value))) = (address.take(), raw.take()) {
+                    if let Some(key) = decode_key(&device, key_raw, value) {
+                        out.push(MidiShortcut { port: device.clone(), key, address: addr });
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Decode Resolume's packed key into a control.
+///
+/// The low three bytes are the MIDI message itself: status, data 1, data 2. The
+/// upper bytes identify the device and are not needed, because the port name is
+/// stored separately on the element. Examples from a real file:
+///
+/// | raw                  | bytes          | meaning          |
+/// |----------------------|----------------|------------------|
+/// | `0x…3a001090`        | `90 10 00`     | note 16 on ch 1  |
+/// | `0x…d8002bb0`        | `B0 2B 00`     | CC 43 on ch 1    |
+pub fn decode_key(port: &str, raw: i64, value: u8) -> Option<MidiControlKey> {
+    let bytes = (raw as u64).to_le_bytes();
+    // Resolume writes the message least-significant byte first in the packed
+    // integer, so `bytes[0]` is the status and `bytes[1]` is data 1.
+    let status = bytes[0];
+    if status & 0x80 == 0 { return None; }
+    let channel = (status & 0x0F) + 1;
+    let number = bytes[1] & 0x7F;
+    let _ = value;
+    let kind = match status & 0xF0 {
+        0x90 | 0x80 => MidiControlKind::Note,
+        0xB0 => MidiControlKind::ControlChange,
+        0xE0 => MidiControlKind::PitchBend,
+        0xC0 => MidiControlKind::ProgramChange,
+        _ => return None,
+    };
+    Some(MidiControlKey::new(port, channel, kind, number))
+}
+
+/// Addresses driven by one key, grouped for the caller that has to create a cue
+/// per address.
+pub fn group_by_key(map: &ShortcutMap) -> HashMap<MidiControlKey, Vec<String>> {
+    let mut out: HashMap<MidiControlKey, Vec<String>> = HashMap::new();
+    for s in &map.shortcuts {
+        out.entry(s.key.clone()).or_default().push(s.address.clone());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Shortcuts>
+  <Shortcut name="Shortcut" behaviour="1028" inputDeviceName="SMC-Mixer Bluetooth">
+    <ShortcutPath name="InputPath" path="/composition/layers/1/clips/2/connect"/>
+    <RawInputMessage key="82569505993132176" value="0" numSteps="128"/>
+  </Shortcut>
+  <Shortcut name="Shortcut" behaviour="1028" inputDeviceName="SMC-Mixer Bluetooth">
+    <ShortcutPath name="InputPath" path="/composition/layers/1/video/opacity"/>
+    <RawInputMessage key="154627100031068336" value="0" numSteps="128"/>
+  </Shortcut>
+  <Shortcut name="Shortcut" behaviour="1028" inputDeviceName="SMC-Mixer Bluetooth">
+    <ShortcutPath name="InputPath" path="/composition/layers/2/video/opacity"/>
+    <RawInputMessage key="154627100031068336" value="0" numSteps="128"/>
+  </Shortcut>
+  <Shortcut name="Shortcut" behaviour="1028"/>
+</Shortcuts>"#;
+
+    #[test]
+    fn a_note_shortcut_decodes_to_the_key_resolume_means() {
+        let map = parse(SAMPLE);
+        let s = map.iter().find(|s| s.address.ends_with("/clips/2/connect")).unwrap();
+        assert_eq!(s.key.kind, MidiControlKind::Note);
+        // The raw value is copied from a real Shortcuts/MIDI file: 82569505993132176
+        // is note 8 on channel 1, which Resolume itself shows as C-1 (8).
+        assert_eq!(s.key.number, 8);
+        assert_eq!(s.key.channel, 1);
+        assert_eq!(s.port, "SMC-Mixer Bluetooth");
+    }
+
+    #[test]
+    fn a_cc_shortcut_decodes_to_the_controller_number() {
+        let map = parse(SAMPLE);
+        let s = map.iter().find(|s| s.address.ends_with("layers/1/video/opacity")).unwrap();
+        assert_eq!(s.key.kind, MidiControlKind::ControlChange);
+        assert_eq!(s.key.number, 40);
+    }
+
+    #[test]
+    fn one_key_may_drive_several_addresses() {
+        let map = parse(SAMPLE);
+        let key = map.iter()
+            .find(|s| s.address.ends_with("layers/1/video/opacity")).unwrap().key.clone();
+        let addresses = map.iter()
+            .filter(|s| s.key == key).map(|s| s.address.as_str()).collect::<Vec<_>>();
+        assert_eq!(addresses.len(), 2, "CC40 drives both layers' opacity here");
+    }
+
+    #[test]
+    fn a_shortcut_without_a_raw_message_is_not_an_assignment() {
+        // The file stores UI actions and empty rows too; they must not become keys.
+        let map = parse(SAMPLE);
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn a_unique_key_for_an_address_is_found_and_an_ambiguous_one_is_not() {
+        let mut map = ShortcutMap { shortcuts: parse(SAMPLE), file: None, error: None };
+        assert_eq!(map.unique_key_for("/composition/layers/1/clips/2/connect")
+                       .map(|k| k.number), Some(8));
+        assert!(map.unique_key_for("/composition/nothing/here").is_none());
+        // Two different keys on one address would be ambiguous; make one.
+        map.shortcuts.push(MidiShortcut {
+            port: "other".into(),
+            key: MidiControlKey::new("other", 1, MidiControlKind::Note, 33),
+            address: "/composition/layers/1/clips/2/connect".into(),
+        });
+        assert!(map.unique_key_for("/composition/layers/1/clips/2/connect").is_none(),
+                "picking one of two keys would be a guess");
+    }
+
+    #[test]
+    fn the_addresses_of_a_key_are_reported_together() {
+        let map = ShortcutMap { shortcuts: parse(SAMPLE), file: None, error: None };
+        let key = MidiControlKey::new("SMC-Mixer Bluetooth", 1, MidiControlKind::ControlChange, 40);
+        assert_eq!(map.count_for(&key), 2);
+        assert_eq!(map.addresses_for(&key).len(), 2);
+    }
+
+    #[test]
+    fn a_key_that_is_not_in_the_file_is_reported_as_absent() {
+        let map = ShortcutMap { shortcuts: parse(SAMPLE), file: None, error: None };
+        let key = MidiControlKey::new("x", 1, MidiControlKind::Note, 99);
+        assert!(!map.has_key(&key));
+        assert_eq!(map.count_for(&key), 0);
+    }
+
+    #[test]
+    fn grouping_puts_every_address_under_its_own_key() {
+        let map = ShortcutMap { shortcuts: parse(SAMPLE), file: None, error: None };
+        let groups = group_by_key(&map);
+        assert_eq!(groups.len(), 2, "one note and one CC");
+        let cc = MidiControlKey::new("SMC-Mixer Bluetooth", 1, MidiControlKind::ControlChange, 40);
+        assert_eq!(groups[&cc].len(), 2);
+    }
+
+    #[test]
+    fn garbage_is_skipped_rather_than_fatal() {
+        assert!(parse("not xml at all").is_empty());
+        assert!(parse("").is_empty());
+        assert!(decode_key("d", 0, 0).is_none(), "a key with no status byte is not a message");
+    }
+}
