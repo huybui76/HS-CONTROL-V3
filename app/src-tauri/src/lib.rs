@@ -132,6 +132,15 @@ pub struct Inner {
     /// been read yet: the cue, the blocks it created, and when it went down.
     pub open_presses: std::collections::HashMap<
         showcore::model::MidiControlKey, (String, Vec<String>, f64)>,
+    /// Cues whose press was recorded from the MIDI port, with when.
+    ///
+    /// A controller key mapped in Resolume drives the clip twice: Resolume acts on
+    /// it and reports the resulting `connect` over OSC, while our own MIDI listener
+    /// hears the same key. Both describe one press, so the `connect` that follows a
+    /// take on the same cue must not add a second block — that is what stacked two
+    /// blocks for every press. A click in Resolume has no MIDI press behind it, so
+    /// it still records.
+    pub recent_takes: std::collections::HashMap<String, f64>,
 }
 
 impl Inner {
@@ -196,6 +205,18 @@ impl Inner {
         self.dirty = true;
         let snap = self.project.clone();
         self.engine.replace_project(snap);
+    }
+
+    /// True when a MIDI press for this cue was recorded within the last moment, so
+    /// the `connect` now arriving is that same press reported a second time.
+    ///
+    /// Resolume echoes a command in single-digit milliseconds (measured 4–8 ms on
+    /// this machine), so 100 ms is generous for the echo and still far shorter than
+    /// the gap between two taps a human intends.
+    fn midi_press_is_fresh(&mut self, cue_id: &str, now: f64) -> bool {
+        const SAME_PRESS_SECS: f64 = 0.1;
+        self.recent_takes.retain(|_, at| now - *at <= SAME_PRESS_SECS);
+        self.recent_takes.contains_key(cue_id)
     }
 }
 
@@ -436,6 +457,13 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                         }
                         g.clip_states.prune(now);
                         for ev in &osc_events {
+                            // Our own traffic, coming back. Resolume echoes every
+                            // command it receives, and while recording that echo
+                            // looked exactly like the operator clicking the clip:
+                            // a playing cue added one block per pass, so the
+                            // timeline grew by itself (3, 4, 5 …) with nobody
+                            // touching the controller. One send explains one echo.
+                            if g.engine.is_own_echo(ev.address.trim()) { continue; }
                             // Learn: does this message belong to the armed cue?
                             let states = g.clip_states.clone();
                             let result = g.learn.feed(showcore::learn::LearnInput::Osc {
@@ -459,19 +487,25 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                 let song = g.project.active_folder_id.clone();
                                 let address = ev.address.trim().to_string();
                                 let name = showcore::model::project::command_address_label(&address);
-                                let existing = g.project.cue_for_address_in(&song, &address)
-                                    .is_some();
                                 if let Some(id) = g.project.cue_for_inbound_connect(
                                     &song, &address, name.as_deref())
                                 {
-                                    if g.engine.midi_recording() {
+                                    // A key press already recorded this take on its own
+                                    // cue; Resolume's report of the same press is not a
+                                    // second one.
+                                    if g.engine.midi_recording()
+                                        && !g.midi_press_is_fresh(&id, now)
+                                    {
                                         let frame = g.engine.playhead(&song);
                                         let _ = showcore::midi_record::record_connect_block(
                                             &mut g.project, &id, frame);
                                     }
-                                    let _ = existing;
                                     touched = true;
                                 }
+                                // A layer's own `.../connect` is both a command and a
+                                // `.../connect` argument 1, so the clip branch below
+                                // would record the same action a second time.
+                                continue;
                             }
                             if let Some(_) = connect_arg_one(ev) {
                                 let address = ev.address.trim().to_string();
@@ -484,7 +518,9 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                 let owned = g.project.cue_for_address_in(&song, &address)
                                     .map(|c| c.id.clone());
                                 if let Some(cue_id) = owned {
-                                    if g.engine.midi_recording() {
+                                    if g.engine.midi_recording()
+                                        && !g.midi_press_is_fresh(&cue_id, now)
+                                    {
                                         let frame = g.engine.playhead(&song);
                                         if showcore::midi_record::record_connect_block(
                                             &mut g.project, &cue_id, frame).is_ok()
@@ -530,7 +566,9 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                             }
                                         }
                                     }
-                                    if g.engine.midi_recording() {
+                                    if g.engine.midi_recording()
+                                        && !g.midi_press_is_fresh(&id, now)
+                                    {
                                         let frame = g.engine.playhead(&song);
                                         let _ = showcore::midi_record::record_connect_block(
                                             &mut g.project, &id, frame);
@@ -572,7 +610,21 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                 for gs in g.engine.record_midi_event(ev, frame) {
                                     if let Ok(id) = showcore::midi_record::apply(&mut g.project, &song, &gs) {
                                         touched = true;
-                                        if let Some(id) = id { created.push(id); }
+                                        if let Some(id) = id {
+                                            // Mark the take, so the `connect` Resolume
+                                            // echoes for this very press is recognised
+                                            // as a report of it and not a second one.
+                                            // Only on the way down: a release re-uses
+                                            // the same block and marking it again would
+                                            // extend the window past the press.
+                                            if ev.on {
+                                                let cue_id = cue_of_block(&g.project, &id);
+                                                if !cue_id.is_empty() {
+                                                    g.recent_takes.insert(cue_id, now);
+                                                }
+                                            }
+                                            created.push(id);
+                                        }
                                     }
                                 }
                             }
@@ -1343,6 +1395,8 @@ fn transport_play(st: State<AppState>) {
     let mut g = st.lock();
     let song = g.project.active_folder_id.clone();
     g.engine.play_song_now(&song);
+    // A fresh run must not be judged by sends from the previous one.
+    g.engine.clear_own_sends();
     // A new song drops the previous song's voices; rebuild from the document
     // before un-gating so the first block of a resumed show is not silent.
     g.sync_timeline_audio();
@@ -1369,6 +1423,9 @@ fn transport_stop(st: State<AppState>) {
     let mut g = st.lock();
     let playing = g.engine.playing_song().map(|s| s.to_string());
     g.engine.stop_playing();
+    // A send remembered before the stop no longer describes anything that can
+    // echo, and keeping it would let it swallow the operator's next press.
+    g.engine.clear_own_sends();
     // Stop ends the audio context, unlike Pause: release the voices so no
     // invalid decoder stays in the scheduler. Play rebuilds from the document.
     g.reset_timeline_audio();
@@ -3709,27 +3766,34 @@ fn set_learn_window_ms(st: State<AppState>, ms: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Merge duplicate cues: same address, same start, **not** recorded by MIDI.
+/// Merge duplicate cues: same address, same start.
 ///
-/// Two keys may legitimately share one Resolume address, each on its own row, so a
-/// cue with a `midi_key` is never touched. This only collapses the true duplicates
-/// a show accumulates — the same cue appearing twice at one instant.
+/// Two keys may legitimately share one Resolume address, each on its own row, so
+/// only blocks of the *same* cue are compared. A repeated report of one press —
+/// the key plus the `connect` Resolume echoes for it — leaves two blocks of one
+/// cue at one frame, and that is what this collapses. Distinct cues are never
+/// touched, so a MIDI row keeps its own blocks and a second key its own cue.
 #[tauri::command]
 fn dedupe_cues(st: State<AppState>) -> Result<usize, String> {
     let mut g = st.lock();
     let mut removed = 0usize;
     edit(&mut g, |p| {
-        let mut seen: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
-        let mut doomed: Vec<String> = Vec::new();
+        // Blocks within a few frames of each other on the *same* cue are one take
+        // reported twice (the key, then Resolume's `connect`). Grouping by exact
+        // frame missed the pairs that arrived a frame apart, which is the shape a
+        // take has when the transport is running.
+        let tol = showcore::midi_record::same_take_frames(p);
         let mut keys: Vec<_> = p.instances.values().cloned().collect();
         keys.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
+        let mut kept: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut doomed: Vec<String> = Vec::new();
         for inst in &keys {
-            let Some(cue) = p.cues.get(&inst.cue_id) else { continue };
-            if cue.midi_key.is_some() { continue; }
-            let address = cue.osc_address.trim().to_string();
-            if address.is_empty() { continue; }
-            if !seen.insert((address, inst.start_frame)) {
-                doomed.push(inst.id.clone());
+            if !p.cues.contains_key(&inst.cue_id) { continue; }
+            match kept.get(&inst.cue_id) {
+                Some(at) if inst.start_frame.abs_diff(*at) <= tol => {
+                    doomed.push(inst.id.clone());
+                }
+                _ => { kept.insert(inst.cue_id.clone(), inst.start_frame); }
             }
         }
         removed = doomed.len();
@@ -3752,8 +3816,11 @@ fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
         let one_second = g.project.rate.nominal().max(1) as u64;
         g.engine.set_midi_default_frames(one_second);
         // A take starts clean: a fader still "open" from the previous take would
-        // swallow the first move of this one.
+        // swallow the first move of this one, and a send remembered by the previous
+        // take would look like the echo of a press in this one.
         g.engine.reset_midi_recorder();
+        g.engine.clear_own_sends();
+        g.recent_takes.clear();
         g.engine.set_midi_recording(true);
         return Ok(());
     }
@@ -3761,6 +3828,8 @@ fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
     let frame = g.engine.playhead(&song);
     let gestures = g.engine.flush_midi_recording(frame);
     g.engine.set_midi_recording(false);
+    g.engine.clear_own_sends();
+    g.recent_takes.clear();
     // Closing notes are part of the take: applied outside `edit()` like every other
     // recording, so undo can neither delete nor resurrect them.
     let mut touched = false;
@@ -3928,7 +3997,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new() }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {

@@ -165,6 +165,12 @@ fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
 
     match g.phase {
         GesturePhase::Press => {
+            // A take already on this row at this instant is this press reported
+            // again (the key, then Resolume's `connect`). It must not be trimmed,
+            // re-initialised or duplicated: the block is already correct.
+            if let Some(id) = existing_take(project, &cue_id, g.start_frame) {
+                return Ok(Some(id));
+            }
             if continuous {
                 let id = new_instance(project, &cue_id, g.start_frame, default_frames)?;
                 if let Some(inst) = project.instances.get_mut(&id) {
@@ -245,6 +251,9 @@ pub fn record_connect_block(
     cue_id: &str,
     start_frame: u64,
 ) -> Result<String, ProjectError> {
+    // The echo of a take already on the row is that take, not a new one. Tested
+    // before the trim, which would otherwise shorten the very block it describes.
+    if let Some(id) = existing_take(project, cue_id, start_frame) { return Ok(id); }
     let default_frames = project.rate.nominal().max(1) as u64;
     let mode = project.cues.get(cue_id).map(|c| c.default_mode).unwrap_or_default();
     if mode != CueMode::Hold {
@@ -299,6 +308,30 @@ fn ensure_cue(
     Ok(id)
 }
 
+/// How close two blocks must be to be one take.
+///
+/// Resolume reports one press more than once — the key itself, then the `connect`
+/// it echoes — and those reports can be a frame or two apart. 60 ms is wide
+/// enough for every report of one press and far narrower than the gap between two
+/// taps on a pad.
+pub fn same_take_frames(project: &Project) -> u64 {
+    (project.rate.nominal().max(1) as u64 / 16).max(2)
+}
+
+/// The block that already holds `frame` as the start of the same take, if any.
+///
+/// Resolume reports one press more than once — the key itself, then the `connect`
+/// it echoes — and those reports can be a frame or two apart. Callers test this
+/// *before* trimming, because trimming a block and then discovering it was the
+/// same take would cut a real block down to its minimum length.
+pub fn existing_take(project: &Project, cue_id: &str, frame: u64) -> Option<String> {
+    let tol = same_take_frames(project);
+    project.instances.values()
+        .filter(|i| i.cue_id == cue_id && i.start_frame.abs_diff(frame) <= tol)
+        .map(|i| i.id.clone())
+        .min()
+}
+
 /// Append one recorded block on the cue's row.
 fn new_instance(
     project: &mut Project,
@@ -308,6 +341,11 @@ fn new_instance(
 ) -> Result<String, ProjectError> {
     let cue = project.cues.get(cue_id).cloned()
         .ok_or_else(|| ProjectError::UnknownFolder(cue_id.to_string()))?;
+    // One take per instant, asserted again here because `apply` fans a fader out
+    // to several cues and every path must collapse its own duplicates.
+    if let Some(id) = existing_take(project, cue_id, start_frame) {
+        return Ok(id);
+    }
     // Resolved per cue, never per control: one key may drive several addresses and
     // each cue must keep its own row, or three faders' blocks land on one lane.
     let track = project.ensure_row_for_cue(cue_id)?;
@@ -365,6 +403,52 @@ mod tests {
     fn gesture(k: &MidiControlKey, phase: GesturePhase, start: u64, dur: u64, v0: u8, v1: u8) -> Gesture {
         Gesture { key: k.clone(), channel: 1, kind: k.kind, phase, start_frame: start,
                   duration_frames: dur, value_start: v0, value_end: v1 }
+    }
+
+    #[test]
+    fn one_press_reported_twice_leaves_one_block() {
+        // The key arrives on our MIDI port and Resolume echoes the same action as
+        // a `connect`. With the transport stopped both land on the same frame, and
+        // the operator saw two blocks stacked on the row for one press.
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = key(60);
+        let first = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 30, 30, 100, 100))
+            .unwrap().unwrap();
+        let cue_id = p.instances[&first].cue_id.clone();
+        let again = record_connect_block(&mut p, &cue_id, 30).unwrap();
+        assert_eq!(first, again, "the echo is the same take, not a second block");
+        assert_eq!(p.instances.values().filter(|i| i.cue_id == cue_id).count(), 1);
+    }
+
+    #[test]
+    fn a_repeated_connect_at_one_instant_leaves_one_block() {
+        // Resolume also repeats the `connect` itself (observed twice for one click).
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("c1", "Clip");
+        c.folder_id = Some(p.active_folder_id.clone());
+        c.osc_address = "/composition/layers/1/clips/1/connect".into();
+        p.add_cue_to_folder(c, &p.active_folder_id.clone()).unwrap();
+        let a = record_connect_block(&mut p, "c1", 100).unwrap();
+        let b = record_connect_block(&mut p, "c1", 100).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(p.instances.values().filter(|i| i.cue_id == "c1").count(), 1);
+    }
+
+    #[test]
+    fn two_deliberate_presses_still_record_two_blocks() {
+        // The dedupe must not eat a real retrigger: a second of transport time
+        // between taps is far more than the tolerance.
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = key(60);
+        let a = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 0, 30, 100, 100))
+            .unwrap().unwrap();
+        let b = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 30, 30, 100, 100))
+            .unwrap().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(p.instances.values().filter(|i| i.recorded).count(), 2);
     }
 
     #[test]

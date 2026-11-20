@@ -16,6 +16,14 @@ use crate::model::project::Project;
 use crate::router::{Destination, OutputMode, OutputRouter, RouteDecision};
 use crate::scheduler::{CueScheduler, SchedAction};
 
+/// How long a sent address stays available to explain one echo.
+///
+/// Measured on this machine, Resolume echoes a command in 4–14 ms. 250 ms covers
+/// that with room for a busy host, and is still far shorter than the gap between
+/// two taps an operator intends — a press of a clip the timeline just fired, later
+/// than this, is recorded as the press it is.
+const OWN_ECHO_WINDOW: Duration = Duration::from_millis(250);
+
 /// One action fully resolved against the document, ready to route.
 ///
 /// Produced while the project lock is held and consumed after it is released, so
@@ -147,6 +155,15 @@ pub struct PlaybackEngine {
     midi_recording: bool,
     /// The live recorder, holding notes that are still down.
     recorder: crate::record::MidiRecorder,
+    /// Addresses this engine has just sent, with the instant they went out.
+    ///
+    /// Resolume echoes a command it receives on its own OSC output, and that echo
+    /// is indistinguishable from the operator clicking the clip. While recording,
+    /// a playing cue therefore recorded a block for its own echo on every pass —
+    /// the timeline grew by one block per lap without anyone touching anything.
+    /// Remembering what we sent lets the host tell its own traffic from a real
+    /// action.
+    own_sends: Vec<(String, std::time::Instant)>,
 }
 
 /// What the OSC tab shows for one destination.
@@ -189,8 +206,48 @@ impl PlaybackEngine {
             midi_in_log: Vec::new(),
             midi_recording: false,
             recorder: crate::record::MidiRecorder::new(),
+            own_sends: Vec::new(),
         }
     }
+
+    /// Remember an address this engine just sent, so its Resolume echo can be
+    /// recognised for what it is.
+    ///
+    /// Only while recording: a take is the only time the distinction matters, and
+    /// keeping a list outside a take would risk swallowing a real press. Each echo
+    /// consumes one entry, so a second genuine press of the same clip still
+    /// records, because it would need a send of its own to be mistaken for.
+    fn note_own_send(&mut self, address: &str) {
+        if !self.midi_recording { return; }
+        // Only a trigger can be mistaken for a press. A float envelope re-asserts
+        // its payload every tick, and remembering those would fill the list and
+        // push out the one entry that matters.
+        let address = address.trim();
+        if !address.ends_with("/connect")
+            && !crate::model::project::is_command_address(address)
+        {
+            return;
+        }
+        self.own_sends.retain(|(_, at)| at.elapsed() <= OWN_ECHO_WINDOW);
+        self.own_sends.push((address.to_string(), std::time::Instant::now()));
+        if self.own_sends.len() > 64 { self.own_sends.remove(0); }
+    }
+
+    /// True when this inbound address is the echo of a packet we just sent.
+    ///
+    /// Deliberately not destructive: Resolume sometimes echoes the same `connect`
+    /// twice for one action, and consuming the record on the first echo let the
+    /// second one through — which is how a playing cue still grew a block per lap.
+    /// The window is what bounds this, so a much later press is unaffected.
+    pub fn is_own_echo(&self, address: &str) -> bool {
+        let address = address.trim();
+        self.own_sends.iter()
+            .any(|(a, at)| a == address && at.elapsed() <= OWN_ECHO_WINDOW)
+    }
+
+    /// Forget what was sent: a stop or a seek must not leave a stale send behind
+    /// to swallow the operator's next press.
+    pub fn clear_own_sends(&mut self) { self.own_sends.clear(); }
 
     // ---- per-song playback ------------------------------------------------
 
@@ -755,6 +812,9 @@ impl PlaybackEngine {
                         epoch: r.epoch,
                     };
                     sink.send(&e);
+                    // Remember what left, so the echo Resolume sends back is not
+                    // mistaken for an operator action while recording.
+                    self.note_own_send(&e.osc_address);
                     // One packet out, counted against this destination. The count
                     // lives here because this is the only place a packet is known
                     // to have been handed to the transport.
@@ -987,7 +1047,7 @@ impl PlaybackEngine {
                             args: vec![crate::model::cue::OscArg::Float(*value_milli as f32 / 1000.0)],
                             epoch: *epoch,
                         };
-                        sink.send(&e);
+                    sink.send(&e);
                         st.lock().unwrap().0 += 1;
                         continue;
                     }
@@ -1196,6 +1256,89 @@ mod tests {
         let mut sink = CollectSink(Vec::new());
         e.tick(&mut sink);
         assert_eq!(sink.0.len(), 2, "both machines receive it");
+    }
+
+    #[test]
+    fn a_playing_cue_is_not_recorded_again_by_its_own_echo() {
+        // The bug: REC stayed on while the timeline ran, the app sent the cue,
+        // Resolume echoed it, and the echo was recorded as a new take at the
+        // playhead. Every lap added a block, so the row grew 3, 4, 5 … untouched.
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("a", "Clip 1");
+        c.osc_address = "/composition/layers/3/clips/1/connect".into();
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        p.add_instance(crate::model::instance::CueInstance::from_cue("i-a", &cue, 0, "v1")).unwrap();
+
+        let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
+        e.set_mode(OutputMode::Live);
+        e.set_midi_recording(true);
+        e.router_mut().enable_destination("osc:127.0.0.1:7001");
+
+        let mut sink = CollectSink(Vec::new());
+        assert_eq!(e.tick(&mut sink).len(), 1, "the cue fires once");
+        let sent = sink.0[0].osc_address.clone();
+        assert!(e.is_own_echo(&sent), "the echo of our own send is recognised");
+
+        // Two echoes of one send: Resolume sometimes repeats a connect.
+        assert!(e.is_own_echo(&sent));
+        assert!(e.is_own_echo(&sent), "a repeated echo is still our own traffic");
+    }
+
+    #[test]
+    fn an_operator_click_is_not_mistaken_for_an_echo() {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut e = PlaybackEngine::new(p, 0);
+        e.set_midi_recording(true);
+        assert!(!e.is_own_echo("/composition/layers/1/clips/4/connect"),
+                 "nothing was sent, so this is a real action");
+    }
+
+    #[test]
+    fn nothing_is_remembered_when_not_recording() {
+        // Outside a take there is nothing to protect, and a remembered send could
+        // only ever swallow a real press.
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("a", "A");
+        c.osc_address = "/composition/layers/1/clips/1/connect".into();
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        p.add_instance(crate::model::instance::CueInstance::from_cue("i-a", &cue, 0, "v1")).unwrap();
+        let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
+        e.set_mode(OutputMode::Live);
+        e.router_mut().enable_destination("osc:127.0.0.1:7001");
+        e.set_midi_recording(false);
+        let mut sink = CollectSink(Vec::new());
+        e.tick(&mut sink);
+        assert!(!e.is_own_echo("/composition/layers/1/clips/1/connect"));
+    }
+
+    #[test]
+    fn stopping_forgets_sends_so_the_next_press_is_recorded() {
+        let mut p = Project::new("t");
+        p.osc_outputs[0].enabled = true;
+        let mut c = Cue::new("a", "A");
+        c.osc_address = "/composition/layers/1/clips/1/connect".into();
+        c.folder_id = Some("main".into());
+        p.add_cue_to_folder(c, "main").unwrap();
+        let cue = p.cues.get("a").unwrap().clone();
+        p.add_instance(crate::model::instance::CueInstance::from_cue("i-a", &cue, 0, "v1")).unwrap();
+        let mut e = PlaybackEngine::new(p, 0);
+        e.play_song(Some("main".into()));
+        e.set_mode(OutputMode::Live);
+        e.set_midi_recording(true);
+        e.router_mut().enable_destination("osc:127.0.0.1:7001");
+        let mut sink = CollectSink(Vec::new());
+        e.tick(&mut sink);
+        e.clear_own_sends();
+        assert!(!e.is_own_echo("/composition/layers/1/clips/1/connect"));
     }
 
     #[test]

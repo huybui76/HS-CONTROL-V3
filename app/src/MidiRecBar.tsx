@@ -105,7 +105,7 @@ export default function MidiRecBar({
       <button
         className="mr-btn"
         data-testid="dedupe-cues"
-        title="gộp cue trùng địa chỉ + cùng thời điểm; không bao giờ đụng cue ghi từ MIDI"
+        title="gộp block trùng của cùng một cue trong vài frame (một lần bấm bị báo 2 lần); không đụng cue khác"
         onClick={() => {
           void api.dedupeCues()
             .then((n) => onStatus(n > 0 ? `đã gộp ${n} block trùng` : 'không có gì trùng'))
