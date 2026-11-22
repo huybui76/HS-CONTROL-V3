@@ -3,7 +3,7 @@ import { modalIsOpen } from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, makeMock, type AudioDiag, type Cue, type CueInstance, type Snapshot } from './api';
 import { formatTimecode, applyNudge } from './timecode';
-import { viewedFrame } from './uiFormat';
+import { selectedCueId, viewedFrame } from './uiFormat';
 import { shouldSuppressSelection } from './dragPayload';
 import Timeline from './Timeline';
 import MediaLibraryUnused from './MediaLibrary';
@@ -889,7 +889,7 @@ export default function App() {
             armedPorts={midiLive.ports}
             recording={midiLive.recording}
             learning={midiLive.learning}
-            selectedCueId={[...selected].find((id) => snap.cues.some((c) => c.id === id)) ?? null}
+            selectedCueId={selectedCueId(selected, snap.cues, instances)}
             onRecord={(on) => {
               void api.setMidiRecord(on)
                 .then(() => setMidiLive((m) => ({ ...m, recording: on })))

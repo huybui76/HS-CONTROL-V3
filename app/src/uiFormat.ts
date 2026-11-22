@@ -168,3 +168,15 @@ export function peakBinForClip(
   const idx = Math.floor((secs / Math.max(1e-9, media)) * bins);
   return Math.max(0, Math.min(bins - 1, idx));
 }
+
+export function selectedCueId(
+  selection: ReadonlySet<string>,
+  cues: ReadonlyArray<{ id: string }>,
+  instances: ReadonlyArray<{ id: string; cue_id: string }>,
+): string | null {
+  for (const id of selection) {
+    const cueId = instances.find(instance => instance.id === id)?.cue_id ?? id;
+    if (cues.some(cue => cue.id === cueId)) return cueId;
+  }
+  return null;
+}
