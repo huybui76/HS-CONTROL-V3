@@ -560,7 +560,11 @@ impl PlaybackEngine {
         Ok(())
     }
 
-    pub fn has_audio(&self) -> bool { self.backend.is_some() }
+    pub fn has_audio(&self) -> bool { self.backend.as_ref().is_some_and(|backend| backend.is_running()) }
+
+    pub fn audio_health_error(&self) -> Option<String> {
+        self.backend.as_ref().and_then(|backend| backend.health_error())
+    }
 
     /// Stop and drop the current backend.
     ///

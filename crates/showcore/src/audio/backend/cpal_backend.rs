@@ -11,7 +11,7 @@ use crate::audio::{
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub struct CpalBackend {
     info: BackendInfo,
@@ -22,7 +22,7 @@ pub struct CpalBackend {
     stop_tx: Option<std::sync::mpsc::Sender<()>>,
     frames: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
-    last_error: Arc<Mutex<Option<String>>>,
+    failed: Arc<AtomicBool>,
     /// Device name requested by the caller, if any. `start()` reopens by this name;
     /// without it every named request silently fell back to the default device.
     wanted_name: Option<String>,
@@ -52,7 +52,7 @@ impl CpalBackend {
             stop_tx: None,
             frames: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(false)),
-            last_error: Arc::new(Mutex::new(None)),
+            failed: Arc::new(AtomicBool::new(false)),
             wanted_name: None,
         })
     }
@@ -96,7 +96,7 @@ impl CpalBackend {
                 stop_tx: None,
                 frames: Arc::new(AtomicU64::new(0)),
                 running: Arc::new(AtomicBool::new(false)),
-                last_error: Arc::new(Mutex::new(None)),
+                failed: Arc::new(AtomicBool::new(false)),
                 wanted_name: Some(wanted.to_string()),
             }),
             // named device genuinely absent (or enumeration hung): use the default
@@ -104,7 +104,15 @@ impl CpalBackend {
         }
     }
 
-    pub fn last_error(&self) -> Option<String> { self.last_error.lock().unwrap().clone() }
+    fn can_start(&mut self) -> bool {
+        if self.thread.as_ref().is_some_and(|worker| worker.is_finished()) {
+            self.stop();
+        }
+        self.thread.is_none()
+    }
+    pub fn last_error(&self) -> Option<String> {
+        self.failed.load(Ordering::Acquire).then(|| "Audio stream failed or device disconnected".into())
+    }
 }
 
 /// Names of every output device the host reports, or an empty list if
@@ -135,17 +143,16 @@ impl AudioBackend for CpalBackend {
     fn describe(&self) -> BackendInfo { self.info.clone() }
 
     fn start(&mut self, mut sink: Box<dyn AudioSink>) -> Result<(), AudioError> {
-        if self.thread.is_some() { return Ok(()); }
+        if !self.can_start() { return Ok(()); }
         let frames = self.frames.clone();
-        let running = self.running.clone();
-        let err_slot = self.last_error.clone();
+        let running = Arc::new(AtomicBool::new(true));
+        let failed = Arc::new(AtomicBool::new(false));
+        let worker_running = running.clone();
+        let worker_failed = failed.clone();
         let self_wanted = self.wanted_name.clone();
-        let info_slot = Arc::new(Mutex::new(self.info.clone()));
-        let info_out = info_slot.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<BackendInfo, String>>();
 
-        running.store(true, Ordering::SeqCst);
         let handle = std::thread::Builder::new()
             .name("audio-device".into())
             .spawn(move || {
@@ -174,11 +181,11 @@ impl AudioBackend for CpalBackend {
                     channels,
                     buffer_frames: 512,
                 };
-                *info_slot.lock().unwrap() = info.clone();
 
                 let f = frames.clone();
-                let r = running.clone();
-                let e = err_slot.clone();
+                let r = worker_running.clone();
+                let error_running = worker_running.clone();
+                let error = worker_failed.clone();
                 let stream = device.build_output_stream(
                     &config,
                     move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
@@ -189,7 +196,10 @@ impl AudioBackend for CpalBackend {
                         sink.render(data, channels, sample_rate);
                         f.fetch_add((data.len() / channels.max(1) as usize) as u64, Ordering::Relaxed);
                     },
-                    move |err| { *e.lock().unwrap() = Some(err.to_string()); },
+                    move |_err| {
+                        error.store(true, Ordering::Release);
+                        error_running.store(false, Ordering::Release);
+                    },
                     None,
                 );
                 let stream = match stream {
@@ -202,7 +212,8 @@ impl AudioBackend for CpalBackend {
                 }
                 let _ = ready_tx.send(Ok(info));
                 // Keep the stream alive until asked to stop.
-                let _ = stop_rx.recv_timeout(std::time::Duration::from_secs(3600));
+                wait_for_stop(&stop_rx, &worker_failed, std::time::Duration::from_millis(25));
+                worker_running.store(false, Ordering::Release);
                 drop(stream);
             })
             .map_err(|e| AudioError::Backend(e.to_string()))?;
@@ -210,6 +221,8 @@ impl AudioBackend for CpalBackend {
         match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(Ok(info)) => {
                 self.info = info;
+                self.running = running;
+                self.failed = failed;
                 self.thread = Some(handle);
                 self.stop_tx = Some(stop_tx);
                 Ok(())
@@ -218,6 +231,13 @@ impl AudioBackend for CpalBackend {
             Err(_) => Err(AudioError::EnumerationTimeout),
         }
     }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+            && self.thread.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+
+    fn health_error(&self) -> Option<String> { self.last_error() }
 
     fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
@@ -241,4 +261,59 @@ struct CpalClock {
 impl AudioClockRef for CpalClock {
     fn frames_rendered(&self) -> u64 { self.frames.load(Ordering::SeqCst) }
     fn sample_rate(&self) -> u32 { self.sample_rate }
+}
+
+fn wait_for_stop(stop: &std::sync::mpsc::Receiver<()>, failed: &AtomicBool, interval: std::time::Duration) {
+    use std::sync::mpsc::RecvTimeoutError;
+    while !failed.load(Ordering::Acquire) {
+        match stop.recv_timeout(interval) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn b03_idle_worker_survives_check_interval_until_stop_or_disconnect() {
+        for send_stop in [true, false] {
+            let (stop_tx, stop_rx) = mpsc::channel();
+            let (ended_tx, ended_rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                wait_for_stop(&stop_rx, &AtomicBool::new(false), Duration::from_millis(5));
+                let _ = ended_tx.send(());
+            });
+            let result = ended_rx.recv_timeout(Duration::from_millis(45));
+            assert_eq!(result, Err(mpsc::RecvTimeoutError::Timeout));
+            if send_stop { stop_tx.send(()).unwrap(); }
+            drop(stop_tx);
+            ended_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn b03_finished_device_thread_does_not_block_restart() {
+        let mut backend = CpalBackend {
+            info: BackendInfo { name: "test".into(), sample_rate: 48_000, channels: 2, buffer_frames: 128 },
+            thread: Some(std::thread::spawn(|| {})),
+            stop_tx: Some(mpsc::channel().0),
+            frames: Arc::new(AtomicU64::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+            wanted_name: None,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !backend.thread.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(backend.can_start());
+        assert!(backend.thread.is_none());
+        assert!(backend.stop_tx.is_none());
+    }
 }

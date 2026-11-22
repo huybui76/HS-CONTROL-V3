@@ -72,6 +72,8 @@ pub trait AudioClockRef: Send {
 
 /// The whole platform surface for audio.
 pub trait AudioBackend: Send {
+    fn is_running(&self) -> bool { true }
+    fn health_error(&self) -> Option<String> { None }
     fn describe(&self) -> BackendInfo;
     fn start(&mut self, sink: Box<dyn AudioSink>) -> Result<(), AudioError>;
     fn stop(&mut self);

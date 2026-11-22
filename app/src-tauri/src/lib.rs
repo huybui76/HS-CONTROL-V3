@@ -3558,6 +3558,7 @@ fn audio_level(st: State<AppState>) -> serde_json::Value {
         // edit held it. Both are the numbers to watch while dragging a trim.
         "lock_wait_ms": g.mixer_handle.lock_wait_max_nanos.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
         "sync_ms": g.last_sync_us / 1000.0,
+        "health_error": g.engine.audio_health_error(),
         "device": g.engine.audio_backend_info().map(|i| i.name).unwrap_or_default(),
     })
 }

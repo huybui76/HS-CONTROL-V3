@@ -404,7 +404,8 @@ function AudioCard({
   useEffect(() => { void scan(); }, [scan]);
 
   const live = audio?.diag?.device ?? '';
-  const running = !!live;
+  const healthError = audio?.diag?.health_error;
+  const running = !!live && !healthError;
   // A device the operator picked but that is not currently open still has to be
   // visible in the list, or the select would silently jump back to "default".
   const options = useMemo(() => {
@@ -418,7 +419,7 @@ function AudioCard({
       <header>
         <h4>NGÕ RA AUDIO</h4>
         <span className="spacer" />
-        <span className={`st ${running ? 'ok' : 'off'}`}><i />{running ? 'BẬT' : 'TẮT'}</span>
+        <span className={`st ${running ? 'ok' : 'off'}`}><i />{healthError ? 'LỖI' : running ? 'BẬT' : 'TẮT'}</span>
         <button className="mini-btn" title="Quét lại thiết bị" disabled={scanning}
                 onClick={() => void scan()}>{scanning ? '…' : '↻'}</button>
       </header>
@@ -436,12 +437,12 @@ function AudioCard({
 
       <div className="row">
         <span className="counters" data-testid="audio-diag"
-              title={audio?.diag
+              title={healthError || (audio?.diag
                 ? `${audio.diag.device || 'no device'} · blocks ${audio.diag.blocks}`
                   + ` · active ${audio.diag.active ?? 0}`
                   + ` · giữ lock ${(audio.diag.sync_ms ?? 0).toFixed(2)}ms`
-                : 'audio not started'}>
-          {running
+                : 'audio not started')}>
+          {healthError ? 'Mất ngõ ra audio' : running
             ? `${live} · mất lock ${audio?.diag?.lock_misses ?? 0}`
             : 'chưa mở thiết bị'}
         </span>
