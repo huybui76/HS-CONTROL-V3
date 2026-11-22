@@ -220,3 +220,24 @@ test('U03 keeps a timeline menu inside the right and bottom edges', () =>
     await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
     await until(`!document.querySelector('${selector}')`);
   }));
+
+for (const [width,height] of [[900,560],[1280,720],[1440,850]]) {
+  test(`U02 fits root and essential controls at ${width}×${height}`, () =>
+    withBrowser(async ({js}) => {
+      const result = await js(`(() => {
+        const selectors = {
+          Play: '.tb2.play', Stop: '.tb2.stop', connection: '[data-testid=status]',
+          MIDI: '[data-testid=rec-toggle]', Save: '[data-testid=toolbar-save]',
+        };
+        const boxes = Object.fromEntries(Object.entries(selectors).map(([name,selector]) =>
+          [name,document.querySelector(selector)?.getBoundingClientRect().toJSON() ?? null]));
+        const widths = ['html','#root','.app'].map(selector=>document.querySelector(selector).scrollWidth);
+        return {boxes,widths};
+      })()`);
+      assert.deepEqual(result.widths, [width,width,width]);
+      for (const [name,box] of Object.entries(result.boxes)) {
+        assert.ok(box && box.width>0 && box.height>0 && box.left>=0 && box.top>=0
+          && box.right<=width && box.bottom<=height, `${name}: ${JSON.stringify(box)}`);
+      }
+    },width,height));
+}

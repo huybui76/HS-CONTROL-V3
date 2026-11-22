@@ -1064,6 +1064,17 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .topbars .mtop{padding:9px 10px}
 .topbars .mtop .cnt{margin-left:3px}
 
+.statusline [data-testid="status"]{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width: 1100px){
+  .topbars .logo{min-width:0;padding:0 8px;margin-right:4px}
+  .topbars .logo span{font-size:12px;letter-spacing:1px}
+  .topbars .mtop{padding:9px 6px;font-size:12px}
+  .topbars .row1r{gap:5px;padding:0 6px}
+  .topbars .opt-tc{display:none}
+  .topbars .row2 .track2{width:48px;flex-basis:48px}
+  .topbars .row2 .track2.vol{width:52px;flex-basis:52px}
+}
+
 
 /* ---------- selection policy ----------
    Dragging is the primary gesture in this app, and a drag looks exactly like

@@ -52,6 +52,7 @@ interface Props {
 
 export default function MenuBar(p: Props) {
   const [open, setOpen] = useState<string | null>(null);
+  const [saveSlot, setSaveSlot] = useState<HTMLSpanElement | null>(null);
   const [rates, setRates] = useState<
     { num: number; den: number; label: string; df: boolean }[]
   >([]);
@@ -165,7 +166,7 @@ export default function MenuBar(p: Props) {
           <div className="mwrap">
             <button className={`mtop${open === 'file' ? ' open' : ''}`} onClick={() => toggle('file')}>File</button>
             <div className={`drop${open === 'file' ? ' show' : ''}`} data-testid="file-menu">
-              <ProjectBar onChanged={() => {
+              <ProjectBar saveSlot={saveSlot} onChanged={() => {
                 p.onStatus('project changed');
                 p.onAfterChange();
               }} />
@@ -268,6 +269,7 @@ export default function MenuBar(p: Props) {
         <span className="grow" />
 
         <div className="row1r">
+          <span ref={setSaveSlot} />
           <span className="chip2 fps-chip" title="tốc độ khung hình (FPS)">
             <select className="rate-sel" data-testid="rate-select-2" value={rateSel}
                     onChange={async (e) => {

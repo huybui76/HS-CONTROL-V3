@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import Modal from './Modal';
 import { guardProjectReplacement } from './projectReplacement';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -6,7 +7,10 @@ import { api, type ProjectStatus, type RateOption } from './api';
 // Project lifecycle: New / Open / Save / Save As, plus a visible dirty marker and
 // an explicit unsaved-changes guard. The reference app blocks on a modal at quit;
 // this asks, but never silently discards.
-export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
+export default function ProjectBar({ onChanged, saveSlot }: {
+  onChanged: () => void;
+  saveSlot?: HTMLElement | null;
+}) {
   const [st, setSt] = useState<ProjectStatus | null>(null);
   const [msg, setMsg] = useState('');
   const [recover, setRecover] = useState(false);
@@ -210,12 +214,18 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
     catch (e) { setMsg(String(e)); }
   };
 
+  const saveTitle = st?.package ? `Ghi vào ${String(st.package).split('/').pop()} (⌘S)` : 'Lưu lần đầu (⌘S)';
   return (
     <div className="projbar" data-testid="project-bar">
+      {saveSlot && createPortal(
+        <button className="mini2" data-testid="toolbar-save" title={saveTitle}
+                onClick={() => doSave(false)}>Lưu</button>,
+        saveSlot,
+      )}
       <button onClick={doNew} data-testid="proj-new">File mới</button>
       <button onClick={doOpen} data-testid="proj-open">Mở file…</button>
       <button onClick={() => doSave(false)} data-testid="proj-save"
-              title={st?.package ? `Ghi vào ${String(st.package).split('/').pop()} (⌘S)` : 'Lưu lần đầu (⌘S)'}>Lưu</button>
+              title={saveTitle}>Lưu</button>
       <button onClick={() => doSave(true)} data-testid="proj-saveas">Lưu thành…</button>
       {recover && (
         <button className="recover" onClick={doRecover} data-testid="proj-recover"
