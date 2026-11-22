@@ -103,6 +103,7 @@ pub struct Inner {
     pub next_id: u64,
     /// Where the project package lives (set by save/load/open).
     pub package: Option<std::path::PathBuf>,
+    saved_hash: Option<String>,
     /// Cached waveform pyramids for the UI, keyed by media id.
     pub pyramids: std::collections::HashMap<String, PeakPyramid>,
     /// Timeline clipboard. Lives here, not in the UI, so it survives re-renders
@@ -967,7 +968,7 @@ fn spawn_tick_thread(
                         if autosave.reserve_periodic()
                             && !with_autosave_snapshot(&inner, |g| g.dirty.then(|| {
                                 let package = g.package.clone().unwrap_or_else(unsaved_autosave_dir);
-                                autosave.snapshot(package, &g.project)
+                                autosave.snapshot(package, &g.project, g.saved_hash.as_deref())
                             }), |snapshot| autosave.enqueue_periodic(snapshot))
                         {
                             autosave.release_periodic();
@@ -2300,19 +2301,35 @@ fn save_project_at(
         (g.package.clone(), g.project.clone(), g.revision)
     };
     project.name = project_name_for(&path);
+    let saved_hash = showcore::persist::project_content_hash(&project).map_err(|e| e.to_string())?;
+    let same_package = source.as_ref().is_some_and(|old| {
+        old == &path || old.canonicalize().ok().zip(path.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+    });
     showcore::persist::save_snapshot(source.as_deref(), &path, &project).map_err(|e| e.to_string())?;
-    let snapshot = {
+    let (snapshot, scratch) = {
         let mut g = st.lock();
+        if same_package && g.package == source {
+            g.saved_hash = Some(saved_hash.clone());
+        }
         if g.revision != revision || g.package != source {
             return Err("Đã lưu bản chụp ra đĩa. Project hiện tại đã thay đổi và chưa chuyển sang bản lưu.".into());
         }
+        let scratch = if source.is_none() {
+            Some(autosave.discard(unsaved_autosave_dir()))
+        } else {
+            source.filter(|old| *old != path && is_scratch_package(old))
+                .map(|old| autosave.discard(old))
+        };
         g.project.name = project.name;
         g.dirty = false;
         g.package = Some(path.clone());
+        g.saved_hash = Some(saved_hash);
         g.revision = g.revision.wrapping_add(1);
-        autosave.snapshot(path, &g.project)
+        (autosave.snapshot(path, &g.project, g.saved_hash.as_deref()), scratch)
     };
     let _ = autosave.write_and_wait(snapshot);
+    if let Some(scratch) = scratch { let _ = autosave.write_and_wait(scratch); }
     Ok(())
 }
 
@@ -2942,7 +2959,7 @@ fn quit_now(app: tauri::AppHandle) {
 fn project_status(st: State<AppState>) -> serde_json::Value {
     let g = st.lock();
     serde_json::json!({
-        "package": g.package.as_ref().map(|p| p.display().to_string()),
+        "package": g.package.as_ref().filter(|p| !is_scratch_package(p)).map(|p| p.display().to_string()),
         "dirty": g.dirty,
         "revision": g.revision.to_string(),
         "name": g.project.name,
@@ -2983,6 +3000,7 @@ fn replace_with_new_project(g: &mut Inner, name: String, confirmed: Option<&str>
     g.sync_project_rate();
     g.clear_audio_context();
     g.package = None;
+    g.saved_hash = None;
     g.dirty = false;
     g.history.clear();
     g.revision = g.revision.wrapping_add(1);
@@ -2998,40 +3016,68 @@ fn replace_with_new_project(g: &mut Inner, name: String, confirmed: Option<&str>
 fn autosave_now(st: State<AppState>, autosave: State<autosave::AutosaveWorker>) -> Result<Option<String>, String> {
     let snapshot = {
         let g = st.lock();
-        let Some(pkg) = g.package.clone() else { return Ok(None) };
-        autosave.snapshot(pkg, &g.project)
+        let pkg = g.package.clone().unwrap_or_else(unsaved_autosave_dir);
+        autosave.snapshot(pkg, &g.project, g.saved_hash.as_deref())
     };
     autosave.write_and_wait(snapshot).map(|path| path.map(|path| path.display().to_string()))
 }
 
-/// Is there an autosave newer than the saved document? (recovery prompt)
-#[tauri::command]
-fn recovery_available(st: State<AppState>) -> bool {
-    let g = st.lock();
-    g.package.as_ref().map(|p| showcore::persist::autosave_is_newer(p)).unwrap_or(false)
+fn recovery_package(package: Option<std::path::PathBuf>, scratch: &std::path::Path)
+    -> Option<std::path::PathBuf>
+{
+    let path = package.unwrap_or_else(|| scratch.to_owned());
+    showcore::persist::autosave_is_newer(&path).then_some(path)
 }
 
-/// Recover from the autosave mirror.
+fn available_recovery(package: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    match package {
+        Some(path) => recovery_package(Some(path), &unsaved_autosave_dir()),
+        None => recovery_package(None, &unsaved_autosave_dir())
+            .or_else(|| recovery_package(None, &legacy_unsaved_media_dir())),
+    }
+}
+
+#[tauri::command]
+fn recovery_available(st: State<AppState>) -> bool {
+    let package = st.lock().package.clone();
+    available_recovery(package).is_some()
+}
+
 #[tauri::command]
 fn recover_from_autosave(st: State<AppState>) -> Result<(), String> {
-    let pkg = { let g = st.lock(); g.package.clone() }.ok_or("no package")?;
+    let (package, revision) = {
+        let g = st.lock();
+        (g.package.clone(), g.revision.to_string())
+    };
+    let pkg = available_recovery(package).ok_or("Không tìm thấy bản khôi phục mới hơn")?;
     let l = showcore::persist::recover_autosave(&pkg).map_err(|e| e.to_string())?;
     let mut g = st.lock();
+    require_project_revision(&g, Some(&revision))?;
+    g.engine.stop_playing();
+    g.engine.clear_playheads();
+    g.clear_audio_context();
     g.project = l.project;
+    g.package = Some(pkg);
+    g.history.clear();
+    g.pyramids.clear();
     g.sync_project_rate();
+    g.reset_learn();
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
     touch(&mut g);
     Ok(())
 }
 
-/// Directory for the autosave of a project that has never been saved.
-///
-/// An unsaved project still has to survive a crash, so its mirror gets a stable
-/// scratch location instead of being skipped. It is deliberately outside the temp
-/// package used for media import, so "save" later does not move user media.
 fn unsaved_autosave_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("showcontrol-autosave-unsaved.showproj")
+}
+
+fn legacy_unsaved_media_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("showcontrol-untitled.showproj")
+}
+
+fn is_scratch_package(path: &std::path::Path) -> bool {
+    path == unsaved_autosave_dir() || path == legacy_unsaved_media_dir()
 }
 
 /// Delete the project file from disk by moving it to the Trash.
@@ -3095,18 +3141,13 @@ fn project_name_for(path: &std::path::Path) -> String {
 fn save_and_quit(
     app: tauri::AppHandle, st: State<AppState>, autosave: State<autosave::AutosaveWorker>,
 ) -> Result<(), String> {
-    let snapshot = {
-        let mut g = st.lock();
+    let path = {
+        let g = st.lock();
         if g.dirty {
-            let pkg = g.package.clone().ok_or("no package")?;
-            showcore::save_package(&pkg, &g.project).map_err(|e| e.to_string())?;
-            g.dirty = false;
-            Some(autosave.snapshot(pkg, &g.project))
+            Some(g.package.clone().filter(|p| !is_scratch_package(p)).ok_or("no package")?)
         } else { None }
     };
-    if let Some(snapshot) = snapshot {
-        let _ = autosave.write_and_wait(snapshot);
-    }
+    if let Some(path) = path { save_project_at(&st, path, &autosave)?; }
     app.exit(0);
     Ok(())
 }
@@ -3115,12 +3156,14 @@ fn save_and_quit(
 fn load_project(st: State<AppState>, path: String, revision: String) -> Result<(), String> {
     require_project_revision(&st.lock(), Some(&revision))?;
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+    let saved_hash = showcore::persist::project_content_hash(&l.project).map_err(|e| e.to_string())?;
     let mut g = st.lock();
     require_project_revision(&g, Some(&revision))?;
     g.engine.stop_playing();
     g.engine.clear_playheads();
     g.clear_audio_context();
     g.project = l.project;
+    g.saved_hash = Some(saved_hash);
     // The opened file becomes the document. Without this the app still believed it
     // had no file, so "Lưu" fell through to the "choose a name" branch and asked to
     // save as a new project instead of writing back to the file just opened.
@@ -3235,9 +3278,7 @@ fn relink_media(st: State<AppState>, media_id: String, path: String) -> Result<M
 fn import_media(st: State<AppState>, path: String) -> Result<MediaDto, String> {
     let pkg = {
         let g = st.lock();
-        g.package.clone().unwrap_or_else(|| {
-            std::env::temp_dir().join("showcontrol-untitled.showproj")
-        })
+        g.package.clone().unwrap_or_else(unsaved_autosave_dir)
     };
     std::fs::create_dir_all(&pkg).map_err(|e| e.to_string())?;
 
@@ -4335,7 +4376,7 @@ fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool
 
 
 fn initial_inner(project: Project, engine: PlaybackEngine) -> Inner {
-    Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }
+    Inner { engine, project, next_id: 0, package: None, saved_hash: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }
 }
 
 pub fn run() {
@@ -4647,6 +4688,17 @@ mod output_transport_tests {
 #[cfg(test)]
 mod project_replacement_tests {
     use super::*;
+
+    #[test]
+    fn b16_unnamed_project_can_find_its_worker_mirror() {
+        let scratch = tempfile::tempdir().unwrap();
+        let worker = autosave::AutosaveWorker::start().unwrap();
+        let project = Project::new("Unsaved draft");
+        worker.write_and_wait(worker.snapshot(scratch.path().to_owned(), &project, None)).unwrap();
+        let destination = recovery_package(None, scratch.path()).expect("scratch recovery destination");
+        assert!(showcore::persist::autosave_is_newer(&destination));
+        assert_eq!(showcore::persist::recover_autosave(&destination).unwrap().project, project);
+    }
 
     #[test]
     fn f01_an_edit_after_confirmation_preserves_the_current_project() {

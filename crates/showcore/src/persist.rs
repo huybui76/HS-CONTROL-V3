@@ -541,54 +541,82 @@ fn check_media_paths(dir: &Path, project: &Project) -> Result<(), ProjectError> 
     Ok(())
 }
 
-/// Autosave mirror — separate from user saves so a crash never corrupts the document.
-pub fn write_autosave(dir: &Path, project: &Project) -> Result<PathBuf, ProjectError> {
-    let ad = dir.join(AUTOSAVE_DIR);
-    std::fs::create_dir_all(&ad).map_err(|e| ProjectError::Malformed(e.to_string()))?;
-    let json = to_json(project)?;
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let p = ad.join("session.json");
-    let (tmp, mut file) = loop {
-        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let tmp = ad.join(format!(".session-{}-{id}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(ProjectError::Malformed(error.to_string())),
-        }
-    };
-    let written = file.write_all(json.as_bytes()).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(error) = written.and_then(|()| std::fs::rename(&tmp, &p)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ProjectError::Malformed(error.to_string()));
-    }
-    Ok(p)
+const AUTOSAVE_FORMAT: u64 = 1;
+
+pub fn project_content_hash(project: &Project) -> Result<String, ProjectError> {
+    Ok(crate::integrity::sha256_hex(to_json(project)?.as_bytes()))
 }
 
-/// True when an autosave exists that is newer than the saved manifest.
+pub fn write_autosave(dir: &Path, project: &Project) -> Result<PathBuf, ProjectError> {
+    let base = load_package(dir).ok()
+        .and_then(|loaded| project_content_hash(&loaded.project).ok());
+    write_autosave_based_on(dir, project, base.as_deref())
+}
+
+/// The saved hash is captured with the snapshot, before any later Save can
+/// change the manifest that this draft belongs to.
+pub fn write_autosave_based_on(
+    dir: &Path, project: &Project, base: Option<&str>,
+) -> Result<PathBuf, ProjectError> {
+    let directory = dir.join(AUTOSAVE_DIR);
+    std::fs::create_dir_all(&directory).map_err(io_error)?;
+    let file = directory.join("session.json");
+    let project = serde_json::from_str::<serde_json::Value>(&to_json(project)?)
+        .map_err(|error| ProjectError::Malformed(error.to_string()))?;
+    let data = serde_json::json!({
+        "autosave_format": AUTOSAVE_FORMAT,
+        "base_manifest_hash": base,
+        "project": project,
+    });
+    let json = serde_json::to_vec_pretty(&data).map_err(|error| ProjectError::Malformed(error.to_string()))?;
+    write_atomic(&file, &json).map_err(io_error)?;
+    Ok(file)
+}
+
+pub fn discard_autosave(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(AUTOSAVE_DIR).join("session.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn read_autosave(dir: &Path) -> Result<(Loaded, Option<Option<String>>), ProjectError> {
+    let file = dir.join(AUTOSAVE_DIR).join("session.json");
+    let text = std::fs::read_to_string(file).map_err(io_error)?;
+    let mut value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| ProjectError::Malformed(error.to_string()))?;
+    let base = if value.get("autosave_format").is_some() {
+        if value["autosave_format"].as_u64() != Some(AUTOSAVE_FORMAT) {
+            return Err(ProjectError::Malformed("unsupported autosave format".into()));
+        }
+        let base = value["base_manifest_hash"].as_str().map(str::to_owned);
+        value = value["project"].take();
+        Some(base)
+    } else {
+        None
+    };
+    let loaded = migrate(value)?;
+    check_media_paths(dir, &loaded.project)?;
+    Ok((loaded, base))
+}
+
+/// Recover a candidate from this saved revision, with a semantic comparison
+/// for mirrors written by older versions that did not record their base.
 pub fn autosave_is_newer(dir: &Path) -> bool {
-    let a = dir.join(AUTOSAVE_DIR).join("session.json");
-    let b = dir.join(MANIFEST);
-    match (std::fs::metadata(&a), std::fs::metadata(&b)) {
-        (Ok(ma), Ok(mb)) => match (ma.modified(), mb.modified()) {
-            (Ok(ta), Ok(tb)) => ta > tb,
-            _ => false,
-        },
-        (Ok(_), Err(_)) => true,
-        _ => false,
+    let Ok((mirror, base)) = read_autosave(dir) else { return false };
+    let Ok(saved) = load_package(dir) else { return true };
+    let (Ok(saved_hash), Ok(mirror_hash)) = (
+        project_content_hash(&saved.project), project_content_hash(&mirror.project),
+    ) else { return false };
+    if saved_hash == mirror_hash { return false; }
+    match base {
+        Some(base) => base.as_deref() == Some(&saved_hash),
+        None => mirror.project.revision >= saved.project.revision,
     }
 }
 
 pub fn recover_autosave(dir: &Path) -> Result<Loaded, ProjectError> {
-    let p = dir.join(AUTOSAVE_DIR).join("session.json");
-    let text = std::fs::read_to_string(&p).map_err(|e| ProjectError::Malformed(e.to_string()))?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| ProjectError::Malformed(e.to_string()))?;
-    let loaded = migrate(value)?;
-    check_media_paths(dir, &loaded.project)?;
-    Ok(loaded)
+    read_autosave(dir).map(|(loaded, _)| loaded)
 }
 
 /// Resolve a media reference to an absolute path, preferring the package copy.
@@ -721,6 +749,40 @@ mod tests {
     }
 
     #[test]
+    fn b16_recovery_checks_content_instead_of_file_clock() {
+        use std::time::{Duration, SystemTime};
+        let dir = tmpdir("autosave-content");
+        let saved = Project::new("Saved");
+        save_package(&dir, &saved).unwrap();
+        let mirror = write_autosave(&dir, &saved).unwrap();
+        let manifest = dir.join(MANIFEST);
+        let now = SystemTime::now();
+        std::fs::File::open(&manifest).unwrap().set_modified(now).unwrap();
+        std::fs::File::open(&mirror).unwrap()
+            .set_modified(now + Duration::from_secs(60)).unwrap();
+        let same_content = autosave_is_newer(&dir);
+        let draft = Project::new("Genuine draft");
+        write_autosave(&dir, &draft).unwrap();
+        std::fs::File::open(&mirror).unwrap()
+            .set_modified(now - Duration::from_secs(60)).unwrap();
+        let changed_content = autosave_is_newer(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((same_content, changed_content), (false, true));
+    }
+
+    #[test]
+    fn b16_a_draft_based_on_a_superseded_save_is_not_newer() {
+        let dir = tmpdir("autosave-base");
+        let saved = Project::new("Saved");
+        save_package(&dir, &saved).unwrap();
+        write_autosave(&dir, &Project::new("Draft")).unwrap();
+        assert!(autosave_is_newer(&dir));
+        save_package(&dir, &Project::new("Replacement manifest")).unwrap();
+        assert!(!autosave_is_newer(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn save_and_load_roundtrip() {
         let d = tmpdir("rt");
         let mut p = Project::new("My Show");
@@ -779,11 +841,13 @@ mod tests {
         let p = Project::new("A");
         save_package(&d, &p).unwrap();
         assert!(!autosave_is_newer(&d));
-        std::thread::sleep(std::time::Duration::from_millis(20));
         write_autosave(&d, &p).unwrap();
+        assert!(!autosave_is_newer(&d));
+        write_autosave(&d, &Project::new("Draft")).unwrap();
         assert!(autosave_is_newer(&d));
         let r = recover_autosave(&d).unwrap();
-        assert_eq!(r.project.name, "A");
+        assert_eq!(r.project.name, "Draft");
+        assert_eq!(load_package(&d).unwrap().project, p);
         std::fs::remove_dir_all(&d).ok();
     }
 

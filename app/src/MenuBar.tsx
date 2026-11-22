@@ -164,7 +164,10 @@ export default function MenuBar(p: Props) {
           <div className="mwrap">
             <button className={`mtop${open === 'file' ? ' open' : ''}`} onClick={() => toggle('file')}>File</button>
             <div className={`drop${open === 'file' ? ' show' : ''}`} data-testid="file-menu">
-              <ProjectBar onChanged={() => p.onStatus('project changed')} />
+              <ProjectBar onChanged={() => {
+                p.onStatus('project changed');
+                p.onAfterChange();
+              }} />
             </div>
           </div>
 

@@ -11,7 +11,8 @@ use showcore::Project;
 
 pub struct Snapshot {
     destination: PathBuf,
-    project: Project,
+    project: Option<Project>,
+    base: Option<String>,
     sequence: u64,
 }
 
@@ -37,7 +38,7 @@ impl AutosaveWorker {
         std::thread::Builder::new().name("project-autosave".into()).spawn(move || {
             let mut latest = HashMap::new();
             while let Ok(Job { snapshot, completion }) = receiver.recv() {
-                let Snapshot { destination, project, sequence } = snapshot;
+                let Snapshot { destination, project, sequence, base } = snapshot;
                 let last = latest.entry(destination.clone()).or_insert(0);
                 // A command can submit a later snapshot before a tick that already
                 // cloned an older one. Never let that older mirror replace it.
@@ -45,8 +46,13 @@ impl AutosaveWorker {
                     Ok(None)
                 } else {
                     *last = sequence;
-                    showcore::persist::write_autosave(&destination, &project)
-                        .map(Some).map_err(|error| error.to_string())
+                    match project {
+                        Some(project) => showcore::persist::write_autosave_based_on(
+                            &destination, &project, base.as_deref(),
+                        ).map(Some).map_err(|error| error.to_string()),
+                        None => showcore::persist::discard_autosave(&destination)
+                            .map(|()| None).map_err(|error| error.to_string()),
+                    }
                 };
                 if let Some(complete) = completion {
                     let _ = complete.send(result);
@@ -60,12 +66,16 @@ impl AutosaveWorker {
     }
 
     /// Create snapshots in the order of the project mutex's revisions.
-    pub fn snapshot(&self, destination: PathBuf, project: &Project) -> Snapshot {
-        Snapshot {
-            destination,
-            project: project.clone(),
-            sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
-        }
+    pub fn snapshot(&self, destination: PathBuf, project: &Project, base: Option<&str>) -> Snapshot {
+        self.snapshot_job(destination, Some(project.clone()), base.map(str::to_owned))
+    }
+
+    pub fn discard(&self, destination: PathBuf) -> Snapshot {
+        self.snapshot_job(destination, None, None)
+    }
+
+    fn snapshot_job(&self, destination: PathBuf, project: Option<Project>, base: Option<String>) -> Snapshot {
+        Snapshot { destination, project, base, sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1 }
     }
 
     pub fn reserve_periodic(&self) -> bool {
@@ -96,12 +106,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn b16_discarding_a_saved_scratch_ignores_late_older_writes() {
+        let worker = AutosaveWorker::start().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().to_owned();
+        let older = worker.snapshot(path.clone(), &Project::new("older"), None);
+        let current = worker.snapshot(path.clone(), &Project::new("current"), None);
+        worker.write_and_wait(current).unwrap();
+        worker.write_and_wait(worker.discard(path.clone())).unwrap();
+        worker.write_and_wait(older).unwrap();
+        assert!(!showcore::persist::autosave_is_newer(&path));
+    }
+
+    #[test]
     fn b07_a_late_older_snapshot_cannot_overwrite_the_latest_autosave() {
         let worker = AutosaveWorker::start().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_owned();
-        let older = worker.snapshot(path.clone(), &Project::new("older"));
-        let newer = worker.snapshot(path.clone(), &Project::new("newer"));
+        let older = worker.snapshot(path.clone(), &Project::new("older"), None);
+        let newer = worker.snapshot(path.clone(), &Project::new("newer"), None);
         assert!(worker.reserve_periodic());
         assert!(!worker.reserve_periodic(), "do not stack periodic writes");
         worker.enqueue_periodic(newer);
