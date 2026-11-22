@@ -783,6 +783,8 @@ pub fn percent_of(out_secs: f64, duration_secs: f64) -> f64 {
 
 // ---- the job runner --------------------------------------------------------
 
+type ChildHandle = Arc<Mutex<std::process::Child>>;
+
 /// Shared state of one convert run.
 pub struct Run {
     pub paused: AtomicBool,
@@ -791,14 +793,59 @@ pub struct Run {
     pub done: AtomicU64,
     inputs: BatchInputs,
     destinations: Mutex<HashSet<String>>,
-    /// ffmpeg child per running file id, so Cancel can kill them.
-    pub children: Mutex<HashMap<String, u32>>,
-    /// Temp file per running file id. On app exit the workers are killed, so
-    /// nobody is left to run their cleanup and the `.part` files are removed here.
-    pub parts: Mutex<HashMap<String, PathBuf>>,
+    children: Mutex<HashMap<u32, ChildHandle>>,
+    parts: Mutex<HashSet<PathBuf>>,
+}
+
+struct PartEntry<'a> {
+    run: &'a Run,
+    path: PathBuf,
+}
+
+impl Drop for PartEntry<'_> {
+    fn drop(&mut self) {
+        self.run.parts.lock().unwrap().remove(&self.path);
+    }
 }
 
 impl Run {
+    fn register_child(&self, child: ChildHandle) -> Option<u32> {
+        let id = child.lock().unwrap().id();
+        {
+            let mut children = self.children.lock().unwrap();
+            if !self.cancelled.load(Ordering::Relaxed) {
+                children.insert(id, child);
+                return Some(id);
+            }
+        }
+        // The child started before cancellation but was not yet in its snapshot.
+        // This worker owns reaping it. The registry is unlocked before waiting.
+        let mut child = child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+
+    fn request_cancel(&self) {
+        let children: Vec<_> = {
+            let children = self.children.lock().unwrap();
+            self.cancelled.store(true, Ordering::Release);
+            children.values().cloned().collect()
+        };
+        for child in children {
+            let mut child = child.lock().unwrap();
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    fn track_part(&self, path: &Path) -> PartEntry<'_> {
+        let path = path.to_owned();
+        self.parts.lock().unwrap().insert(path.clone());
+        PartEntry { run: self, path }
+    }
+
     #[cfg(test)]
     fn new(total: usize) -> Self {
         Self::with_inputs(total, [])
@@ -813,7 +860,7 @@ impl Run {
             inputs: BatchInputs::new(inputs),
             destinations: Mutex::new(HashSet::new()),
             children: Mutex::new(HashMap::new()),
-            parts: Mutex::new(HashMap::new()),
+            parts: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -860,11 +907,12 @@ fn lower_priority(cmd: &mut Command) {
 
 fn publish_part(run: &Run, part: tempfile::TempPath, destination: &Destination) -> Result<(), String> {
     let path = &destination.path;
-    std::fs::File::open(&part).and_then(|file| file.sync_all())
+    std::fs::OpenOptions::new().write(true).open(&part).and_then(|file| file.sync_all())
         .map_err(|error| format!("không ghi được {}: {error}", path.display()))?;
     if run.inputs.contains(path) {
         return Err(format!("đích trùng file nguồn của batch: {}", path.display()));
     }
+    if run.cancelled.load(Ordering::Acquire) { return Err("cancelled".into()); }
     let result = if destination.overwrite { part.persist(path) } else { part.persist_noclobber(path) };
     result.map_err(|error| format!("không đổi tên được {}: {}", path.display(), error.error))
 }
@@ -877,7 +925,6 @@ fn publish_part(run: &Run, part: tempfile::TempPath, destination: &Destination) 
 fn run_one(
     run: &Arc<Run>,
     ffmpeg: &Path,
-    src: &Path,
     destination: &Destination,
     args: &[String],
     duration_secs: f64,
@@ -887,8 +934,7 @@ fn run_one(
     let mut args = args.to_vec();
     let output = args.last_mut().ok_or("thiếu tham số đích FFmpeg")?;
     *output = part.display().to_string();
-    // Shutdown only sees paths that a job successfully created.
-    run.parts.lock().unwrap().insert(src.display().to_string(), part.to_path_buf());
+    let _entry = run.track_part(&part);
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args(&args)
@@ -896,13 +942,15 @@ fn run_one(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     lower_priority(&mut cmd);
+    if run.cancelled.load(Ordering::Acquire) { return Err("cancelled".into()); }
     let mut child = cmd.spawn().map_err(|e| format!("không chạy được FFmpeg: {e}"))?;
-    let id = child.id();
-    run.children.lock().unwrap().insert(src.display().to_string(), id);
+    let mut stderr = child.stderr.take();
+    let stdout = child.stdout.take();
+    let child = Arc::new(Mutex::new(child));
+    let id = run.register_child(child.clone()).ok_or("cancelled")?;
 
     // stderr is drained on its own thread: a full pipe would block FFmpeg, and the
     // tail of it is what the operator needs when a file fails.
-    let mut stderr = child.stderr.take();
     let err_tail = Arc::new(Mutex::new(String::new()));
     let tail_out = err_tail.clone();
     let err_thread = std::thread::spawn(move || {
@@ -913,7 +961,7 @@ fn run_one(
         }
     });
 
-    if let Some(out) = child.stdout.take() {
+    if let Some(out) = stdout {
         let reader = BufReader::new(out);
         for line in reader.lines().map_while(Result::ok) {
             if run.cancelled.load(Ordering::Relaxed) { break; }
@@ -923,9 +971,22 @@ fn run_one(
             }
         }
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = loop {
+        let waited = child.lock().unwrap().try_wait();
+        match waited {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    if status.is_err() {
+        let mut child = child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     let _ = err_thread.join();
-    run.children.lock().unwrap().remove(&src.display().to_string());
+    run.children.lock().unwrap().remove(&id);
+    let status = status?;
 
     if run.cancelled.load(Ordering::Relaxed) {
         return Err("cancelled".into());
@@ -937,27 +998,6 @@ fn run_one(
     }
     publish_part(run, part, destination)
 }
-
-/// Kill a running child by pid.
-pub fn kill_pid(pid: u32) {
-    #[cfg(unix)]
-    {
-        // SAFETY: kill(2) on a pid we spawned; a stale pid simply fails.
-        unsafe { libc_kill(pid as i32, 9) };
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
-    }
-}
-
-#[cfg(unix)]
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
-#[cfg(unix)]
-unsafe fn libc_kill(pid: i32, sig: i32) -> i32 { unsafe { kill(pid, sig) } }
 
 /// Check that `dir` can be written to, before starting a run that would fail on
 /// the first file. The message names the directory: "permission denied" alone does
@@ -977,6 +1017,21 @@ pub fn check_writable(dir: &Path) -> Result<(), String> {
 pub struct Store {
     pub files: Vec<ProbedFile>,
     pub run: Option<Arc<Run>>,
+}
+
+impl Store {
+    fn attach_run(&mut self, run: Arc<Run>) -> Result<(), String> {
+        if self.run.is_some() { return Err("đang convert".into()); }
+        begin_run_tally();
+        self.run = Some(run);
+        Ok(())
+    }
+
+    fn detach_run(&mut self, run: &Arc<Run>) {
+        if self.run.as_ref().is_some_and(|current| Arc::ptr_eq(current, run)) {
+            self.run = None;
+        }
+    }
 }
 
 /// Dialog state, shared with the background workers.
@@ -1049,16 +1104,8 @@ pub fn resume_cmd(st: &ConvertState) {
 }
 
 pub fn cancel_cmd(st: &ConvertState) {
-    let (run, pids) = {
-        let g = st.0.lock().unwrap();
-        let Some(run) = g.run.clone() else { return };
-        run.cancelled.store(true, Ordering::Relaxed);
-        let pids: Vec<u32> = run.children.lock().unwrap().values().copied().collect();
-        (run, pids)
-    };
-    for p in pids { kill_pid(p); }
-    // The runner threads observe `cancelled` and clean their own `.part` files.
-    let _ = run;
+    let run = { st.0.lock().unwrap().run.clone() };
+    if let Some(run) = run { run.request_cancel(); }
 }
 
 /// Kill every FFmpeg child and delete the temp files of an in-flight run.
@@ -1073,20 +1120,19 @@ pub fn shutdown(st: &ConvertState) {
         g.run.clone()
     };
     let Some(run) = run else { return };
-    run.cancelled.store(true, Ordering::Relaxed);
-    let pids: Vec<u32> = run.children.lock().unwrap().values().copied().collect();
-    for p in &pids { kill_pid(*p); }
-    // SIGKILL is immediate, but give the worker threads a beat to observe the
-    // cancel flag and drop their own temp files before the sweep below.
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    let parts: Vec<PathBuf> = run.parts.lock().unwrap().values().cloned().collect();
-    eprintln!("[convert] shutdown: killed {} child(ren), removing {} temp file(s)",
-              pids.len(), parts.len());
-    for p in parts { let _ = std::fs::remove_file(&p); }
-    run.parts.lock().unwrap().clear();
-    run.children.lock().unwrap().clear();
-    if let Ok(mut g) = st.0.lock() {
-        g.run = None;
+    run.request_cancel();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while run.done.load(Ordering::Acquire) < run.total.load(Ordering::Relaxed)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // A forced application exit can stop the workers before their destructors.
+    // Sweep only paths those jobs registered after exclusive creation.
+    let parts: Vec<_> = run.parts.lock().unwrap().iter().cloned().collect();
+    for part in parts { let _ = std::fs::remove_file(part); }
+    if let Ok(mut store) = st.0.lock() {
+        store.detach_run(&run);
     }
 }
 
@@ -1115,22 +1161,17 @@ pub fn start_cmd(
 
     let jobs: Vec<ProbedFile> = {
         let g = st.0.lock().unwrap();
-        if g.run.is_some() {
-            return Err("đang convert".into());
-        }
         g.files.iter().filter(|f| ids.iter().any(|i| i == &f.id)).cloned().collect()
     };
     if jobs.is_empty() {
         return Err("chưa chọn file nào".into());
     }
 
-    // One run at a time, so a single tally cell is honest.
-    begin_run_tally();
     let total = jobs.len();
     let run = Arc::new(Run::with_inputs(total, jobs.iter().map(|job| PathBuf::from(&job.path))));
     {
         let mut g = st.0.lock().unwrap();
-        g.run = Some(run.clone());
+        g.attach_run(run.clone())?;
     }
 
     let ffmpeg = PathBuf::from(&s.ffmpeg);
@@ -1157,7 +1198,7 @@ pub fn start_cmd(
                     let Some(job) = job else { break };
                     emit(&app, &job.id, FileStatus::Cancelled, 0.0, &run, None);
                     bump(3);
-                    run.done.fetch_add(1, Ordering::Relaxed);
+                    run.done.fetch_add(1, Ordering::Release);
                 }
                 break;
             }
@@ -1194,7 +1235,7 @@ pub fn start_cmd(
                 reveal_dir(&out3);
             }
             if let Some(state) = app3.try_state::<ConvertState>() {
-                state.0.lock().unwrap().run = None;
+                state.0.lock().unwrap().detach_run(&run3);
             }
             break;
         }
@@ -1245,13 +1286,13 @@ fn process_one(
     if run.cancelled.load(Ordering::Relaxed) {
         emit(app, &job.id, FileStatus::Cancelled, 0.0, run, None);
         bump(3);
-        run.done.fetch_add(1, Ordering::Relaxed);
+        run.done.fetch_add(1, Ordering::Release);
         return;
     }
     if let Some(err) = &job.error {
         emit(app, &job.id, FileStatus::Error, 0.0, run, Some(err.clone()));
         bump(1);
-        run.done.fetch_add(1, Ordering::Relaxed);
+        run.done.fetch_add(1, Ordering::Release);
         return;
     }
     let src = PathBuf::from(&job.path);
@@ -1261,7 +1302,7 @@ fn process_one(
     let Some(destination) = plan else {
         emit(app, &job.id, FileStatus::Skipped, 0.0, run, Some("đã tồn tại".into()));
         bump(2);
-        run.done.fetch_add(1, Ordering::Relaxed);
+        run.done.fetch_add(1, Ordering::Release);
         return;
     };
     let dest = &destination.path;
@@ -1269,7 +1310,7 @@ fn process_one(
         if let Err(e) = std::fs::create_dir_all(parent) {
             emit(app, &job.id, FileStatus::Error, 0.0, run, Some(e.to_string()));
             bump(1);
-            run.done.fetch_add(1, Ordering::Relaxed);
+            run.done.fetch_add(1, Ordering::Release);
             return;
         }
     }
@@ -1284,7 +1325,7 @@ fn process_one(
     let app2 = app.clone();
     let id2 = job.id.clone();
     let run2 = run.clone();
-    let result = run_one(run, ffmpeg, &src, &destination, &args, job.duration_sec, |pct| {
+    let result = run_one(run, ffmpeg, &destination, &args, job.duration_sec, |pct| {
         let now = std::time::Instant::now();
         if (pct - last_pct).abs() >= 1.0 || now.duration_since(last_emit).as_millis() >= 125 {
             last_pct = pct;
@@ -1292,8 +1333,6 @@ fn process_one(
             emit(&app2, &id2, FileStatus::Running, pct, &run2, None);
         }
     });
-    // The temp file is gone on every path (renamed, deleted by run_one, or killed).
-    run.parts.lock().unwrap().remove(&src.display().to_string());
     match result {
         Ok(()) => {
             emit(app, &job.id, FileStatus::Done, 100.0, run, None);
@@ -1308,7 +1347,7 @@ fn process_one(
             bump(1);
         }
     }
-    run.done.fetch_add(1, Ordering::Relaxed);
+    run.done.fetch_add(1, Ordering::Release);
 }
 
 /// Reset the tallies at the start of a run.
@@ -1590,6 +1629,80 @@ Encoders:
     }
 
     #[test]
+    fn b19_run_registration_is_atomic() {
+        let store = Mutex::new(Store::default());
+        let gate = std::sync::Barrier::new(2);
+        let count = std::thread::scope(|scope| {
+            let contender = || {
+                let run = Arc::new(Run::new(1));
+                gate.wait();
+                store.lock().unwrap().attach_run(run).is_ok()
+            };
+            let first = scope.spawn(contender);
+            let second = contender();
+            usize::from(first.join().unwrap()) + usize::from(second)
+        });
+        assert_eq!(count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b19_cancel_reaps_a_child_spawned_before_registration() {
+        let fixture = tempfile::tempdir().unwrap();
+        let run = Run::new(1);
+        let gate = std::sync::Barrier::new(2);
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let child = Command::new("/bin/sleep").arg("30").current_dir(fixture.path())
+                    .spawn().unwrap();
+                let child = Arc::new(Mutex::new(child));
+                gate.wait();
+                gate.wait();
+                let registered = run.register_child(child.clone()).is_some();
+                let mut child = child.lock().unwrap();
+                let alive = child.try_wait().unwrap().is_none();
+                if alive {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                (registered, alive)
+            });
+            gate.wait();
+            run.request_cancel();
+            gate.wait();
+            worker.join().unwrap()
+        });
+        assert_eq!(result, (false, false));
+        assert!(run.children.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b19_failed_publish_releases_its_child_and_part() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let ffmpeg = root.join("fake-ffmpeg");
+        std::fs::write(&ffmpeg, b"#!/bin/sh\nfor output do :; done\nprintf converted > \"$output\"\n").unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let src = root.join("track.mp3");
+        let dest = root.join("track.wav");
+        std::fs::write(&src, b"source fixture").unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("sentinel"), b"preserve").unwrap();
+        let run = Arc::new(Run::new(1));
+        let result = run_one(&run, &ffmpeg, &Destination { path: dest.clone(), overwrite: true },
+            &[dest.to_string_lossy().into_owned()], 1.0, |_| {});
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(dest.join("sentinel")).unwrap(), b"preserve");
+        assert!(!std::fs::read_dir(root).unwrap().any(|entry| {
+            entry.unwrap().path().extension().is_some_and(|extension| extension == "part")
+        }));
+        assert!(run.children.lock().unwrap().is_empty());
+        assert!(run.parts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn b09_parallel_jobs_reserve_distinct_outputs_under_all_conflict_policies() {
         let fixture = tempfile::tempdir().unwrap();
         let sources = ["a", "b"].map(|dir| {
@@ -1702,7 +1815,7 @@ Encoders:
         let dest = root.join("track.wav");
         std::fs::write(&src, b"source fixture").unwrap();
         check_writable(root).unwrap();
-        run_one(&Arc::new(Run::new(1)), &ffmpeg, &src, &Destination { path: dest.clone(), overwrite: true },
+        run_one(&Arc::new(Run::new(1)), &ffmpeg, &Destination { path: dest.clone(), overwrite: true },
             &[dest.to_string_lossy().into_owned()], 1.0, |_| {}).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"converted");
         assert_eq!(std::fs::read(probe).unwrap(), b"probe sentinel");
