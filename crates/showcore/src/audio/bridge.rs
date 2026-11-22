@@ -13,6 +13,7 @@ use std::sync::Arc;
 use super::mixer::Mixer;
 use super::{AudioSink, SourceFormat};
 use crate::audio::source::AudioSource;
+use crate::time::Rate;
 
 /// Published show position, stored as (frame * 1e6) in a u64.
 pub struct AudioBridge {
@@ -32,6 +33,8 @@ pub struct AudioBridge {
     /// Longest single callback work time, in nanoseconds.
     pub max_work_nanos: Arc<AtomicU64>,
     pos_micro: Arc<AtomicU64>,
+    transport_rate: Arc<AtomicU64>,
+    transport_version: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     /// Observed peak output level (0..1), for diagnostics.
     peak_milli: Arc<AtomicU64>,
@@ -46,6 +49,8 @@ impl AudioBridge {
     pub fn new() -> Self {
         AudioBridge {
             pos_micro: Arc::new(AtomicU64::new(0)),
+            transport_rate: Arc::new(AtomicU64::new(0)),
+            transport_version: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(false)),
             peak_milli: Arc::new(AtomicU64::new(0)),
             stale_renders: Arc::new(AtomicU64::new(0)),
@@ -65,6 +70,25 @@ impl AudioBridge {
     pub fn publish(&self, frame: f64) {
         let micro = (frame.max(0.0) * 1_000_000.0) as u64;
         self.pos_micro.store(micro, Ordering::Release);
+    }
+
+    /// The desktop clock is the single writer. Publish its fraction and position
+    /// together so a callback cannot apply the new rate to an old frame.
+    pub fn publish_transport(&self, frame: f64, rate: Rate) {
+        self.transport_version.fetch_add(1, Ordering::SeqCst);
+        self.transport_rate.store((u64::from(rate.num) << 32) | u64::from(rate.den), Ordering::SeqCst);
+        self.pos_micro.store((frame.max(0.0) * 1_000_000.0) as u64, Ordering::SeqCst);
+        self.transport_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn transport_snapshot(&self) -> Option<(f64, Option<Rate>)> {
+        let first = self.transport_version.load(Ordering::SeqCst);
+        if first & 1 != 0 { return None; }
+        let packed = self.transport_rate.load(Ordering::SeqCst);
+        let frame = self.pos_micro.load(Ordering::SeqCst) as f64 / 1_000_000.0;
+        if first != self.transport_version.load(Ordering::SeqCst) { return None; }
+        let rate = (packed != 0).then(|| Rate::new((packed >> 32) as u32, packed as u32));
+        Some((frame, rate))
     }
 
     pub fn position(&self) -> f64 {
@@ -101,6 +125,8 @@ impl Clone for AudioBridge {
     fn clone(&self) -> Self {
         AudioBridge {
             pos_micro: self.pos_micro.clone(),
+            transport_rate: self.transport_rate.clone(),
+            transport_version: self.transport_version.clone(),
             running: self.running.clone(),
             peak_milli: self.peak_milli.clone(),
             stale_renders: self.stale_renders.clone(),
@@ -124,6 +150,10 @@ impl Default for AudioBridge {
 /// Anything that can render a block from a show position.
 pub trait MixerHandle: Send + 'static {
     fn render_block(&mut self, show_frame: f64, out: &mut [f32], channels: u16, sample_rate: u32) -> f64;
+    fn render_clocked_block(&mut self, frame: f64, rate: Option<Rate>, out: &mut [f32], channels: u16, sample_rate: u32) -> f64 {
+        let _ = rate;
+        self.render_block(frame, out, channels, sample_rate)
+    }
     fn add_source(&mut self, id: String, source: Box<dyn AudioSource>, start_frame: u64, duration_frames: u64);
     /// Register a source that begins `source_offset` frames into the file.
     ///
@@ -150,7 +180,10 @@ impl<M: MixerHandle> AudioSink for BridgeSink<M> {
             for s in out.iter_mut() { *s = 0.0; }
             return;
         }
-        let pos = self.bridge.position();
+        let Some((pos, rate)) = self.bridge.transport_snapshot() else {
+            out.fill(0.0);
+            return;
+        };
         if pos == self.last_pos {
             self.bridge.stale_renders.fetch_add(1, Ordering::Relaxed);
         }
@@ -180,7 +213,7 @@ impl<M: MixerHandle> AudioSink for BridgeSink<M> {
         self.last_pos = pos;
         self.bridge.callbacks.fetch_add(1, Ordering::Relaxed);
         let work_start = std::time::Instant::now();
-        self.mixer.render_block(pos, out, channels, sample_rate);
+        self.mixer.render_clocked_block(pos, rate, out, channels, sample_rate);
         // Callback work that exceeds its own period cannot be absorbed: the device
         // underruns. This is the signal that catches a stall INSIDE the callback,
         // which the arrival-interval check above is blind to.
@@ -286,6 +319,10 @@ impl SharedMixer {
 
 impl MixerHandle for SharedMixer {
     fn render_block(&mut self, show_frame: f64, out: &mut [f32], channels: u16, sample_rate: u32) -> f64 {
+        self.render_clocked_block(show_frame, None, out, channels, sample_rate)
+    }
+
+    fn render_clocked_block(&mut self, show_frame: f64, rate: Option<Rate>, out: &mut [f32], channels: u16, sample_rate: u32) -> f64 {
         // `try_lock` keeps the audio callback from ever blocking on the UI.
         // If the lock is contended we output silence for this block and let the
         // mixer's position logic absorb it on the next one.
@@ -302,6 +339,7 @@ impl MixerHandle for SharedMixer {
                     let q = m.quality();
                     m.set_device_rate(sample_rate, q);
                 }
+                if let Some(rate) = rate { m.update_show_rate(rate); }
                 let next = m.render_at(show_frame, out, channels, sample_rate);
                 // Republish the counters the UI polls, so `audio_level` never has
                 // to lock the mixer.
@@ -346,6 +384,10 @@ impl MixerHandle for Mixer {
     fn render_block(&mut self, show_frame: f64, out: &mut [f32], channels: u16, sample_rate: u32) -> f64 {
         self.render_at(show_frame, out, channels, sample_rate)
     }
+    fn render_clocked_block(&mut self, frame: f64, rate: Option<Rate>, out: &mut [f32], channels: u16, sample_rate: u32) -> f64 {
+        if let Some(rate) = rate { self.update_show_rate(rate); }
+        self.render_at(frame, out, channels, sample_rate)
+    }
     fn add_source(&mut self, id: String, source: Box<dyn AudioSource>, start_frame: u64, duration_frames: u64) {
         self.add_source_at(id, source, start_frame, duration_frames, 0);
     }
@@ -365,6 +407,31 @@ impl MixerHandle for Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b04_shared_mixer_reanchors_with_the_published_rational_rate() {
+        use crate::audio::source::SilentSource;
+        use crate::time::Rate;
+        let bridge = AudioBridge::new();
+        let mut mixer = SharedMixer::new(Rate::FPS_30);
+        mixer.add_source("clip".into(), Box::new(SilentSource::new(
+            SourceFormat { sample_rate: 48_000, channels: 1 }, 200_000,
+        )), 0, 300);
+        let mut callback = bridge.sink(mixer.clone());
+        bridge.set_running(true);
+        for (rate, frame, expected) in [
+            (Rate::FPS_25, 25, 48_000),
+            (Rate::FPS_24, 24, 48_000),
+            (Rate::FPS_29_97, 30, 48_048),
+            (Rate::FPS_30, 30, 48_000),
+        ] {
+            bridge.publish_transport(f64::from(frame), rate);
+            callback.render(&mut [0.0; 8], 1, 48_000);
+            let mix = mixer.inner_mut();
+            assert_eq!(mix.voices()[0].src_cursor, f64::from(expected + 8), "{rate:?}");
+            assert_eq!(mix.rate(), rate);
+        }
+    }
 
     #[test]
     fn publish_and_read_position() {

@@ -248,6 +248,20 @@ impl AppState {
 }
 
 impl Inner {
+    fn publish_audio_position(&self) {
+        if let Some(bridge) = &self.audio_bridge {
+            bridge.publish_transport(self.engine.clock_position_for_audio(), self.engine.clock().rate());
+        }
+    }
+
+    fn sync_project_rate(&mut self) {
+        let rate = self.project.rate;
+        if self.engine.clock().rate() != rate {
+            self.engine.set_rate(rate);
+        }
+        self.publish_audio_position();
+    }
+
     fn publish_transport_start(&mut self) {
         self.engine.clear_own_sends();
         self.sync_timeline_audio();
@@ -839,9 +853,6 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>, log: Arc<Mutex<Vec<(f64, String)>
                         }
                         if touched { g.touch_performance(); }
                     }
-                    if let Some(b) = &g.audio_bridge {
-                        b.publish(g.engine.clock_position_for_audio());
-                    }
                     // Chase runs BEFORE the playing check: incoming timecode is what
                     // starts the transport in the first place. Nesting this inside
                     // "if playing" made chase dead code from a stopped state.
@@ -860,6 +871,7 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>, log: Arc<Mutex<Vec<(f64, String)>
                         }
                         _ => {}
                     }
+                    g.publish_audio_position();
                     // Tell the mixer which song may sound.
                     //
                     // This is the single gate for two bugs: audio from the previous
@@ -2215,8 +2227,7 @@ fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::V
     g.history.clear();
     g.dirty = false;
     g.revision = g.revision.wrapping_add(1);
-    let r = g.project.rate;
-    g.engine.set_rate(r);
+    g.sync_project_rate();
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
     Ok(serde_json::json!({
@@ -2253,7 +2264,7 @@ fn set_rate(st: State<AppState>, num: u32, den: u32, drop_frame: bool) -> Result
     let mut g = st.lock();
     g.project.rate = rate;
     g.project.drop_frame = drop_frame;
-    g.engine.set_rate(rate);
+    g.sync_project_rate();
     g.reset_learn();
     touch(&mut g);
     Ok(())
@@ -2819,6 +2830,7 @@ fn undo(st: State<AppState>) -> bool {
     let cur = g.project.clone();
     if let Some(prev) = g.history.undo(&cur) {
         g.project = prev;
+        g.sync_project_rate();
         let s = g.project.clone();
         g.engine.replace_project(s);
         touch(&mut g);
@@ -2833,6 +2845,7 @@ fn redo(st: State<AppState>) -> bool {
     let cur = g.project.clone();
     if let Some(next) = g.history.redo(&cur) {
         g.project = next;
+        g.sync_project_rate();
         let s = g.project.clone();
         g.engine.replace_project(s);
         touch(&mut g);
@@ -2878,6 +2891,7 @@ fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
     g.engine.stop();
     g.engine.play_song(None);
     g.engine.clear_playheads();
+    g.sync_project_rate();
     g.mixer_handle.inner_mut().take_voices();
     g.mixer_handle.inner_mut().clear_preview();
     g.mixer_handle.inner_mut().set_audible_song(None);
@@ -2918,6 +2932,7 @@ fn recover_from_autosave(st: State<AppState>) -> Result<(), String> {
     let l = showcore::persist::recover_autosave(&pkg).map_err(|e| e.to_string())?;
     let mut g = st.lock();
     g.project = l.project;
+    g.sync_project_rate();
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
     touch(&mut g);
@@ -3025,8 +3040,7 @@ fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
     g.history.clear();
     g.dirty = false;
     g.revision = g.revision.wrapping_add(1);
-    let r = g.project.rate;
-    g.engine.set_rate(r);
+    g.sync_project_rate();
     g.reset_learn();
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
@@ -3265,6 +3279,7 @@ fn start_audio(st: &State<AppState>) -> Result<(), String> {
         g.audio_device = Some(backend.describe().name);
         g.engine.attach_audio(Box::new(backend)).map_err(|e| e.to_string())?;
     }
+    g.publish_audio_position();
     if let Some(b) = &g.audio_bridge { b.set_running(true); }
     g.set_audible_now();
     Ok(())

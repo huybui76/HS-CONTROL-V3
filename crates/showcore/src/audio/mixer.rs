@@ -240,6 +240,20 @@ impl Mixer {
     pub fn voice_count(&self) -> usize { self.voices.len() }
     /// Project rate this mixer uses for clip positions. Read by the schedule to
     /// tell a trim (mapping preserved) from a move (mapping changed).
+    pub(crate) fn update_show_rate(&mut self, rate: Rate) {
+        if self.rate == rate { return; }
+        let scale = rate.as_f64() / self.rate.as_f64();
+        self.rate = rate;
+        for voice in &mut self.voices {
+            if voice.is_preview() {
+                voice.rendered_frames *= scale;
+            } else {
+                voice.src_cursor = f64::NAN;
+                voice.hist_frames = 0;
+            }
+        }
+    }
+
     pub fn rate(&self) -> Rate { self.rate }
 
     /// Select resampler quality. Higher taps cost CPU linearly.
