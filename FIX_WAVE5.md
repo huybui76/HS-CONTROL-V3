@@ -1,6 +1,6 @@
 # Đợt 5 · Frontend và UI
 
-Nhánh `fix/wave5-ui` tạo từ `fix/wave4-midi-rec` tại `f3e5c12`. Commit này chưa có trong `main` khi tạo nhánh. Công việc dừng tại điểm quyết định SMPTE của F07.
+Nhánh `fix/wave5-ui` tạo từ `fix/wave4-midi-rec` tại `f3e5c12`. Commit này chưa có trong `main` khi tạo nhánh.
 
 | Mục | Trạng thái | Commit | Test hồi quy |
 | --- | --- | --- | --- |
@@ -14,40 +14,57 @@ Nhánh `fix/wave5-ui` tạo từ `fix/wave4-midi-rec` tại `f3e5c12`. Commit n�
 | F08 | Đã sửa | `ef7ddf5` | Sự kiện chuột trên SVG xóa điểm bằng double-click rồi click một lần ở vùng trống để thêm điểm. |
 | U03 | Đã sửa | `1ccb807` | Browser mock phát sự kiện chuột phải cách mép timeline 3 px theo cả hai trục, đo toàn bộ menu và kiểm đóng bằng Escape. |
 | U02 | Đã sửa | `40296fc` | Browser mock đo root và từng nút Play, Stop, trạng thái kết nối core, MIDI REC và Lưu ở 900×560, 1280×720, 1440×850. Root từng rộng 1.045 px ở cửa sổ 900 px. Sau sửa, root có chiều rộng bằng viewport ở cả ba kích thước. |
-| F07 | Parser đã sửa. Anchor chờ quyết định. | `627ca19` | Browser mock nhập hai vector 29.97 DF qua Inspector và kiểm IPC cùng nhãn hiển thị lại. Nhãn bị bỏ qua theo SMPTE báo lỗi và giữ giá trị đã lưu. Test Node thêm biên phút thứ 10, 59.94 DF và các rate non-drop. |
-| U06 | Hoãn | — | Chưa mô phỏng Quit giữa batch hoặc kiểm dọn staging. |
-| U04 | Hoãn | — | Chưa chạy fixture cue 10 phút ở 200 px/frame, 30 fps. |
+| F07 | Đã sửa | `627ca19`, `0df0ba9` | Browser mock và test Node đối chiếu nhãn DF với core. UDP loopback kiểm anchor một lần mỗi epoch, độc lập với block. Test engine kiểm phạm vi bài, SAFE/LIVE, LTC chase và nhả Hold về đích ban đầu khi mất LTC. |
+| U06 | Đã sửa | `8780448` | Browser mock kiểm Cmd+Q với lựa chọn chờ hoặc hủy, và sự kiện yêu cầu thoát từ native. Test Rust hủy giữa batch, kiểm dọn staging và chỉ dọn thư mục mồ côi có dấu nhận diện khi khởi động lại. |
+| U04 | Đã sửa | `44b78f3` | Browser mock đo cùng fixture trước và sau. Test hồi quy đếm số lệnh `stroke()` và kiểm phần cue còn hiển thị vẫn có sọc. |
 
 ## Kiểm chứng
 
 Mỗi mục đã sửa có test thất bại trên mã cũ trước khi áp dụng bản sửa. Sau từng mục đã chạy `bash tools/check.sh`, `cargo test` cho `crates/showcore` và `app/src-tauri`, `npx tsc --noEmit` trong `app`, và bộ test frontend Node.
 
-Lần chạy cuối có 724 test showcore, 48 test Tauri, 192 test frontend Node và 10 test browser mock đạt. Ba test Tauri có đánh dấu `ignored`. Dùng Edge có sẵn và Node test runner để chạy browser mock, với Vite phục vụ app ở cổng 5193.
+Lần chạy cuối có 726 test showcore, 50 test Tauri, 192 test frontend Node và 15 test browser đạt, gồm test hiệu năng U04. Bộ Tauri mặc định bỏ qua ba test cần công cụ hoặc fixture ngoài. Hai test PDF dùng Poppler đã được chạy riêng và đạt. Test LibreOffice cần `HS_DOCUMENT_FIXTURES`.
 
 ### Số đo U04
 
-| Fixture | Thời gian `draw` | Số frame rớt |
-| --- | --- | --- |
-| Trước sửa, 10 phút, 200 px/frame, 30 fps | Chưa đo | Chưa đo |
-| Sau sửa, cùng fixture | Chưa đo | Chưa đo |
+Edge headless trên Apple M1 Max, cửa sổ 1280×720 và canvas rộng 846 CSS px. Fixture có cue ẩn dài 10 phút ở 30 fps (18.000 frame), zoom 200 px/frame và còn 50 px nhìn thấy. Mỗi cấu hình chạy ba lượt khoảng 3,017 giây trên Vite. Lấy các mẫu thời gian `draw` từ số đo sẵn có của timeline, cập nhật khi giá trị hiển thị thay đổi. Nhịp hiển thị rớt được tính từ các khoảng trống `requestAnimationFrame` so với nhịp đo lúc đứng yên khoảng 16,7 ms. Cột frame transport bỏ qua đếm frame nguồn 30 fps vắng mặt trong các snapshot thấy được ở frontend.
 
-U04 sẽ bắt đầu bằng đo baseline khi qua điểm dừng F07.
+| Cấu hình và lượt | Mẫu draw | Median (ms) | p95 (ms) | Max (ms) | Nhịp hiển thị rớt | Frame transport bỏ qua |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Trước 1 | 64 | 38,9 | 39,4 | 39,6 | 37 | 19 |
+| Trước 2 | 59 | 38,8 | 39,4 | 39,5 | 39 | 20 |
+| Trước 3 | 66 | 39,0 | 39,4 | 44,2 | 40 | 20 |
+| Sau 1 | 28 | 0,2 | 0,2 | 0,3 | 0 | 1 |
+| Sau 2 | 31 | 0,2 | 0,2 | 1,1 | 0 | 1 |
+| Sau 3 | 38 | 0,1 | 0,2 | 0,2 | 0 | 0 |
 
-## F07 · Hợp đồng và quyết định SMPTE
+Lượt xác minh sau đó cho p95 0,2 ms ở cả ba lần và số nhịp rớt lần lượt 1, 0 và 0.
 
-Inspector lưu `smpte_frame` là số frame hoặc `null` trên định nghĩa cue dùng chung. Mã desktop ghi vào project, trả lại trong DTO và giữ giá trị qua lần mở lại. Comment của model mô tả mốc phát độc lập với timeline, một lần mỗi epoch. Scheduler hiện lập chỉ mục các instance thuộc bài đang phát bằng `instance.start_frame`, đánh dấu đã phát theo ID instance và dùng frame đó để xử lý Trigger, Hold và Float. Vì thế trường SMPTE hiện có tác dụng lưu và hiển thị metadata. Phần parser đã sửa theo quy tắc drop-frame của core. Scheduler giữ hành vi hiện tại trong lúc chờ chọn.
+Test đếm `stroke()` trên một redraw giảm từ 600.012 xuống 20 lượt. Vòng lặp giữ nhịp sọc theo tọa độ gốc của cue và chỉ xét các đường chéo có thể giao viewport. Số đo sau sửa đạt ngân sách một refresh trong fixture, nên giữ playhead trên canvas hiện tại. Có thể lặp lại phép đo bằng `HS_UI_PERF=1 node --test tools/ui-timeline-perf.test.mjs` khi Vite phục vụ ở cổng 5193.
 
-| Hướng | Phạm vi và chi phí |
-| --- | --- |
-| **A · Nối scheduler với anchor SMPTE** | Chi phí cao, khoảng 2–4 ngày kỹ thuật và thời gian chạy thử phần cứng. Cần chốt vị trí tuyệt đối tính theo clock nào và offset nào, phạm vi bài, có phát cả theo block và anchor không, cách chọn payload khi nhiều instance của cùng cue có giá trị khác nhau, và hành vi Hold/Float khi cue chỉ có anchor. Sau đó thêm lịch anchor theo epoch và kiểm seek tiến/lùi, đổi bài, LTC chase, SAFE/LIVE, phát trùng và nhả Hold bằng UDP loopback. |
-| **B · Ẩn trường hoặc chuyển thành thông tin chỉ đọc trong Inspector** | Chi phí thấp, khoảng nửa đến một ngày kỹ thuật. Giữ trường trong model để project cũ vẫn đọc và lưu lại được. Kiểm UI và round-trip của project có giá trị SMPTE. Hành vi phát hiện tại giữ theo block timeline. |
+## F07 · Hợp đồng SMPTE sau khi chọn A
+
+Trước khi sửa, `smpte_frame` chỉ được lưu và hiển thị. Scheduler lập lịch theo `instance.start_frame`. Hiện anchor chạy khi clock hiển thị tới mốc, tính bằng frame transport cộng offset project, kể cả khi transport chạy LTC chase. Offset của từng bài nằm ngoài phép tính này.
+
+- Chỉ cue thuộc bài đang phát được xét. Anchor được kích hoạt tối đa một lần mỗi epoch và không phát trước do timeline lookahead. Seek qua mốc không phát bù. Seek về đúng mốc hoặc chạy qua mốc trong epoch mới sẽ phát lại.
+- Anchor dùng mode, args, duration mặc định và routing của định nghĩa cue. Anchor Trigger phát một gói tới mỗi đích hợp lệ. Hold dùng độ dài mặc định và nhả về đích đã nhận lúc bắt đầu. Float tĩnh lặp theo nhịp Float hiện có trong cửa sổ mặc định. Envelope riêng đi theo block timeline.
+- Các block tiếp tục có lịch riêng. Nếu đặt block và anchor của cùng cue vào cùng thời điểm, cả hai lần phát đều hợp lệ. Nếu mốc nhỏ hơn offset project, mốc đó đã nằm trước điểm đầu của clock hiển thị.
+- Ước lượng lúc chọn phương án là 2–4 ngày kỹ thuật cho nối scheduler, hoặc nửa đến một ngày nếu ẩn trường hay chuyển thành chỉ đọc. Cả hai phương án đều bảo toàn metadata cũ. Quyết định cuối là nối lịch ở core. Định dạng project giữ nguyên.
+
+## U06 · Quit và staging
+
+File → Đóng ứng dụng, Cmd+Q và yêu cầu đóng native dùng chung vòng đời batch. Người dùng có thể chờ rồi thoát, hủy rồi thoát hoặc ở lại. Hủy được kiểm giữa các mục và trước khi công bố thư mục đầu ra. Một trang đang render hoặc một tệp đang copy được phép chạy tới điểm kiểm tiếp theo. Những thư mục đã xuất xong được giữ lại. Nếu bước dọn staging trả lỗi, đường Quit đang chờ sẽ dừng để hiển thị lỗi.
+
+Khởi động đọc các bản ghi staging trong thư mục dữ liệu của app, kiểm dấu nhận diện khớp tên và bỏ qua bản ghi đang có tiến trình giữ khóa. Mỗi thư mục mồ côi được xóa có ghi đường dẫn vào log. Các thư mục cũ chỉ giống tiền tố tên, gồm staging từ phiên bản trước khi có dấu, được giữ nguyên.
 
 ## Cần thử trên app thật
 
 - MacBook ở 900×560. Kiểm các nút vận hành vừa khung và thử Lưu khi chưa có đường dẫn lẫn khi đã lưu lần đầu.
 - Kéo block giữa các lane video và audio khi X cố định. Chồng hai block rồi kiểm click, trim và dao cắt chọn block trên cùng.
 - Bấm chuột phải sát mép phải và dưới của timeline. Kiểm menu nhấc lên, lật trái và đóng khi cuộn, resize hoặc Escape.
-- Mở Convert rồi bấm Space, Escape và Delete ngay khi modal nhận focus. Khi batch chạy, kiểm lựa chọn chạy nền, ở lại, hủy và thao tác Resume sau khi mở lại. Kiểm Cmd+Q trong macOS WebView riêng vì browser mock chưa kiểm được vòng đời Quit native, và U06 còn hoãn.
+- Mở Convert rồi bấm Space, Escape và Delete ngay khi modal nhận focus. Khi batch chạy, kiểm lựa chọn chạy nền, ở lại, hủy và thao tác Resume sau khi mở lại.
+- Đang xuất nhiều tài liệu, thử Cmd+Q, nút đóng cửa sổ và File → Đóng ứng dụng trên macOS. Kiểm cả lựa chọn chờ và hủy, và xác nhận thư mục đã xuất xong còn nguyên khi mở lại.
+- Dùng nguồn LTC vật lý và theo dõi gói tại Resolume. Đặt anchor lệch vị trí block, thử offset khác 0, seek rồi chạy qua lại và mất tín hiệu khi đang Hold.
+- So cuộn và playhead ở zoom 200 px/frame trong WebView thật. Số đo trên Edge chưa đại diện cho WKWebView và GPU phát Resolume đồng thời.
 
 ## Phát hiện thêm
 
