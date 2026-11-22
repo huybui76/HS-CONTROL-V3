@@ -29,6 +29,7 @@ const OWN_ECHO_WINDOW: Duration = Duration::from_millis(250);
 /// Produced while the project lock is held and consumed after it is released, so
 /// the network send never blocks an editor.
 struct Resolved {
+    hold_instance: Option<String>,
     cue_id: String,
     kind: EmissionKind,
     address: String,
@@ -67,6 +68,7 @@ fn cue_payload(
 /// itself performs no I/O (keeps it testable and keeps SAFE mode honest).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Emission {
+    hold_instance: Option<String>,
     pub host: String,
     pub port: u16,
     pub output_id: String,
@@ -122,6 +124,7 @@ pub struct PlaybackEngine {
     scheduler: CueScheduler,
     /// Hold releases queued by pause/stop/seek, emitted on the next tick.
     pending_releases: Vec<crate::scheduler::SchedAction>,
+    hold_packets: std::collections::HashMap<String, Vec<Emission>>,
     router: OutputRouter,
     project: Arc<Mutex<Project>>,
     running: Arc<AtomicBool>,
@@ -196,6 +199,7 @@ impl PlaybackEngine {
             scheduler: CueScheduler::new(lookahead_frames),
             chaser: crate::chase::Chaser::new(crate::chase::ChaseConfig::default()),
             pending_releases: Vec::new(),
+            hold_packets: std::collections::HashMap::new(),
             router: OutputRouter::new(),
             project: Arc::new(Mutex::new(project)),
             running: Arc::new(AtomicBool::new(false)),
@@ -498,9 +502,8 @@ impl PlaybackEngine {
 
     /// Send every queued manual cue through the router. Called from the tick loop.
     pub fn drain_pending_manual<S: Sink>(&mut self, sink: &mut S) -> usize {
-        if self.pending_manual.is_empty() { return 0; }
+        let mut n = self.drain_hold_releases(sink).len();
         let queued = std::mem::take(&mut self.pending_manual);
-        let mut n = 0;
         for (cue_id, instance) in queued {
             n += self.send_cue_now(&cue_id, instance.as_deref(), sink);
         }
@@ -719,15 +722,14 @@ impl PlaybackEngine {
     /// Run one scheduler pass and perform the resulting emissions through the
     /// router. Returns the emissions that were actually forwarded.
     pub fn tick<S: Sink>(&mut self, sink: &mut S) -> Vec<Emission> {
-        // Emit any releases queued by pause/stop/seek before the normal pass.
-        if !self.pending_releases.is_empty() {
-            let queued: Vec<crate::scheduler::SchedAction> = self.pending_releases.drain(..).collect();
-            let mut extra = self.emit_actions(queued, sink);
-            let normal = self.tick_body(sink);
-            extra.extend(normal);
-            return extra;
-        }
-        self.tick_body(sink)
+        let mut sent = self.drain_hold_releases(sink);
+        sent.extend(self.tick_body(sink));
+        sent
+    }
+
+    fn drain_hold_releases<S: Sink>(&mut self, sink: &mut S) -> Vec<Emission> {
+        let queued = std::mem::take(&mut self.pending_releases);
+        self.emit_actions(queued, sink)
     }
 
     fn tick_body<S: Sink>(&mut self, sink: &mut S) -> Vec<Emission> {
@@ -762,6 +764,7 @@ impl PlaybackEngine {
                     if !cue.targets_something() || !inst.is_emitting(cue) { return None; }
                     let routed = cue.osc_out_ids.clone();
                     return Some(Resolved {
+                        hold_instance: None,
                         cue_id: cue_id.clone(),
                         kind: EmissionKind::Trigger,
                         address: cue.osc_address.clone(),
@@ -784,14 +787,38 @@ impl PlaybackEngine {
                         (instance_id, cue_id, EmissionKind::Trigger, *epoch),
                     SchedAction::EnvelopeTick { .. } => unreachable!("handled above"),
                 };
+                if kind == EmissionKind::HoldEnd {
+                    return Some(Resolved {
+                        hold_instance: Some(instance_id.clone()), cue_id: cue_id.clone(),
+                        kind, epoch, address: String::new(), args: Vec::new(),
+                        routed: None, outputs: Vec::new(),
+                    });
+                }
                 let (address, args) = cue_payload(&project, instance_id, cue_id, kind)?;
                 let routed = project.cues.get(cue_id).and_then(|c| c.osc_out_ids.clone());
-                Some(Resolved { cue_id: cue_id.clone(), kind, address, args, epoch, routed, outputs: outputs.clone() })
+                Some(Resolved { hold_instance: (kind == EmissionKind::HoldStart).then(|| instance_id.clone()), cue_id: cue_id.clone(), kind, address, args, epoch, routed, outputs: outputs.clone() })
             }).collect()
         };
 
         let mut sent = Vec::new();
         for r in resolved {
+            if r.kind == EmissionKind::HoldEnd {
+                if let Some(packets) = r.hold_instance.and_then(|id| self.hold_packets.remove(&id)) {
+                    for mut packet in packets {
+                        // An already-asserted hold owns its cleanup, including after a route edit.
+                        if self.mode() != OutputMode::Live { continue; }
+                        packet.kind = EmissionKind::HoldEnd;
+                        packet.args = vec![crate::model::cue::OscArg::Int(0)];
+                        match sink.deliver(&packet) {
+                            Some(false) => continue,
+                            Some(true) => self.record_delivery(&packet),
+                            None => {}
+                        }
+                        sent.push(packet);
+                    }
+                }
+                continue;
+            }
             self.emit_resolved(r, sink, &mut sent);
         }
         sent
@@ -822,7 +849,7 @@ impl PlaybackEngine {
             match self.router.route(&dest) {
                 RouteDecision::Forward => {
                     let e = Emission {
-                        host, port, output_id: id,
+                        host, port, output_id: id, hold_instance: r.hold_instance.clone(),
                         cue_id: r.cue_id.clone(),
                         kind: r.kind,
                         osc_address: r.address.clone(),
@@ -834,6 +861,9 @@ impl PlaybackEngine {
                         Some(true) => self.record_delivery(&e),
                         None => {}
                     }
+                    if let Some(instance) = &e.hold_instance {
+                        self.hold_packets.entry(instance.clone()).or_default().push(e.clone());
+                    }
                     sent.push(e);
                 }
                 _ => {
@@ -843,7 +873,17 @@ impl PlaybackEngine {
         }
     }
 
-    pub fn record_delivery(&mut self, emission: &Emission) {
+    pub fn record_delivery_result(&mut self, emission: &Emission, sent: bool) {
+        if sent {
+            self.record_delivery(emission);
+        } else if emission.kind == EmissionKind::HoldStart {
+            if let Some(packets) = emission.hold_instance.as_ref().and_then(|id| self.hold_packets.get_mut(id)) {
+                packets.retain(|packet| packet != emission);
+            }
+        }
+    }
+
+    fn record_delivery(&mut self, emission: &Emission) {
         self.note_own_send(&emission.osc_address);
         self.osc_stats.entry(emission.output_id.clone()).or_default().sent += 1;
         self.stats.lock().unwrap().0 += 1;
@@ -1004,6 +1044,7 @@ impl PlaybackEngine {
                 .map(|o| (o.id.clone(), o.host.clone(), o.port))
                 .collect();
             Some(Resolved {
+                hold_instance: None,
                 cue_id: cue_id.to_string(),
                 kind: EmissionKind::Trigger,
                 address,
@@ -1061,7 +1102,7 @@ impl PlaybackEngine {
                     if let SchedAction::EnvelopeTick { instance_id, cue_id, epoch, value_milli } = &a {
                         let (Some(c), Some(i)) = (p.cues.get(cue_id), p.instances.get(instance_id)) else { continue };
                         if !i.is_emitting(c) { continue; }
-                        let e = Emission { host: "127.0.0.1".into(), port: 7001, output_id: String::new(),
+                        let e = Emission { hold_instance: None, host: "127.0.0.1".into(), port: 7001, output_id: String::new(),
                             cue_id: cue_id.clone(),
                             kind: EmissionKind::Trigger,
                             osc_address: c.osc_address.clone(),
@@ -1090,7 +1131,7 @@ impl PlaybackEngine {
                     } else {
                         i.args.clone()
                     };
-                    let e = Emission { host: "127.0.0.1".into(), port: 7001, output_id: String::new(), cue_id, kind, osc_address: c.osc_address.clone(), args, epoch: ep };
+                    let e = Emission { hold_instance: None, host: "127.0.0.1".into(), port: 7001, output_id: String::new(), cue_id, kind, osc_address: c.osc_address.clone(), args, epoch: ep };
                     pending.push(e);
                 }
                 drop(p);

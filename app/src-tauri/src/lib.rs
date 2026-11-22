@@ -845,9 +845,12 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     let _ = g.engine.drain_pending_manual(&mut pending);
                 }
                 if !pending.0.is_empty() {
-                    pending.0.retain(|emission| sink.deliver(emission) == Some(true));
+                    let results: Vec<_> = pending.0.into_iter().map(|emission| {
+                        let sent = sink.deliver(&emission) == Some(true);
+                        (emission, sent)
+                    }).collect();
                     if let Ok(mut g) = inner.lock() {
-                        for emission in &pending.0 { g.engine.record_delivery(emission); }
+                        for (emission, sent) in results { g.engine.record_delivery_result(&emission, sent); }
                     }
                 }
                 // Periodic autosave: every 5 s of wall time, only when there is
@@ -4266,5 +4269,55 @@ mod output_transport_tests {
             assert_eq!(socket.recv(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         }
         assert_eq!(engine.snapshot().forwarded, 3);
+    }
+
+    #[test]
+    fn b02_pause_and_stop_release_the_original_hold_over_udp() {
+        for stop in [false, true] {
+            let original = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+            let edited = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+            for socket in [&original, &edited] {
+                socket.set_read_timeout(Some(std::time::Duration::from_millis(150))).unwrap();
+            }
+            let mut project = Project::new("hold");
+            project.osc_outputs[0].enabled = true;
+            project.osc_outputs[0].port = original.local_addr().unwrap().port();
+            let mut cue = Cue::new("hold", "Hold");
+            cue.osc_address = "/original".into();
+            cue.default_mode = showcore::model::cue::CueMode::Hold;
+            cue.default_duration_frames = 100;
+            project.add_cue_to_folder(cue, "main").unwrap();
+            let cue = project.cues["hold"].clone();
+            project.add_instance(showcore::model::instance::CueInstance::from_cue(
+                "instance", &cue, 0, "v1",
+            )).unwrap();
+            let mut engine = PlaybackEngine::new(project.clone(), 0);
+            engine.enable_osc_destination("127.0.0.1", project.osc_outputs[0].port);
+            engine.set_mode(OutputMode::Live);
+            engine.play_song_now("main");
+            let mut sink = OscSink::new(Arc::new(Mutex::new(Vec::new())));
+            engine.tick(&mut sink);
+            let mut buffer = [0; 1024];
+            let mut read = |socket: &UdpSocket| -> rosc::OscMessage {
+                let bytes = socket.recv(&mut buffer).expect("expected OSC datagram");
+                match rosc::decoder::decode_udp(&buffer[..bytes]).unwrap().1 {
+                    rosc::OscPacket::Message(message) => message,
+                    _ => panic!("unexpected OSC bundle"),
+                }
+            };
+            assert_eq!(read(&original).args, vec![rosc::OscType::Int(1)]);
+            engine.disable_osc_destination("127.0.0.1", project.osc_outputs[0].port);
+            project.osc_outputs[0].port = edited.local_addr().unwrap().port();
+            engine.enable_osc_destination("127.0.0.1", project.osc_outputs[0].port);
+            project.cues.get_mut("hold").unwrap().osc_address = "/edited".into();
+            engine.replace_project(project);
+            if stop { engine.stop_playing(); } else { engine.pause_playing(); }
+            assert_ne!(engine.clock().state(), showcore::TransportState::Playing);
+            engine.drain_pending_manual(&mut sink);
+            let release = read(&original);
+            assert_eq!(release.addr, "/original");
+            assert_eq!(release.args, vec![rosc::OscType::Int(0)]);
+            assert!(edited.recv(&mut buffer).is_err());
+        }
     }
 }
