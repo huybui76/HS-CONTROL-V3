@@ -162,8 +162,9 @@ pub struct Cue {
     /// Distinct from `default_enabled`, which only seeds new appearances.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// SMPTE anchor for this cue, in show frames. When set the cue fires once
-    /// per epoch as the show position reaches it, independently of the timeline.
+    /// SMPTE anchor on the displayed show clock (transport plus project offset).
+    /// While this cue's song plays, its defaults fire once per epoch at the
+    /// anchor, independently of its timeline appearances.
     #[serde(default)]
     pub smpte_frame: Option<u64>,
     /// OSC outputs this cue may be sent to, by `OscTarget::id`.

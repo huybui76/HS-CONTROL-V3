@@ -18,9 +18,13 @@ use crate::model::cue::CueMode;
 use crate::model::instance::CueInstance;
 use crate::model::project::Project;
 
-/// What the engine should do for one appearance at this instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmptePhase { Trigger, HoldStart, HoldEnd }
+
+/// What the engine should do for one occurrence at this instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchedAction {
+    Smpte { cue_id: String, phase: SmptePhase, epoch: u64 },
     /// Send the cue's payload once.
     Trigger { instance_id: String, cue_id: String, epoch: u64 },
     /// Assert the payload and remember to release it later.
@@ -77,6 +81,7 @@ pub fn envelope_value(points: &[crate::model::instance::EnvPoint], at: u64) -> u
 impl SchedAction {
     pub fn instance_id(&self) -> &str {
         match self {
+            SchedAction::Smpte { cue_id, .. } => cue_id,
             SchedAction::Trigger { instance_id, .. }
             | SchedAction::HoldStart { instance_id, .. }
             | SchedAction::HoldEnd { instance_id, .. }
@@ -86,6 +91,7 @@ impl SchedAction {
     }
     pub fn cue_id(&self) -> &str {
         match self {
+            SchedAction::Smpte { cue_id, .. } => cue_id,
             SchedAction::Trigger { cue_id, .. }
             | SchedAction::HoldStart { cue_id, .. }
             | SchedAction::HoldEnd { cue_id, .. }
@@ -130,6 +136,11 @@ pub struct CueScheduler {
     index: Vec<(u64, String)>,
     /// Fingerprint of the document this index was built from.
     index_stamp: Option<(usize, u64)>,
+    /// Anchors indexed in transport frames after applying the project offset.
+    smpte_index: Vec<(u64, String)>,
+    smpte_fired: HashSet<String>,
+    smpte_holds: Vec<(String, u64)>,
+    smpte_floats: Vec<(String, u64, u64)>,
     /// Float appearances currently inside their window, with the last frame at
     /// which each one was re-sent. Float means "keep asserting this value", so the
     /// payload repeats for as long as the block is under the playhead.
@@ -155,6 +166,10 @@ impl CueScheduler {
             song: None,
             index: Vec::new(),
             index_stamp: None,
+            smpte_index: Vec::new(),
+            smpte_fired: HashSet::new(),
+            smpte_holds: Vec::new(),
+            smpte_floats: Vec::new(),
             floats: Vec::new(),
             envelopes: Vec::new(),
         }
@@ -165,6 +180,7 @@ impl CueScheduler {
             self.epoch = epoch;
             // Anything in flight for the old epoch is void.
             self.fired.clear();
+            self.smpte_fired.clear();
             self.last_frame = None;
         }
     }
@@ -176,6 +192,14 @@ impl CueScheduler {
     pub fn set_lookahead_frames(&mut self, n: u64) { self.lookahead_frames = n; }
 
     pub fn active_holds(&self) -> &[(String, String, u64)] { &self.holds }
+
+    pub(crate) fn active_hold_count(&self) -> usize {
+        self.holds.len() + self.smpte_holds.len()
+    }
+
+    pub(crate) fn invalidate_index(&mut self) {
+        self.index_stamp = None;
+    }
 
     /// Point the scheduler at the song that is actually playing.
     ///
@@ -327,7 +351,62 @@ impl CueScheduler {
         }
         self.holds = still;
 
+        self.advance_smpte(project, from, frame, &mut actions);
         actions
+    }
+
+    fn advance_smpte(&mut self, project: &Project, from: u64, frame: u64, actions: &mut Vec<SchedAction>) {
+        let epoch = self.epoch;
+        let song = self.song.as_deref();
+        let eligible = |cue_id: &str| {
+            project.cues.get(cue_id).filter(|cue| {
+                song.is_some() && cue.folder_id.as_deref() == song && cue.smpte_frame.is_some()
+                    && cue.default_enabled && cue.targets_something()
+            })
+        };
+        let action = |cue_id: &str, phase| SchedAction::Smpte {
+            cue_id: cue_id.to_owned(), phase, epoch,
+        };
+        // Release an old assertion even if its cue was edited or removed.
+        self.smpte_holds.retain(|(cue, end)| {
+            if frame < *end && eligible(cue).is_some() { return true; }
+            actions.push(action(cue, SmptePhase::HoldEnd));
+            false
+        });
+        self.smpte_floats.retain_mut(|(cue, next, end)| {
+            if frame >= *end || !eligible(cue).is_some_and(|c| c.default_mode == CueMode::Float) {
+                return false;
+            }
+            if frame >= *next {
+                actions.push(action(cue, SmptePhase::Trigger));
+                *next = frame.saturating_add(FLOAT_PERIOD_FRAMES);
+            }
+            true
+        });
+
+        // Anchors fire on their frame. Ordinary timeline lookahead does not
+        // send them early, and a new epoch does not replay earlier anchors.
+        if from > frame { return; }
+        let start = self.smpte_index.partition_point(|(at, _)| *at < from);
+        let end = self.smpte_index.partition_point(|(at, _)| *at <= frame);
+        for (at, id) in &self.smpte_index[start..end] {
+            let Some(cue) = eligible(id) else { continue };
+            if !self.smpte_fired.insert(id.clone()) { continue; }
+            let end = at.saturating_add(cue.default_duration_frames.max(1));
+            match cue.default_mode {
+                CueMode::Trigger => actions.push(action(id, SmptePhase::Trigger)),
+                CueMode::Hold if frame < end => {
+                    actions.push(action(id, SmptePhase::HoldStart));
+                    self.smpte_holds.push((id.clone(), end));
+                }
+                CueMode::Float if frame < end => {
+                    actions.push(action(id, SmptePhase::Trigger));
+                    let next = frame.saturating_add(FLOAT_PERIOD_FRAMES);
+                    self.smpte_floats.push((id.clone(), next, end));
+                }
+                _ => {}
+            }
+        }
     }
 
     fn owns(&self, inst: &CueInstance) -> bool {
@@ -337,7 +416,7 @@ impl CueScheduler {
     /// Rebuild the sorted index when the document or the song changes.
     fn ensure_index(&mut self, project: &Project) {
         let stamp = (project.instances.len(), project.revision);
-        if self.index_stamp == Some(stamp) && !self.index.is_empty() { return; }
+        if self.index_stamp == Some(stamp) { return; }
         let song = self.song.clone();
         self.index = project
             .instances
@@ -346,6 +425,15 @@ impl CueScheduler {
             .map(|i| (i.start_frame, i.id.clone()))
             .collect();
         self.index.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        self.smpte_index.clear();
+        if let Some(song) = song.as_deref() {
+            self.smpte_index.extend(project.cues.values().filter_map(|cue| {
+                if cue.folder_id.as_deref() != Some(song) { return None; }
+                let at = cue.smpte_frame?.checked_sub(project.offset_frames)?;
+                Some((at, cue.id.clone()))
+            }));
+            self.smpte_index.sort_unstable();
+        }
         self.index_stamp = Some(stamp);
     }
 
@@ -356,6 +444,10 @@ impl CueScheduler {
         for (id, cue, _) in self.holds.drain(..) {
             out.push(SchedAction::HoldEnd { instance_id: id, cue_id: cue, epoch: self.epoch });
         }
+        out.extend(self.smpte_holds.drain(..).map(|(cue_id, _)| SchedAction::Smpte {
+            cue_id, phase: SmptePhase::HoldEnd, epoch: self.epoch,
+        }));
+        self.smpte_floats.clear();
         // A Float block that is left behind by a seek must stop repeating too, and
         // an envelope must forget its last value so the first frame after a seek is
         // sent rather than suppressed as "unchanged".
@@ -367,6 +459,9 @@ impl CueScheduler {
     /// Clear fired state (used on full stop).
     pub fn reset(&mut self) {
         self.fired.clear();
+        self.smpte_fired.clear();
+        self.smpte_holds.clear();
+        self.smpte_floats.clear();
         self.holds.clear();
         self.floats.clear();
         self.envelopes.clear();

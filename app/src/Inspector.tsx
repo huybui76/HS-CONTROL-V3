@@ -634,7 +634,7 @@ export default function Inspector({
               <span className="cueinsp-lbl">SMPTE</span>
               <SyncedInput className="cueinsp-tc cueinsp-smpte" testid="cue-smpte"
                            value={cue.smpte_frame == null ? '--:--:--:--' : formatSmpte(cue.smpte_frame, fps, dropFrame)}
-                           title="Mốc SMPTE lưu trên cue (HH:MM:SS:FF hoặc HH:MM:SS;FF cho drop-frame)."
+                           title="Mốc phát riêng của cue trong bài đang chạy. Dùng HH:MM:SS:FF hoặc HH:MM:SS;FF cho drop-frame."
                            onCommit={(rawText) => {
                              const raw = rawText.trim();
                              if (raw === '' || raw === '--:--:--:--') {

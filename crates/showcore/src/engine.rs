@@ -14,7 +14,7 @@ use crate::osc_in::{ListenerStatus, OscEvent, OscListener};
 use crate::osc_map::{MapResult, OscAction, OscMap};
 use crate::model::project::Project;
 use crate::router::{Destination, OutputMode, OutputRouter, RouteDecision};
-use crate::scheduler::{CueScheduler, SchedAction};
+use crate::scheduler::{CueScheduler, SchedAction, SmptePhase};
 
 /// How long a sent address stays available to explain one echo.
 ///
@@ -24,12 +24,15 @@ use crate::scheduler::{CueScheduler, SchedAction};
 /// than this, is recorded as the press it is.
 const OWN_ECHO_WINDOW: Duration = Duration::from_millis(250);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum HoldKey { Instance(String), Smpte(String) }
+
 /// One action fully resolved against the document, ready to route.
 ///
 /// Produced while the project lock is held and consumed after it is released, so
 /// the network send never blocks an editor.
 struct Resolved {
-    hold_instance: Option<String>,
+    hold_instance: Option<HoldKey>,
     cue_id: String,
     kind: EmissionKind,
     address: String,
@@ -64,11 +67,30 @@ fn cue_payload(
     Some((c.osc_address.clone(), args))
 }
 
+impl From<SmptePhase> for EmissionKind {
+    fn from(phase: SmptePhase) -> Self {
+        match phase {
+            SmptePhase::Trigger => Self::Trigger,
+            SmptePhase::HoldStart => Self::HoldStart,
+            SmptePhase::HoldEnd => Self::HoldEnd,
+        }
+    }
+}
+
+fn smpte_payload(cue: &crate::model::cue::Cue, phase: SmptePhase) -> Vec<crate::model::cue::OscArg> {
+    use crate::model::cue::OscArg;
+    match phase {
+        SmptePhase::Trigger => cue.default_args.clone(),
+        SmptePhase::HoldStart => vec![OscArg::Int(1)],
+        SmptePhase::HoldEnd => vec![OscArg::Int(0)],
+    }
+}
+
 /// One emission the engine wants to perform. Delivered to a sink so the engine
 /// itself performs no I/O (keeps it testable and keeps SAFE mode honest).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Emission {
-    hold_instance: Option<String>,
+    hold_instance: Option<HoldKey>,
     pub host: String,
     pub port: u16,
     pub output_id: String,
@@ -124,7 +146,7 @@ pub struct PlaybackEngine {
     scheduler: CueScheduler,
     /// Hold releases queued by pause/stop/seek, emitted on the next tick.
     pending_releases: Vec<crate::scheduler::SchedAction>,
-    hold_packets: std::collections::HashMap<String, Vec<Emission>>,
+    hold_packets: std::collections::HashMap<HoldKey, Vec<Emission>>,
     router: OutputRouter,
     project: Arc<Mutex<Project>>,
     running: Arc<AtomicBool>,
@@ -609,7 +631,7 @@ impl PlaybackEngine {
         let audio_frames = c.playhead_secs() * self.clock.rate().as_f64();
         Some(audio_frames - self.clock.position().as_f64())
     }
-    pub fn active_holds(&self) -> usize { self.scheduler.active_holds().len() }
+    pub fn active_holds(&self) -> usize { self.scheduler.active_hold_count() }
 
     /// Hold releases waiting to be emitted on the next tick.
     pub fn pending_release_count(&self) -> usize { self.pending_releases.len() }
@@ -623,6 +645,7 @@ impl PlaybackEngine {
     /// The clock and transport state are deliberately preserved.
     pub fn replace_project(&mut self, project: Project) {
         *self.project.lock().unwrap() = project;
+        self.scheduler.invalidate_index();
     }
 
     pub fn project_clone(&self) -> Project {
@@ -793,6 +816,23 @@ impl PlaybackEngine {
                 .map(|o| (o.id.clone(), o.host.clone(), o.port))
                 .collect();
             actions.into_iter().filter_map(|a| {
+                if let SchedAction::Smpte { cue_id, phase, epoch } = a {
+                    let hold_instance = (phase != SmptePhase::Trigger)
+                        .then(|| HoldKey::Smpte(cue_id.clone()));
+                    let kind = phase.into();
+                    if phase == SmptePhase::HoldEnd {
+                        return Some(Resolved {
+                            hold_instance, cue_id, kind, epoch, address: String::new(),
+                            args: Vec::new(), routed: None, outputs: Vec::new(),
+                        });
+                    }
+                    let cue = project.cues.get(&cue_id)?;
+                    return Some(Resolved {
+                        hold_instance, kind, epoch, address: cue.osc_address.clone(),
+                        args: smpte_payload(cue, phase), routed: cue.osc_out_ids.clone(),
+                        cue_id, outputs: outputs.clone(),
+                    });
+                }
                 // An envelope point *is* the payload: it carries its own value, so it
                 // must not fall through to the cue's static args.
                 if let SchedAction::EnvelopeTick { instance_id, cue_id, epoch, value_milli } = &a {
@@ -822,18 +862,18 @@ impl PlaybackEngine {
                     // Trigger to everything downstream, which keeps receivers dumb.
                     SchedAction::FloatTick { instance_id, cue_id, epoch } =>
                         (instance_id, cue_id, EmissionKind::Trigger, *epoch),
-                    SchedAction::EnvelopeTick { .. } => unreachable!("handled above"),
+                    SchedAction::EnvelopeTick { .. } | SchedAction::Smpte { .. } => unreachable!("handled above"),
                 };
                 if kind == EmissionKind::HoldEnd {
                     return Some(Resolved {
-                        hold_instance: Some(instance_id.clone()), cue_id: cue_id.clone(),
+                        hold_instance: Some(HoldKey::Instance(instance_id.clone())), cue_id: cue_id.clone(),
                         kind, epoch, address: String::new(), args: Vec::new(),
                         routed: None, outputs: Vec::new(),
                     });
                 }
                 let (address, args) = cue_payload(&project, instance_id, cue_id, kind)?;
                 let routed = project.cues.get(cue_id).and_then(|c| c.osc_out_ids.clone());
-                Some(Resolved { hold_instance: (kind == EmissionKind::HoldStart).then(|| instance_id.clone()), cue_id: cue_id.clone(), kind, address, args, epoch, routed, outputs: outputs.clone() })
+                Some(Resolved { hold_instance: (kind == EmissionKind::HoldStart).then(|| HoldKey::Instance(instance_id.clone())), cue_id: cue_id.clone(), kind, address, args, epoch, routed, outputs: outputs.clone() })
             }).collect()
         };
 
@@ -1136,6 +1176,16 @@ impl PlaybackEngine {
                 let p = proj.lock().unwrap();
                 let actions = sched.advance(&p, frame);
                 for a in actions {
+                    if let SchedAction::Smpte { cue_id, phase, epoch } = a {
+                        if let Some(cue) = p.cues.get(&cue_id) {
+                            pending.push(Emission {
+                                hold_instance: None, host: "127.0.0.1".into(), port: 7001,
+                                output_id: String::new(), osc_address: cue.osc_address.clone(),
+                                args: smpte_payload(cue, phase), cue_id, kind: phase.into(), epoch,
+                            });
+                        }
+                        continue;
+                    }
                     if let SchedAction::EnvelopeTick { instance_id, cue_id, epoch, value_milli } = &a {
                         let (Some(c), Some(i)) = (p.cues.get(cue_id), p.instances.get(instance_id)) else { continue };
                         if !i.is_emitting(c) { continue; }
@@ -1158,7 +1208,7 @@ impl PlaybackEngine {
                             (instance_id.clone(), cue_id.clone(), EmissionKind::HoldEnd, *epoch),
                         SchedAction::FloatTick { instance_id, cue_id, epoch } =>
                             (instance_id.clone(), cue_id.clone(), EmissionKind::Trigger, *epoch),
-                        SchedAction::EnvelopeTick { .. } => unreachable!("handled above"),
+                        SchedAction::EnvelopeTick { .. } | SchedAction::Smpte { .. } => unreachable!("handled above"),
                     };
                     let (Some(c), Some(i)) = (p.cues.get(&cue_id), p.instances.get(&instance_id)) else { continue };
                     if !i.is_emitting(c) { continue; }
@@ -1288,6 +1338,75 @@ mod tests {
         engine.enable_osc_destination("127.0.0.1", port);
         engine.set_mode(OutputMode::Live);
         (engine, FloatLoopback(UdpSocket::bind(("127.0.0.1", 0)).unwrap()), receiver)
+    }
+
+    #[test]
+    fn f07_smpte_anchor_sends_once_per_epoch_independently_of_block() {
+        use crate::model::cue::OscArg;
+        let (mut engine, mut sink, receiver) = float_loopback_fixture(CueMode::Trigger, false);
+        let mut project = engine.project_clone();
+        project.offset_frames = 100;
+        project.cues.get_mut("envelope").unwrap().smpte_frame = Some(104);
+        project.instances.get_mut("appearance").unwrap().args = vec![OscArg::Float(0.25)];
+        engine.replace_project(project);
+        advance_at(&mut engine, &mut sink, 3);
+        advance_at(&mut engine, &mut sink, 4);
+        advance_at(&mut engine, &mut sink, 4);
+        assert_eq!(read_float_packets(&receiver), [0.5]);
+        advance_at(&mut engine, &mut sink, 10);
+        assert_eq!(read_float_packets(&receiver), [0.25]);
+        engine.seek(5);
+        advance_at(&mut engine, &mut sink, 5);
+        assert!(read_float_packets(&receiver).is_empty());
+        engine.seek(4);
+        advance_at(&mut engine, &mut sink, 4);
+        assert_eq!(read_float_packets(&receiver), [0.5]);
+    }
+
+    #[test]
+    fn f07_smpte_anchor_holds_release_on_chase_loss_and_keep_original_route() {
+        use crate::model::cue::OscArg;
+        let mut project = Project::new("SMPTE");
+        project.osc_outputs[0].enabled = true;
+        project.add_folder("b", "B").unwrap();
+        let mut cue = Cue::new("anchored", "Anchored");
+        cue.osc_address = "/hold".into();
+        cue.default_mode = CueMode::Hold;
+        cue.smpte_frame = Some(100);
+        project.add_cue_to_folder(cue.clone(), "b").unwrap();
+        let mut engine = PlaybackEngine::new(project, 0);
+        engine.enable_osc_destination("127.0.0.1", 7001);
+        let mut sink = CollectSink(Vec::new());
+
+        engine.play_song(Some("main".into()));
+        engine.set_frame_for_test(100);
+        assert!(engine.tick(&mut sink).is_empty());
+        engine.stop_playing();
+
+        engine.select_song("b");
+        engine.chase_from_timecode(100, 0);
+        engine.set_frame_for_test(100);
+        assert!(engine.tick(&mut sink).is_empty(), "SAFE suppresses the anchor");
+        engine.stop_playing();
+
+        engine.set_mode(OutputMode::Live);
+        engine.chase_from_timecode(100, 1);
+        engine.set_frame_for_test(100);
+        let sent = engine.tick(&mut sink);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].args, [OscArg::Int(1)]);
+        assert_eq!(engine.active_holds(), 1);
+        let mut changed = engine.project_clone();
+        changed.cues.get_mut("anchored").unwrap().osc_address = "/edited".into();
+        changed.osc_outputs[0].port = 7002;
+        engine.replace_project(changed);
+        assert_eq!(engine.chase_signal_lost(), Some(crate::chase::ChaseAction::Stop));
+        let releases = engine.tick(&mut sink);
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].osc_address, "/hold");
+        assert_eq!(releases[0].port, 7001);
+        assert_eq!(releases[0].args, [OscArg::Int(0)]);
+        assert_eq!(engine.active_holds(), 0);
     }
 
     fn advance_at(engine: &mut PlaybackEngine, sink: &mut FloatLoopback, frame: u64) {
