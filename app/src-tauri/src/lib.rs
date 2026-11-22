@@ -2,6 +2,7 @@
 //! intents and reads snapshots back. The core owns time.
 
 mod autosave;
+mod buffered_audio;
 mod convert;
 mod document_images;
 
@@ -89,6 +90,7 @@ impl Sink for PendingOsc {
 }
 
 pub struct AppState {
+    audio_lifecycle: Mutex<()>,
     pub inner: Arc<Mutex<Inner>>,
     pub sink_log: Arc<Mutex<Vec<(f64, String)>>>,
     t0: std::time::Instant,
@@ -117,6 +119,8 @@ pub struct Inner {
     pub dirty: bool,
     /// Present once audible playback has been started.
     pub audio_bridge: Option<showcore::audio::bridge::AudioBridge>,
+    buffered_audio_enabled: bool,
+    audio_worker: Option<buffered_audio::Worker>,
     /// Output device the operator picked, by name. `None` means the system
     /// default. Kept on the shell rather than in the document: which soundcard
     /// this machine has is not a property of the show.
@@ -250,8 +254,17 @@ impl AppState {
 
 impl Inner {
     fn publish_audio_position(&self) {
-        if let Some(bridge) = &self.audio_bridge {
-            bridge.publish_transport(self.engine.clock_position_for_audio(), self.engine.clock().rate());
+        let clock = self.engine.clock();
+        if let Some(worker) = &self.audio_worker {
+            worker.clock(clock.epoch(), showcore::audio::buffered::ClockPosition {
+                frame: self.engine.clock_position_for_audio(),
+                rate: clock.rate(),
+                playing: clock.state().is_running(),
+                trim_ppm: clock.rate_trim_ppm(),
+                published_at: std::time::Instant::now(),
+            }, self.engine.audible_song());
+        } else if let Some(bridge) = &self.audio_bridge {
+            bridge.publish_transport(self.engine.clock_position_for_audio(), clock.rate());
         }
     }
 
@@ -290,6 +303,10 @@ impl Inner {
         let media: std::collections::HashMap<String, showcore::model::MediaRef> =
             self.project.media.iter().map(|m| (m.id.clone(), m.clone())).collect();
         let pkg = self.package.clone();
+        if let Some(worker) = &self.audio_worker {
+            worker.timeline(buffered_audio::Timeline { windows, media, package: pkg });
+            return;
+        }
         // Plan under the lock (cheap, read-only), then open decoders OUTSIDE it.
         //
         // Opening a file allocates, primes a compressed stream and touches the
@@ -326,6 +343,11 @@ impl Inner {
     /// Used when the document itself is replaced (new song, new project, load):
     /// the previous context's audio must not be resumed from a stale cursor.
     fn reset_timeline_audio(&mut self) {
+        if let Some(worker) = &self.audio_worker {
+            worker.reset_timeline();
+            self.publish_audio_position();
+            return;
+        }
         let mut m = self.mixer_handle.inner_mut();
         m.set_audible_song(None);
         for v in m.voices_mut().iter_mut().filter(|v| !v.is_preview()) {
@@ -342,6 +364,7 @@ impl Inner {
     /// stay in the scheduler, even muted. They are rebuilt by `sync_timeline_audio`
     /// when that song is played again. Preview voices are unaffected.
     fn drop_timeline_voices_for(&mut self, song: &str) {
+        if self.audio_worker.is_some() { return; }
         self.mixer_handle.inner_mut().voices_mut().retain(|v| {
             v.is_preview() || v.folder.as_deref() != Some(song)
         });
@@ -353,10 +376,26 @@ impl Inner {
     /// only when the value actually changed: taking the mixer lock every 2 ms for
     /// an unchanged song was competing with the audio callback for no reason.
     fn set_audible_now(&mut self) {
+        if self.audio_worker.is_some() {
+            self.publish_audio_position();
+            return;
+        }
         let audible = self.engine.audible_song();
         if self.audible_published.as_ref() == Some(&audible) { return; }
         self.mixer_handle.inner_mut().set_audible_song(audible.clone());
         self.audible_published = Some(audible);
+    }
+
+    fn clear_audio_context(&mut self) {
+        if let Some(worker) = &self.audio_worker {
+            worker.clear();
+            self.publish_audio_position();
+        } else {
+            let mut mixer = self.mixer_handle.inner_mut();
+            mixer.clear();
+            mixer.set_audible_song(None);
+        }
+        self.audible_published = None;
     }
 }
 
@@ -892,19 +931,7 @@ fn spawn_tick_thread(
                         _ => {}
                     }
                     g.publish_audio_position();
-                    // Tell the mixer which song may sound.
-                    //
-                    // This is the single gate for two bugs: audio from the previous
-                    // song kept playing after a switch, and a paused show kept
-                    // re-rendering the frozen block (sound with a stopped clock).
-                    // Paused and stopped both mean "no timeline audio", while the
-                    // library preview keeps its own lifecycle.
-                    // Only when it changed: see `set_audible_now`.
-                    let audible = g.engine.audible_song();
-                    if g.audible_published.as_ref() != Some(&audible) {
-                        g.mixer_handle.inner_mut().set_audible_song(audible.clone());
-                        g.audible_published = Some(audible);
-                    }
+                    if g.audio_worker.is_none() { g.set_audible_now(); }
 
                     if (!g.chase_enabled || chase_action.is_some())
                         && g.engine.clock().state() == showcore::TransportState::Playing
@@ -1549,6 +1576,7 @@ fn transport_seek(st: State<AppState>, frame: u64) {
             g.engine.seek(frame);
         }
     }
+    if g.audio_worker.is_some() { g.publish_audio_position(); }
 }
 
 #[tauri::command]
@@ -1568,6 +1596,7 @@ fn transport_nudge(st: State<AppState>, seconds: i64) {
         Some(p) if p == selected => { g.engine.set_playhead(&selected, next); g.engine.seek(next); }
         _ => g.engine.set_playhead(&selected, next),
     }
+    if g.audio_worker.is_some() { g.publish_audio_position(); }
 }
 
 #[tauri::command]
@@ -2237,12 +2266,7 @@ fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::V
     // that was open before it.
     g.engine.stop_playing();
     g.engine.clear_playheads();
-    g.mixer_handle.inner_mut().take_voices();
-    g.mixer_handle.inner_mut().clear_preview();
-    g.mixer_handle.inner_mut().set_audible_song(None);
-    // Direct mixer writes bypass the change cache; forget it so the next publish
-    // is not skipped as a no-op.
-    g.audible_published = None;
+    g.clear_audio_context();
     g.project = l.project;
     g.package = Some(std::path::PathBuf::from(&path));
     g.history.clear();
@@ -2926,12 +2950,7 @@ fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
     g.engine.play_song(None);
     g.engine.clear_playheads();
     g.sync_project_rate();
-    g.mixer_handle.inner_mut().take_voices();
-    g.mixer_handle.inner_mut().clear_preview();
-    g.mixer_handle.inner_mut().set_audible_song(None);
-    // Direct mixer writes bypass the change cache; forget it so the next publish
-    // is not skipped as a no-op.
-    g.audible_published = None;
+    g.clear_audio_context();
     g.package = None;
     g.dirty = false;
     g.history.clear();
@@ -3063,12 +3082,7 @@ fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
     let mut g = st.lock();
     g.engine.stop_playing();
     g.engine.clear_playheads();
-    g.mixer_handle.inner_mut().take_voices();
-    g.mixer_handle.inner_mut().clear_preview();
-    g.mixer_handle.inner_mut().set_audible_song(None);
-    // Direct mixer writes bypass the change cache; forget it so the next publish
-    // is not skipped as a no-op.
-    g.audible_published = None;
+    g.clear_audio_context();
     g.project = l.project;
     // The opened file becomes the document. Without this the app still believed it
     // had no file, so "Lưu" fell through to the "choose a name" branch and asked to
@@ -3287,47 +3301,51 @@ fn audio_start(st: State<AppState>, device: Option<String>) -> Result<bool, Stri
 /// can take tens of milliseconds; the tick thread wants that same lock every few
 /// milliseconds, so holding it here would stutter the show.
 fn start_audio(st: &State<AppState>) -> Result<(), String> {
-    let (wanted, mixer) = {
-        let g = st.lock();
+    let _lifecycle = st.audio_lifecycle.lock().map_err(|error| error.to_string())?;
+    start_audio_locked(st)
+}
+
+fn start_audio_locked(st: &State<AppState>) -> Result<(), String> {
+    use showcore::audio::{AudioBackend as _, AudioSink};
+    let (wanted, mixer, buffered, old_worker) = {
+        let mut g = st.lock();
         if g.engine.has_audio() { return Ok(()); }
-        (g.audio_device.clone(), g.mixer_handle.clone())
+        if let Some(bridge) = g.audio_bridge.take() { bridge.set_running(false); }
+        (g.audio_device.clone(), g.mixer_handle.clone(), g.buffered_audio_enabled, g.audio_worker.take())
     };
+    if let Some(worker) = old_worker { worker.join(); }
 
     let mut backend = open_backend(wanted.as_deref())?;
-    let bridge = showcore::audio::bridge::AudioBridge::new();
-    {
-        use showcore::audio::AudioBackend as _;
-        // The device callback pulls from this shared mixer. Voices are built from
-        // the document by the same reconcile used for every later edit, so there
-        // is one definition of "what should sound".
-        backend.start(Box::new(bridge.sink(mixer))).map_err(|e| e.to_string())?;
+    let bridge = AudioBridge::new();
+    let (sink, worker): (Box<dyn AudioSink>, _) = if buffered {
+        let epoch = showcore::audio::ring::Epoch::default();
+        let (ahead, sink) = showcore::audio::buffered::buffered_output(
+            bridge.clone(), epoch.clone(), backend.describe().channels,
+        );
+        let worker = buffered_audio::Worker::start(ahead, epoch, mixer)
+            .map_err(|error| error.to_string())?;
+        (Box::new(sink), Some(worker))
+    } else {
+        (Box::new(bridge.sink(mixer)), None)
+    };
+    if let Err(error) = backend.start(sink) {
+        if let Some(worker) = worker { worker.join(); }
+        return Err(error.to_string());
     }
 
     let mut g = st.lock();
-    if g.engine.has_audio() {
-        // Another caller finished first while this one was opening; keep theirs
-        // rather than leaving two streams on the same device.
-        use showcore::audio::AudioBackend as _;
-        backend.stop();
-        return Ok(());
-    }
-    {
-        use showcore::audio::AudioBackend as _;
+    if worker.is_none() {
         let mut mixer = g.mixer_handle.inner_mut();
         let quality = mixer.quality();
         mixer.set_device_rate(backend.describe().sample_rate, quality);
     }
-    g.audio_bridge = Some(bridge);
+    g.audio_worker = worker;
+    g.audio_bridge = Some(bridge.clone());
     g.sync_timeline_audio();
-    {
-        use showcore::audio::AudioBackend as _;
-        // The name the device actually reports: a missing soundcard falls back to
-        // the default, and the panel must say which device is really open.
-        g.audio_device = Some(backend.describe().name);
-        g.engine.attach_audio(Box::new(backend)).map_err(|e| e.to_string())?;
-    }
+    g.audio_device = Some(backend.describe().name);
+    g.engine.attach_audio(Box::new(backend)).map_err(|error| error.to_string())?;
     g.publish_audio_position();
-    if let Some(b) = &g.audio_bridge { b.set_running(true); }
+    bridge.set_running(true);
     g.set_audible_now();
     Ok(())
 }
@@ -3391,6 +3409,7 @@ fn audio_devices() -> Vec<String> { list_output_devices() }
 #[tauri::command]
 fn audio_set_device(st: State<AppState>, device: Option<String>) -> Result<(), String> {
     let wanted = device.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+    let _lifecycle = st.audio_lifecycle.lock().map_err(|error| error.to_string())?;
     {
         let mut g = st.lock();
         if g.audio_device == wanted && g.engine.has_audio() { return Ok(()); }
@@ -3400,7 +3419,7 @@ fn audio_set_device(st: State<AppState>, device: Option<String>) -> Result<(), S
         if let Some(b) = g.audio_bridge.take() { b.set_running(false); }
         g.engine.detach_audio();
     }
-    start_audio(&st)
+    start_audio_locked(&st)
 }
 
 #[tauri::command]
@@ -3556,10 +3575,24 @@ fn preview_play(st: State<AppState>, media_id: String, speed: Option<f32>) -> Re
     let media = g.project.media.iter().find(|m| m.id == media_id).cloned()
         .ok_or_else(|| format!("no media {media_id}"))?;
     let pkg = g.package.clone().ok_or("no package")?;
+    if g.buffered_audio_enabled {
+        if !g.engine.has_audio() {
+            drop(g);
+            start_audio(&st)?;
+            g = st.lock();
+        }
+        if !showcore::audio::mixer::preview_allowed(g.engine.clock().state()) {
+            return Err("không nghe thử khi show đang PLAY".into());
+        }
+        let worker = g.audio_worker.as_ref().ok_or("audio render worker unavailable")?;
+        let (reply, result) = std::sync::mpsc::channel();
+        worker.preview(buffered_audio::Preview::Start(pkg, media, speed.unwrap_or(1.0), reply));
+        drop(g);
+        return result.recv().map_err(|_| "yêu cầu nghe thử đã thay đổi")?;
+    }
+
     let real = showcore::media::resolve(&pkg, &media).ok_or("media file missing")?;
     let src = showcore::audio::decode::FileSource::open(&real).map_err(|e| e.to_string())?;
-    let _ = &real;
-
     if !g.engine.has_audio() {
         drop(g);
         audio_start(st.clone(), None)?;
@@ -3571,21 +3604,37 @@ fn preview_play(st: State<AppState>, media_id: String, speed: Option<f32>) -> Re
 
 #[tauri::command]
 fn preview_stop(st: State<AppState>) {
-    st.lock().mixer_handle.inner_mut().clear_preview();
+    let g = st.lock();
+    if let Some(worker) = &g.audio_worker {
+        worker.preview(buffered_audio::Preview::Stop);
+    } else {
+        g.mixer_handle.inner_mut().clear_preview();
+    }
 }
 
 #[tauri::command]
 fn preview_speed(st: State<AppState>, speed: f32) -> bool {
-    st.lock().mixer_handle.inner_mut().set_preview_speed(speed)
+    let g = st.lock();
+    if let Some(worker) = &g.audio_worker {
+        let (reply, result) = std::sync::mpsc::channel();
+        worker.speed(speed, reply);
+        drop(g);
+        result.recv().unwrap_or(false)
+    } else {
+        g.mixer_handle.inner_mut().set_preview_speed(speed)
+    }
 }
 
 #[tauri::command]
 fn audio_stop(st: State<AppState>) {
-    let mut g = st.lock();
-    if let Some(b) = g.audio_bridge.take() { b.set_running(false); }
-    // The stream must be closed too, or the operator's next "Bật" would return
-    // early and stay silent on a device they thought they had stopped.
-    g.engine.detach_audio();
+    let Ok(_lifecycle) = st.audio_lifecycle.lock() else { return };
+    let worker = {
+        let mut g = st.lock();
+        if let Some(b) = g.audio_bridge.take() { b.set_running(false); }
+        g.engine.detach_audio();
+        g.audio_worker.take()
+    };
+    if let Some(worker) = worker { worker.join(); }
 }
 
 #[tauri::command]
@@ -3620,6 +3669,9 @@ fn audio_level(st: State<AppState>) -> serde_json::Value {
         // edit held it. Both are the numbers to watch while dragging a trim.
         "lock_wait_ms": g.mixer_handle.lock_wait_max_nanos.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
         "sync_ms": g.last_sync_us / 1000.0,
+        "pipeline": if g.buffered_audio_enabled { "buffered" } else { "legacy" },
+        "buffer_underruns": g.audio_bridge.as_ref().map_or(0, AudioBridge::buffered_underruns),
+        "buffer_missing_frames": g.audio_bridge.as_ref().map_or(0, AudioBridge::buffered_missing_frames),
         "health_error": g.engine.audio_health_error(),
         "device": g.engine.audio_backend_info().map(|i| i.name).unwrap_or_default(),
     })
@@ -4257,10 +4309,11 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }));
     let sink_log = Arc::new(Mutex::new(Vec::new()));
 
     let st = AppState {
+        audio_lifecycle: Mutex::new(()),
         inner,
         sink_log,
         t0: std::time::Instant::now(),
@@ -4308,6 +4361,12 @@ pub fn run() {
             let autosave = autosave::AutosaveWorker::start()?;
             app.manage(autosave.clone());
             let state = app.state::<AppState>();
+            match app.path().app_config_dir().map_err(|error| error.to_string())
+                .and_then(|dir| buffered_audio::enabled(&dir))
+            {
+                Ok(enabled) => state.lock().buffered_audio_enabled = enabled,
+                Err(error) => eprintln!("audio-output.json: {error}"),
+            }
             spawn_tick_thread(state.inner.clone(), state.sink_log.clone(), app.handle().clone(), autosave);
             place_window_top_left(&app.handle());
             Ok(())

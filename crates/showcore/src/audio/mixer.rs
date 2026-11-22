@@ -214,6 +214,9 @@ pub struct Mixer {
     resampled: Vec<f32>,
     /// Device sample rate once known, so resamplers can be prepared off-thread.
     device_sr: Option<u32>,
+    /// Worker/control-path cache. The taps are immutable and shared across
+    /// channels and voices at the same rates; each voice keeps its own cursor.
+    timeline_kernels: std::collections::HashMap<(u32, u32, usize), SincResampler>,
     /// Count of allocations that would have happened, for the test that proves
     /// the render path is allocation-free after warm-up.
     pub alloc_avoided: u64,
@@ -234,6 +237,7 @@ impl Mixer {
             slice: vec![0.0; MAX_RENDER_FRAMES * MAX_CHANNELS],
             resampled: vec![0.0; MAX_RENDER_FRAMES * MAX_CHANNELS],
             device_sr: None,
+            timeline_kernels: std::collections::HashMap::new(),
             alloc_avoided: 0,
             limiter_gain: 1.0,
             master_db: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0f32.to_bits())),
@@ -317,42 +321,68 @@ impl Mixer {
     /// Called from `add_voice` and from `set_device_rate`, never from the render
     /// path.
     pub fn prepare_resamplers(&mut self) {
-        self.prepare_timeline_resamplers();
+        self.prepare_timeline_resamplers(true);
         self.prepare_preview_resamplers();
     }
 
-    fn prepare_timeline_resamplers(&mut self) {
+    fn prepare_timeline_resamplers(&mut self, rebuild: bool) {
         let Some(device_sr) = self.device_sr else { return };
         for v in self.voices.iter_mut().filter(|voice| !voice.is_preview()) {
             let fmt = v.source.format();
-            if fmt.sample_rate != device_sr && v.resamplers.is_empty() {
-                v.resamplers = (0..fmt.channels.max(1) as usize)
-                    .map(|_| SincResampler::new(fmt.sample_rate, device_sr, self.resample_quality))
-                    .collect();
+            let step = f64::from(fmt.sample_rate) / f64::from(device_sr.max(1));
+            if fmt.sample_rate == device_sr && rebuild {
+                v.resamplers.clear();
+            } else if fmt.sample_rate != device_sr &&
+                (v.resamplers.is_empty() || (rebuild && v.resamplers.first().is_some_and(|kernel| {
+                    (kernel.step() - step).abs() > 1e-12
+                        || kernel.zero_crossings() != self.resample_quality.zero_crossings()
+                })))
+            {
+                let channels = usize::from(fmt.channels.max(1));
+                if rebuild {
+                    let quality = self.resample_quality;
+                    let kernel = self.timeline_kernels
+                        .entry((fmt.sample_rate, device_sr, quality.zero_crossings()))
+                        .or_insert_with(|| SincResampler::new(fmt.sample_rate, device_sr, quality));
+                    v.resamplers = (0..channels).map(|_| kernel.fork()).collect();
+                } else {
+                    v.resamplers = (0..channels)
+                        .map(|_| SincResampler::new(fmt.sample_rate, device_sr, self.resample_quality))
+                        .collect();
+                }
             }
-            // The look-behind tail is allocated here, on the control thread,
-            // never inside the audio callback.
-            let h = v.resamplers.first().map(|r| r.zero_crossings() + 1).unwrap_or(0);
-            let need = h * fmt.channels.max(1) as usize;
+            let h = v.resamplers.first().map(|r| if rebuild { 2 * r.zero_crossings() + 8 } else { r.zero_crossings() + 1 }).unwrap_or(0);
+            let need = h * usize::from(fmt.channels.max(1));
             if v.hist.len() < need { v.hist.resize(need, 0.0); }
         }
     }
 
-    /// Tell the mixer which device rate is in use, so resamplers can be built
-    /// ahead of the first callback.
+    pub fn reanchor_timeline(&mut self) {
+        for voice in self.voices.iter_mut().filter(|voice| !voice.is_preview()) {
+            voice.src_cursor = f64::NAN;
+            voice.hist_frames = 0;
+        }
+    }
+
+    /// Configure the actual stream on the control/render worker.
     pub fn device_rate(&self) -> Option<u32> { self.device_sr }
     pub fn quality(&self) -> Quality { self.resample_quality }
 
     pub fn set_device_rate(&mut self, device_sr: u32, quality: Quality) {
+        let changed = self.device_sr != Some(device_sr) || self.resample_quality != quality;
+        if changed { self.timeline_kernels.clear(); }
         self.device_sr = Some(device_sr);
         self.resample_quality = quality;
         self.prepare_resamplers();
-    }
-    pub(crate) fn observe_device_rate(&mut self, rate: u32) {
-        self.device_sr = Some(rate);
-        self.prepare_timeline_resamplers();
+        if changed { self.reanchor_timeline(); }
     }
 
+    // The legacy callback still supports a mixer used without prior device setup.
+    // Production opens a new stream and configures the actual rate off callback.
+    pub(crate) fn observe_device_rate(&mut self, rate: u32) {
+        self.device_sr = Some(rate);
+        self.prepare_timeline_resamplers(false);
+    }
     /// Start (or replace) the single Music-library preview.
     ///
     /// Any existing preview is dropped first, so two files can never play at once.

@@ -43,6 +43,8 @@ pub struct AudioBridge {
     /// Total blocks rendered by the device (0 means the callback never ran).
     blocks: Arc<AtomicU64>,
     frames_out: Arc<AtomicU64>,
+    buffered_missing_frames: Arc<AtomicU64>,
+    buffered_underruns: Arc<AtomicU64>,
 }
 
 impl AudioBridge {
@@ -56,6 +58,8 @@ impl AudioBridge {
             stale_renders: Arc::new(AtomicU64::new(0)),
             blocks: Arc::new(AtomicU64::new(0)),
             frames_out: Arc::new(AtomicU64::new(0)),
+            buffered_missing_frames: Arc::new(AtomicU64::new(0)),
+            buffered_underruns: Arc::new(AtomicU64::new(0)),
             gaps: Arc::new(AtomicU64::new(0)),
             max_advance_milli: Arc::new(AtomicU64::new(0)),
             callbacks: Arc::new(AtomicU64::new(0)),
@@ -115,6 +119,21 @@ impl AudioBridge {
     /// Frames the device callback actually produced. Use this, not blocks x a guess.
     pub fn frames_out(&self) -> u64 { self.frames_out.load(Ordering::Relaxed) }
 
+    pub fn buffered_missing_frames(&self) -> u64 { self.buffered_missing_frames.load(Ordering::Relaxed) }
+    pub fn buffered_underruns(&self) -> u64 { self.buffered_underruns.load(Ordering::Relaxed) }
+
+    pub(crate) fn note_buffered_output(&self, out: &[f32], frames: usize, missing: usize) {
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
+        self.blocks.fetch_add(1, Ordering::Relaxed);
+        self.frames_out.fetch_add(frames as u64, Ordering::Relaxed);
+        if missing != 0 {
+            self.buffered_underruns.fetch_add(1, Ordering::Relaxed);
+            self.buffered_missing_frames.fetch_add(missing as u64, Ordering::Relaxed);
+        }
+        let peak = out.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        self.peak_milli.fetch_max((peak * 1000.0) as u64, Ordering::Relaxed);
+    }
+
     /// Build the sink handed to a backend.
     pub fn sink<M: MixerHandle>(&self, mixer: M) -> BridgeSink<M> {
         BridgeSink { bridge: self.clone(), mixer, last_pos: f64::NAN, last_callback: None }
@@ -132,6 +151,8 @@ impl Clone for AudioBridge {
             stale_renders: self.stale_renders.clone(),
             blocks: self.blocks.clone(),
             frames_out: self.frames_out.clone(),
+            buffered_missing_frames: self.buffered_missing_frames.clone(),
+            buffered_underruns: self.buffered_underruns.clone(),
             gaps: self.gaps.clone(),
             max_advance_milli: self.max_advance_milli.clone(),
             callbacks: self.callbacks.clone(),

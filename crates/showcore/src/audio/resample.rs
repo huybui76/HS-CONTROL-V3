@@ -50,7 +50,7 @@ pub struct SincResampler {
     /// scratch: fetched source frames
     buf: Vec<f32>,
     /// Polyphase table: `[phase][tap]`, normalised to unity DC gain.
-    table: Vec<f32>,
+    table: Option<std::sync::Arc<[f32]>>,
 }
 
 impl SincResampler {
@@ -85,7 +85,20 @@ impl SincResampler {
             beta: 8.0,
             cutoff,
             buf: Vec::new(),
-            table: Vec::new(),
+            table: None,
+        }
+    }
+
+    /// Copy a prepared kernel with independent stream state and shared taps.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            step: self.step,
+            cursor: 0.0,
+            zc: self.zc,
+            beta: self.beta,
+            cutoff: self.cutoff,
+            buf: Vec::new(),
+            table: self.table.clone(),
         }
     }
 
@@ -110,7 +123,7 @@ impl SincResampler {
     /// interpolates at `phase + i*step`, so feeding consecutive buffers with the
     /// right phase yields a continuous stream.
     fn ensure_table(&mut self) {
-        if !self.table.is_empty() { return; }
+        if self.table.is_some() { return; }
         let taps = self.zc * 2 + 1;
         let mut t = vec![0.0f32; PHASES * taps];
         let i0b = bessel_i0(self.beta);
@@ -132,12 +145,13 @@ impl SincResampler {
             }
             for (ti, v) in row.iter().enumerate() { t[p * taps + ti] = *v as f32; }
         }
-        self.table = t;
+        self.table = Some(t.into());
     }
 
     /// Render into a caller-owned buffer. Allocation-free once warm.
     pub fn process_into(&mut self, input: &[f32], out: &mut [f32], out_len: usize, phase: f64) -> usize {
-        if self.table.is_empty() { self.ensure_table(); }
+        self.ensure_table();
+        let Some(table) = self.table.as_deref() else { return 0 };
         let n = out_len.min(out.len());
         let half = self.zc as isize;
         let taps = self.zc * 2 + 1;
@@ -147,7 +161,7 @@ impl SincResampler {
             let frac = center - base as f64;
             // quantise the fractional phase into the table
             let pi = ((frac * PHASES as f64) as usize).min(PHASES - 1);
-            let row = &self.table[pi * taps..(pi + 1) * taps];
+            let row = &table[pi * taps..(pi + 1) * taps];
             let mut acc = 0.0f32;
             let start = base - half;
             for (ti, h) in row.iter().enumerate() {
@@ -175,7 +189,8 @@ impl SincResampler {
         out_len: usize,
         phase: f64,
     ) -> usize {
-        if self.table.is_empty() { self.ensure_table(); }
+        self.ensure_table();
+        let Some(table) = self.table.as_deref() else { return 0 };
         let in_ch = in_ch.max(1);
         let out_ch = out_ch.max(1);
         if in_channel >= in_ch || out_channel >= out_ch { return 0; }
@@ -188,7 +203,7 @@ impl SincResampler {
             let base = center.floor() as isize;
             let frac = center - base as f64;
             let pi = ((frac * PHASES as f64) as usize).min(PHASES - 1);
-            let row = &self.table[pi * taps..(pi + 1) * taps];
+            let row = &table[pi * taps..(pi + 1) * taps];
             let mut acc = 0.0f32;
             let start = base - half;
             for (ti, h) in row.iter().enumerate() {

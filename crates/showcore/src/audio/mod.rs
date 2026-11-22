@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod bridge;
+pub mod buffered;
 #[cfg(feature = "decode")]
 pub mod decode;
 pub mod mixer;

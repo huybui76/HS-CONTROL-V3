@@ -440,10 +440,14 @@ function AudioCard({
               title={healthError || (audio?.diag
                 ? `${audio.diag.device || 'no device'} · blocks ${audio.diag.blocks}`
                   + ` · active ${audio.diag.active ?? 0}`
-                  + ` · giữ lock ${(audio.diag.sync_ms ?? 0).toFixed(2)}ms`
+                  + (audio.diag.pipeline === 'buffered'
+                    ? ` · thiếu ${audio.diag.buffer_missing_frames ?? 0} frame`
+                    : ` · giữ lock ${(audio.diag.sync_ms ?? 0).toFixed(2)}ms`)
                 : 'audio not started')}>
           {healthError ? 'Mất ngõ ra audio' : running
-            ? `${live} · mất lock ${audio?.diag?.lock_misses ?? 0}`
+            ? (audio?.diag?.pipeline === 'buffered'
+                ? `${live} · thiếu PCM ${audio.diag.buffer_underruns ?? 0}`
+                : `${live} · mất lock ${audio?.diag?.lock_misses ?? 0}`)
             : 'chưa mở thiết bị'}
         </span>
         <span className="spacer" />

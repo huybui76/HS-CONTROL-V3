@@ -102,6 +102,9 @@ export interface AudioDiag {
   /** How long the last edit held the mixer lock, in ms. */
   sync_ms?: number;
   voices: number; resyncs: number; device: string;
+  pipeline?: 'buffered' | 'legacy';
+  buffer_underruns?: number;
+  buffer_missing_frames?: number;
   health_error?: string | null;
   /** Timeline voices whose window covers the show position right now. */
   active?: number;
