@@ -312,6 +312,20 @@ impl PlaybackEngine {
         self.scheduler.set_song(song);
     }
 
+    pub fn select_song(&mut self, song: &str) {
+        if let Ok(mut project) = self.project.lock() {
+            project.active_folder_id = song.to_owned();
+        }
+    }
+
+    pub fn play_selected_song(&mut self) {
+        let song = match self.project.lock() {
+            Ok(project) => project.active_folder_id.clone(),
+            Err(_) => return,
+        };
+        self.play_song_now(&song);
+    }
+
     /// Start (or resume) playback of `song`.
     ///
     /// Rules from the specification, in one place:
@@ -514,11 +528,11 @@ impl PlaybackEngine {
     /// every remote effect passes through exactly one place.
     pub fn perform_remote(&mut self, action: &OscAction, at_secs: f64) {
         match action {
-            OscAction::Play => self.play(),
+            OscAction::Play => self.play_selected_song(),
             OscAction::Pause => self.pause(),
             OscAction::Stop => self.stop(),
             OscAction::TogglePlay => {
-                if self.clock.state() == TransportState::Playing { self.pause() } else { self.play() }
+                if self.clock.state() == TransportState::Playing { self.pause() } else { self.play_selected_song() }
             }
             OscAction::SeekFrame(f) => self.seek(*f),
             OscAction::NudgeSeconds(s) => {
@@ -684,7 +698,10 @@ impl PlaybackEngine {
         let playing = self.clock.state() == TransportState::Playing;
         let action = self.chaser.on_frame(local, incoming_frame, playing);
         match action {
-            ChaseAction::Start => { self.play(); }
+            ChaseAction::Start => {
+                self.play_selected_song();
+                self.seek(incoming_frame);
+            }
             ChaseAction::Stop => { self.pause(); }
             ChaseAction::Jump(f) => {
                 self.clock.set_rate_trim_ppm(0);
@@ -1244,6 +1261,33 @@ mod tests {
         e.tick(&mut sink);
         assert!(sink.0.is_empty(), "a disabled output must not receive traffic");
         assert_eq!(e.snapshot().dropped_safe, 1);
+    }
+
+    #[test]
+    fn b05_remote_play_toggle_and_ltc_start_schedule_the_selected_song() {
+        use crate::osc_map::{OscAction, OscBinding};
+        for action in [Some(OscAction::Play), Some(OscAction::TogglePlay), None] {
+            let mut engine = engine_with(vec![Cue::new("first", "First")]);
+            engine.set_mode(OutputMode::Live);
+            engine.play_song_now("main");
+            let mut button = CollectSink(Vec::new());
+            engine.tick(&mut button);
+            assert_eq!(button.0.len(), 1);
+            engine.stop_playing();
+            if let Some(action) = action {
+                engine.osc_map_mut().bind(OscBinding::new("/test/play", action));
+                engine.apply_osc_events(&[OscEvent {
+                    address: "/test/play".into(), args: Vec::new(), at_secs: 1.0, from: None,
+                }]);
+            } else {
+                assert_eq!(engine.chase_from_timecode(0, 0), crate::chase::ChaseAction::Start);
+            }
+            assert_eq!(engine.playing_song(), Some("main"));
+            let mut remote = CollectSink(Vec::new());
+            engine.tick(&mut remote);
+            assert_eq!(remote.0.iter().map(|e| &e.osc_address).collect::<Vec<_>>(),
+                button.0.iter().map(|e| &e.osc_address).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -248,6 +248,12 @@ impl AppState {
 }
 
 impl Inner {
+    fn publish_transport_start(&mut self) {
+        self.engine.clear_own_sends();
+        self.sync_timeline_audio();
+        self.set_audible_now();
+    }
+
     /// Make the mixer's timeline voices match the document.
     ///
     /// A voice copies a clip's window when it is created. That copy is what made a
@@ -595,7 +601,14 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                             }
                         }
                         // AUTO TRIGGER and the binding map still see every message.
+                        let was_playing = g.engine.clock().state() == showcore::TransportState::Playing;
+                        let epoch = g.engine.clock().epoch();
                         g.engine.apply_osc_events(&osc_events);
+                        if g.engine.clock().state() == showcore::TransportState::Playing
+                            && (!was_playing || g.engine.clock().epoch() != epoch)
+                        {
+                            g.publish_transport_start();
+                        }
                         if touched { g.touch_performance(); }
                     }
 
@@ -816,7 +829,9 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                                 if let Some(f) = cap.state.latest() {
                                     let nominal = g.project.rate.nominal().max(1);
                                     let incoming = f.total_frames(nominal);
-                                    let _ = g.engine.chase_from_timecode(incoming, 0);
+                                    if g.engine.chase_from_timecode(incoming, 0) == showcore::chase::ChaseAction::Start {
+                                        g.publish_transport_start();
+                                    }
                                 }
                             }
                         }
@@ -1419,16 +1434,8 @@ fn full_snapshot(st: State<AppState>) -> SnapshotDto {
 #[tauri::command]
 fn transport_play(st: State<AppState>) {
     let mut g = st.lock();
-    let song = g.project.active_folder_id.clone();
-    g.engine.play_song_now(&song);
-    // A fresh run must not be judged by sends from the previous one.
-    g.engine.clear_own_sends();
-    // A new song drops the previous song's voices; rebuild from the document
-    // before un-gating so the first block of a resumed show is not silent.
-    g.sync_timeline_audio();
-    // Un-gate the mixer in the same command: waiting for the next tick left a
-    // few milliseconds where the clock ran but the previous gate still applied.
-    g.set_audible_now();
+    g.engine.play_selected_song();
+    g.publish_transport_start();
 }
 
 /// Pause whatever is actually playing, even if another song is selected.
@@ -1887,6 +1894,7 @@ fn add_folder(st: State<AppState>) -> Result<String, String> {
 fn select_folder(st: State<AppState>, id: String) {
     let mut g = st.lock();
     if g.project.folders.iter().any(|f| f.id == id) {
+        g.engine.select_song(&id);
         g.project.active_folder_id = id;
         g.revision = g.revision.wrapping_add(1);
     }
