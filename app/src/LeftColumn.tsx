@@ -39,7 +39,8 @@ interface Props {
   onCut: () => void;
   onPaste: () => void;
   onDelete: () => void;
-  onPlaceAudio: (mediaId: string, atFrame?: number) => void;
+  onPlaceAudio: (mediaId: string, atFrame: number) => void;
+  audioFrame: number;
   /** Choose the song being edited. Never starts or stops playback. */
   onSelectSong: (id: string) => void;
   onSetSongColor: (id: string, color: string) => void;
@@ -62,7 +63,7 @@ interface Props {
 
 export default function LeftColumn({
   snap, fps, view, onView, selected, onSelect,
-  onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio,
+  onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio, audioFrame,
   onSelectSong, onSetSongColor, onDeleteSong, onRenameSong, onCopyCueToSong, onPlaceCue,
   onOpenCueLists, onDeleteCue, cueListsOpen = false, onReorderSong, onReorderCue,
 }: Props) {
@@ -501,7 +502,7 @@ export default function LeftColumn({
         </>
       ) : (
         <>
-          <MediaLibrary onPlace={onPlaceAudio} frame={snap.frame} fps={fps}
+          <MediaLibrary onPlace={onPlaceAudio} frame={audioFrame} fps={fps}
                         showPlaying={snap.state === 'playing'} />
         </>
       )}

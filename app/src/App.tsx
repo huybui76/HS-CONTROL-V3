@@ -302,16 +302,15 @@ export default function App() {
   /**
    * Put a Music-library file on the audio lane.
    *
-   * `atFrame` is the drop position; when omitted the playhead is used (the "+A1"
-   * button). `track` is the A lane under the drop; defaulting to a1 must not make
+   * The caller passes a drop position or the viewed song's playhead for "+A1". `track` is the A lane under the drop; defaulting to a1 must not make
    * every added audio lane ignore the pointer. The file itself is never copied —
    * only a new appearance is created, so the same media can appear any number of
    * times across songs.
    */
-  const placeAudio = useCallback(async (mediaId: string, atFrame?: number, track = 'a1') => {
+  const placeAudio = useCallback(async (mediaId: string, atFrame: number, track = 'a1') => {
     try {
       if (!api.isTauri) { setStatus('placed audio (mock)'); return; }
-      const frame = Math.max(0, Math.round(atFrame ?? snapRef.current.frame));
+      const frame = Math.max(0, Math.round(atFrame));
       const clipId = await api.placeAudio(mediaId, track, frame);
       try { await api.audioAddClip(clipId); } catch { /* audio not started yet */ }
       setStatus(`đặt nhạc tại ${formatTimecode(frame, fpsRef.current)} trên ${track}`);
@@ -818,7 +817,7 @@ export default function App() {
           onAddCue={(fid) => addCue(fid)} onAddFolder={addFolder}
           onCopy={() => void doCopy()} onCut={() => void doCut()}
           onPaste={() => void doPaste()} onDelete={() => void deleteSelection()}
-          onPlaceAudio={placeAudio}
+          onPlaceAudio={placeAudio} audioFrame={viewFrame}
           onSelectSong={selectSong}
           onSetSongColor={setSongColor}
           onDeleteSong={deleteSong}

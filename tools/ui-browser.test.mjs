@@ -29,7 +29,8 @@ test('U01 isolates transport and selection while Convert is open', () => withBro
   assert.deepEqual({playing, afterDelete, afterEscape, closed}, {playing:false,afterDelete:before,afterEscape:before,closed:true});
 }));
 
-function convertMock(finishBeforeReply) {
+function convertMock(finishBeforeReply, scenario) {
+  const audio = scenario === 'audio';
   const files = ['one', 'two'].map(id => ({
     id, path: '/fixtures/' + id + '.mp3', relative_path: '', format:'mp3',
     duration_sec: 1, sample_rate: 48000, channels:2, bit_depth:null, size_bytes:6000, error:null,
@@ -74,13 +75,25 @@ function convertMock(finishBeforeReply) {
           send('convert://finished',finished);
           return;
         }
-        case "full_snapshot": return {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:[]}],instances:[],clips:[],cues:[]};        case 'transport': return {frame:0,state:'stopped',rate:'30',revision:0};
+        case "full_snapshot": return audio
+          ? {active_folder:"b",playing_song:"a",folders:[{id:"a",name:"A",tracks:[]},{id:"b",name:"B",tracks:[]}],instances:[],clips:[],cues:[]}
+          : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:[]}],instances:[],clips:[],cues:[]};
+        case 'transport': return audio
+          ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
+          : {frame:0,state:'stopped',rate:'30',revision:0};
         case 'cues': return {revision:0,cues:[],instances:[],clips:[]};
         case 'project_status': return {package:null,dirty:false,name:'Fixture',revision:'0'};
-        case "can_undo": return {undo:false,redo:false,depth:0};        case 'available_rates': return [];
+        case "can_undo": return {undo:false,redo:false,depth:0};
+        case 'available_rates': return [];
         case "resolume_map": return {clips:[]};
         case "audio_devices":
-        case "ltc_devices": return [];        case "midi_learn_status": return null;        case "midi_ports": return [];        case 'library': return [];
+        case "ltc_devices": return [];
+        case "midi_learn_status": return null;
+        case "midi_ports": return [];
+        case 'library': return audio ? [{id:'media',name:'fixture.wav',sample_rate:48000,duration_secs:1}] : [];
+        case 'place_audio':
+          window.audioPlacement = { ...args, song: 'b' };
+          return 'clip';
         default: return {};
       }
     },
@@ -131,3 +144,15 @@ test('F06 keeps a batch finished even when the start reply arrives later', () =>
     await browser.wait(500);
     assert.equal(await js(enabled('cv-convert')+' && !('+enabled('cv-pause')+')'),true);
   },1280,720,`(${convertMock})(true)`));
+
+test('F04 adds audio at the viewed song playhead while another song plays', () =>
+  withBrowser(async browser => {
+    const {js,until}=browser;
+    await until('document.querySelector("[data-testid=who]").textContent.includes("Đang phát: A")');
+    await js('Array.from(document.querySelectorAll("button.mtop")).find(e=>e.textContent==="Xem").click()');
+    await click(browser,'[data-testid=view-menu] button:nth-of-type(2)');
+    await until(`!!document.querySelector('[data-testid="place-fixture.wav"]')`);
+    await click(browser,'[data-testid="place-fixture.wav"]');
+    await until('!!window.audioPlacement');
+    assert.deepEqual(await js('window.audioPlacement'), {mediaId:'media', track:'a1', startFrame:87, song:'b'});
+  },1280,720,`(${convertMock})(false,"audio")`));

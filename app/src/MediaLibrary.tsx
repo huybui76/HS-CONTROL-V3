@@ -4,7 +4,7 @@ import { beginDrag, beginGesture, endedGesture, endGesture, finishDrag } from '.
 
 interface Props {
   /** Place at the playhead when no frame is given. */
-  onPlace: (mediaId: string, atFrame?: number) => void;
+  onPlace: (mediaId: string, atFrame: number) => void;
   frame: number;
   fps: number;
   /** True while the show is actually playing: preview is forbidden then. */
@@ -264,7 +264,7 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
             )}
             <button className="lc-place" title={`đặt tại frame ${frame}`}
                     data-testid={`place-${m.name}`}
-                    onClick={() => onPlace(m.id)}>+A1</button>
+                    onClick={() => onPlace(m.id, frame)}>+A1</button>
           </li>
         ))}
         {visible.length === 0 && (
