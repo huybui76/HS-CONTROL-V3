@@ -17,7 +17,7 @@ import {
   HEADER_W as TW_HEADER_W, RULER_H as TW_RULER_H, ROW_H as TW_ROW_H,
   audioRect as twAudioRect, contextMenuTarget as twContextMenu, dragFrame as twDragFrame,
   onPointerDown as twPointerDown, trimFrame as twTrimFrame,
-  acceptsDrop, dropTarget, cursorFor as twCursor,
+  acceptsDrop, dropTarget, cursorFor as twCursor, itemDragUpdate,
   laneHeights, laneTop as twLaneTop, heightOf as twHeightOf, laneOf as twLaneOf,
   playheadHit, playheadHeadHit, marqueeSelect as twMarquee, normaliseRect as twNormaliseRect,
   cueRect as twCueRect, keepsSelectionOnPress, clusterLaneDelta,
@@ -1254,26 +1254,16 @@ export default function Timeline({
           // move made the item accelerate and overshoot (each event re-added the
           // total pointer delta).
           const f = twDragFrame(d.originFrame, rawDelta * ITEM_DRAG_SENSITIVITY, v);
-          if (f === d.lastFrame) return;
           const lane = laneOfY(e.nativeEvent.offsetY);
-          const target = lane >= 0 ? tracks[lane] : null;
-          const editable = (t: typeof target) => !!t && !t.locked;
-          if (d.kind === 'audio') {
-            // Audio stays on an audio lane; crossing lanes retracks it.
-            const to = editable(target) && target!.kind === 'audio' ? target!.id : undefined;
-            d.lastFrame = f;
-            d.lastTrack = to ?? d.track;
-            d.moved = true;
-            onMoveAudio?.(d.id, f, to);
-            return;
-          }
-          // Vertical movement across lanes changes the instance's track, and only
-          // that instance's: siblings and the cue definition are untouched.
-          const cueLane = editable(target) && target!.kind !== 'audio' ? target!.id : undefined;
-          d.lastFrame = f;
-          d.lastTrack = cueLane ?? d.track;
+          const update = itemDragUpdate(
+            { frame: d.lastFrame, track: d.lastTrack ?? d.track }, f, tracks[lane], d.kind,
+          );
+          if (!update) return;
+          d.lastFrame = update.frame;
+          d.lastTrack = update.track;
           d.moved = true;
-          if (onMoveInstance) onMoveInstance(d.id, f, cueLane);
+          if (d.kind === 'audio') onMoveAudio?.(d.id, update.frame, update.track);
+          else onMoveInstance?.(d.id, update.frame, update.track);
         }}
         onPointerUp={(e) => {
           // A marquee commits the blocks it touched; a press that never moved is

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AUDIO_LANE, HEADER_W, ROW_H, RULER_H, TRIM_PX, MIN_TRIM_PX,
-  audioRect, dragFrame, hitAudio, onPointerDown, trimFrame, xOf,
+  audioRect, dragFrame, itemDragUpdate, hitAudio, onPointerDown, trimFrame, xOf,
   dropTarget, acceptsDrop, cursorFor, laneOf, contextMenuTarget,
   laneHeights, laneTop, heightOf, playheadHit,
   marqueeSelect, normaliseRect, rectsIntersect, cueRect,
@@ -775,4 +775,14 @@ test('wheelScroll clamps at both ends with a bounded elastic excess', () => {
 test('a timeline that fits the viewport neither scrolls nor bounces', () => {
   assert.deepEqual(wheelScroll(0, 500, 0), { pos: 0, over: 0 });
   assert.deepEqual(wheelScroll(0, -500, -20), { pos: 0, over: 0 });
+});
+
+test('F02 vertical drags retrack at the same rounded frame', () => {
+  const frame = dragFrame(100, 0, V);
+  assert.deepEqual(itemDragUpdate({ frame: 100, track: 'v1' }, frame, { id: 'v2', kind: 'video' }, 'cue'),
+    { frame: 100, track: 'v2' });
+  assert.deepEqual(itemDragUpdate({ frame: 100, track: 'a1' }, frame, { id: 'a2', kind: 'audio' }, 'audio'),
+    { frame: 100, track: 'a2' });
+  assert.equal(itemDragUpdate({ frame: 100, track: 'a2' }, frame,
+    { id: 'a1', kind: 'audio', locked: true }, 'audio'), null);
 });

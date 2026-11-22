@@ -491,3 +491,13 @@ export function wheelScroll(
   if (next > limit) return { pos: limit, over: Math.min(bounce, (next - limit) * 0.35) };
   return { pos: next, over: 0 };
 }
+
+/** Compute a pointer move for an existing cue or audio clip. */
+export function itemDragUpdate(
+  last: { frame: number; track: string }, frame: number,
+  target: { id: string; kind: string; locked?: boolean } | undefined, kind: 'cue' | 'audio',
+): { frame: number; track: string } | null {
+  const track = target && !target.locked && (kind === 'audio') === (target.kind === 'audio')
+    ? target.id : last.track;
+  return frame === last.frame && track === last.track ? null : { frame, track };
+}
