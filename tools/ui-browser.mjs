@@ -42,6 +42,10 @@ export async function withBrowser(test, width=1280, height=720, bootstrap) {
       pending.clear();
     };
     const call=(method,params={})=>new Promise((resolve,reject)=>{
+      if (socket.readyState !== WebSocket.OPEN) {
+        reject(Error('Browser DevTools disconnected'));
+        return;
+      }
       const key=++id;
       const timer=setTimeout(()=>{
         pending.delete(key);
@@ -56,7 +60,14 @@ export async function withBrowser(test, width=1280, height=720, bootstrap) {
       return result.result.value;
     };
     const until=async(expression)=>{
-      for(let i=0;i<100;i++){try{if(await js(expression))return;}catch{} await wait(40);}
+      for(let i=0;i<100;i++){
+        try {
+          if(await js(expression)) return;
+        } catch (error) {
+          if (error.message.startsWith('Browser DevTools')) throw error;
+        }
+        await wait(40);
+      }
       throw Error('not ready: '+expression);
     };
     await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});

@@ -424,13 +424,20 @@ export default function Timeline({
       ctx.fillStyle = fill;
       ctx.fillRect(x, y + 4, w, h - 8);
       // Hatching is the visual grammar for "this block exists but sends nothing".
-      if ((inst.hidden === true || unbound) && w > 6) {
+      const hatchLeft = Math.max(x, HEADER_W);
+      const hatchRight = Math.min(x + w, size.w);
+      if ((inst.hidden === true || unbound) && w > 6 && hatchRight > hatchLeft) {
         const stripe = unbound ? 'rgba(255,150,58,.55)' : 'rgba(255,215,102,.5)';
         ctx.save();
-        ctx.beginPath(); ctx.rect(x, y + 4, w, h - 8); ctx.clip();
+        ctx.beginPath(); ctx.rect(hatchLeft, y + 4, hatchRight - hatchLeft, h - 8); ctx.clip();
         ctx.strokeStyle = stripe;
         ctx.lineWidth = 1;
-        for (let hx = x - h; hx < x + w; hx += 6) {
+        // Keep the stripe phase anchored to the cue. A diagonal reaches h pixels
+        // to its right, plus a pixel of allowance for the antialiased stroke.
+        const step = 6;
+        const first = x - h + Math.max(0, Math.ceil((hatchLeft - x - 1) / step)) * step;
+        const stop = Math.min(x + w, hatchRight + 1);
+        for (let hx = first; hx < stop; hx += step) {
           ctx.beginPath(); ctx.moveTo(hx, y + h - 4); ctx.lineTo(hx + h, y + 4); ctx.stroke();
         }
         ctx.restore();
