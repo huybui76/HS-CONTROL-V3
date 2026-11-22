@@ -31,6 +31,10 @@ test('U01 isolates transport and selection while Convert is open', () => withBro
 
 function convertMock(finishBeforeReply, scenario) {
   const audio = scenario === 'audio';
+  const documentExport = scenario === 'document';
+  const quitOrder = window.quitOrder = [];
+  let finishDocument;
+  window.finishDocument = () => finishDocument?.();
   const smpte = scenario === 'smpte';
   const envelope = scenario === 'envelope' || smpte;
   const cues = envelope ? [{id:'float-cue',name:'Fader',mode:'float',osc_address:'/fader',args:[],enabled:true,duration_frames:30,color:'#aa66ee',folder_id:'main'}] : [];
@@ -51,6 +55,7 @@ function convertMock(finishBeforeReply, scenario) {
       if(entry.event===event) handlers.get(entry.handler)?.({ event, payload });
     }
   };
+  window.requestNativeQuit = () => send('document-batch-quit-requested', null);
   localStorage.setItem('hs.convert.settings',JSON.stringify({out_dir:'/fixtures/output'}));
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(_, id) { listeners.delete(id); } };
   window.__TAURI_INTERNALS__ = {
@@ -60,6 +65,23 @@ function convertMock(finishBeforeReply, scenario) {
       if (command.startsWith('convert_')) calls.push(command);
       switch(command){
         case 'plugin:event|listen': { const id=next++; listeners.set(id,args); return id; }
+        case 'plugin:dialog|open': return args.options.directory ? '/fixtures/result' : ['/fixtures/one.pdf'];
+        case 'document_open': return {id:1,pages:[{width:1280,height:720}]};
+        case 'document_preview': return {size:{width:1280,height:720},url:''};
+        case 'document_export':
+          quitOrder.push('stage');
+          return new Promise(resolve => {
+            finishDocument = () => {
+              quitOrder.push('cleanup');
+              resolve({count:1,directory:'/fixtures/result',errors:[],cancelled:false});
+            };
+          });
+        case 'document_cancel_export':
+          quitOrder.push('cancel');
+          return;
+        case 'save_and_quit':
+          quitOrder.push('quit');
+          return;
         case 'ffmpeg_status': return { ok:true, formats:['wav'] };
         case 'convert_files': return files;
         case 'convert_snapshot': return batch ? structuredClone(batch) : null;
@@ -98,7 +120,7 @@ function convertMock(finishBeforeReply, scenario) {
             instances[0].envelope = args.value;
           }
           return;
-        case 'project_status': return {package:null,dirty:false,name:'Fixture',revision:'0'};
+        case 'project_status': return {package:documentExport ? '/fixtures/fixture.showproj' : null,dirty:false,name:'Fixture',revision:'0'};
         case "can_undo": return {undo:false,redo:false,depth:0};
         case 'available_rates': return [];
         case "resolume_map": return {clips:[]};
@@ -276,3 +298,35 @@ test('F07 Inspector commits SMPTE using the core drop-frame vectors', () =>
     await until('!!document.querySelector("[data-testid=cue-err]")');
     assert.deepEqual(await js('window.smpteCommits'),[107892,1800]);
   },1280,720,`(${convertMock})(false,"smpte")`));
+
+
+for (const choice of ['wait', 'cancel', 'native']) {
+  test(`U06 ${choice} waits for batch staging cleanup before Quit`, () =>
+    withBrowser(async ({js,call,until,wait}) => {
+      await until('document.querySelector("[data-testid=toolbar-save]").title.includes("fixture.showproj")');
+      await js('document.querySelector(".mtop.tool").click()');
+      await js('document.querySelector("[data-testid=tool-menu] button:nth-of-type(3)").click()');
+      await until('!!document.querySelector(".docimg-drop")');
+      await js('document.querySelector(".docimg-drop").click()');
+      await until('!document.querySelector(".docimg-primary").disabled');
+      await js('document.querySelector(".docimg-primary").click()');
+      await until('window.quitOrder.includes("stage")');
+      if (choice === 'native') {
+        await js('window.requestNativeQuit()');
+      } else {
+        await call('Input.dispatchKeyEvent',{type:'keyDown',key:'q',code:'KeyQ',modifiers:4,windowsVirtualKeyCode:81});
+        await call('Input.dispatchKeyEvent',{type:'keyUp',key:'q',code:'KeyQ',modifiers:4,windowsVirtualKeyCode:81});
+      }
+      await wait(100);
+      assert.deepEqual(await js('window.quitOrder'),['stage']);
+      const button = `[data-testid=docimg-quit-${choice === 'native' ? 'wait' : choice}]`;
+      await until(`!!document.querySelector('${button}')`);
+      await js(`document.querySelector('${button}').click()`);
+      if (choice === 'cancel') await until('window.quitOrder.includes("cancel")');
+      assert.equal(await js('window.quitOrder.includes("quit")'),false);
+      await js('window.finishDocument()');
+      await until('window.quitOrder.includes("quit")');
+      assert.deepEqual(await js('window.quitOrder'),choice === 'cancel'
+        ? ['stage','cancel','cleanup','quit'] : ['stage','cleanup','quit']);
+    },1280,720,`(${convertMock})(false,"document")`));
+}

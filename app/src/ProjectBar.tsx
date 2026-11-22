@@ -1,5 +1,6 @@
 import { createPortal } from 'react-dom';
 import Modal from './Modal';
+import { ipcListeners } from './ipcListeners';
 import { guardProjectReplacement } from './projectReplacement';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ProjectStatus, type RateOption } from './api';
@@ -7,9 +8,10 @@ import { api, type ProjectStatus, type RateOption } from './api';
 // Project lifecycle: New / Open / Save / Save As, plus a visible dirty marker and
 // an explicit unsaved-changes guard. The reference app blocks on a modal at quit;
 // this asks, but never silently discards.
-export default function ProjectBar({ onChanged, saveSlot }: {
+export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
   onChanged: () => void;
   saveSlot?: HTMLElement | null;
+  onBeforeQuit: () => Promise<boolean>;
 }) {
   const [st, setSt] = useState<ProjectStatus | null>(null);
   const [msg, setMsg] = useState('');
@@ -136,6 +138,7 @@ export default function ProjectBar({ onChanged, saveSlot }: {
   const doQuit = async () => {
     if (!api.isTauri) return;
     try {
+      if (!(await onBeforeQuit())) return;
       if (st?.dirty || !st?.package) {
         if (!(await saveTo(false))) return;   // cancelled the save dialog
       }
@@ -171,6 +174,24 @@ export default function ProjectBar({ onChanged, saveSlot }: {
    * (key repeat) cannot open two save dialogs.
    */
   const busy = useRef(false);
+  const requestQuit = () => {
+    if (busy.current) return;
+    busy.current = true;
+    void doQuit().finally(() => { busy.current = false; });
+  };
+  const quit = useRef(requestQuit);
+  useEffect(() => { quit.current = requestQuit; });
+  useEffect(() => {
+    if (!api.isTauri) return;
+    const scope = ipcListeners();
+    void import('@tauri-apps/api/event').then(({ listen }) => {
+      if (!scope.disposed) return scope.track(listen('document-batch-quit-requested', () => {
+        if (!scope.disposed) quit.current();
+      }));
+    }).catch(error => { if (!scope.disposed) setMsg(String(error)); });
+    return scope.dispose;
+  }, []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
@@ -182,9 +203,7 @@ export default function ProjectBar({ onChanged, saveSlot }: {
         void doSave(false).finally(() => { busy.current = false; });
       } else if (k === 'q') {
         e.preventDefault();
-        if (busy.current) return;
-        busy.current = true;
-        void doQuit().finally(() => { busy.current = false; });
+        requestQuit();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -238,7 +257,7 @@ export default function ProjectBar({ onChanged, saveSlot }: {
               onClick={() => void doDeleteFile()}>Xoá file này…</button>
       <div className="msep" />
       <button data-testid="proj-quit" title="Tự lưu rồi thoát (⌘Q)"
-              onClick={() => void doQuit()}>Đóng ứng dụng</button>
+              onClick={requestQuit}>Đóng ứng dụng</button>
       {st?.drop_frame && <span className="df" data-testid="df-on" title="drop-frame">DF</span>}
       {rateErr && <span className="perr" data-testid="rate-err">{rateErr}</span>}
       {msg && <span className="pmsg" data-testid="proj-msg">{msg}</span>}

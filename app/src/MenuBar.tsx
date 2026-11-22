@@ -42,6 +42,7 @@ interface Props {
   onToggleMode: () => void;
   onView: (v: LeftView) => void;
   onOpenCueLists: () => void;
+  onBeforeQuit: () => Promise<boolean>;
   onOpenPanel: (p: ToolPanel) => void;
   onOpenMonitor: () => void;
   onAfterChange: () => void;
@@ -166,7 +167,7 @@ export default function MenuBar(p: Props) {
           <div className="mwrap">
             <button className={`mtop${open === 'file' ? ' open' : ''}`} onClick={() => toggle('file')}>File</button>
             <div className={`drop${open === 'file' ? ' show' : ''}`} data-testid="file-menu">
-              <ProjectBar saveSlot={saveSlot} onChanged={() => {
+              <ProjectBar saveSlot={saveSlot} onBeforeQuit={p.onBeforeQuit} onChanged={() => {
                 p.onStatus('project changed');
                 p.onAfterChange();
               }} />

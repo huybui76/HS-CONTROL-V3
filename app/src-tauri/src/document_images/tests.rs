@@ -4,6 +4,19 @@ use image::RgbaImage;
 
 use super::*;
 
+fn export_fixture(
+    document: &Document,
+    settings: ExportSettings,
+    directory: &Path,
+    progress: impl FnMut(usize, usize),
+) -> Result<ExportResult> {
+    let registry = tempfile::tempdir().unwrap();
+    let stage = staging::Staging::new(registry.path(), directory)?;
+    let result = export(document, settings, directory, &stage.output(), &AtomicBool::new(false), progress);
+    stage.clean()?;
+    result
+}
+
 fn write_pdf(path: &Path, objects: &[&str]) {
     let mut data = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
@@ -66,7 +79,7 @@ fn pdf_crop_rotation_canvas_and_repeat_export() {
     );
     assert!(preview.url.starts_with("data:image/png;base64,"));
     let mut events = Vec::new();
-    let result = export(&document, settings(), temp.path(), |done, total| {
+    let result = export_fixture(&document, settings(), temp.path(), |done, total| {
         events.push((done, total))
     })
     .unwrap();
@@ -86,7 +99,7 @@ fn pdf_crop_rotation_canvas_and_repeat_export() {
     assert_eq!(portrait.get_pixel(599, 270).0, [0, 0, 0]);
     assert_eq!(portrait.get_pixel(601, 270).0, [255, 0, 0]);
     assert_eq!(portrait.get_pixel(960, 810).0, [0, 255, 0]);
-    let again = export(&document, settings(), temp.path(), |_, _| {}).unwrap();
+    let again = export_fixture(&document, settings(), temp.path(), |_, _| {}).unwrap();
     assert_ne!(again.directory, result.directory);
     assert!(folder.join("Sơ đồ LED_002.png").is_file());
 }
@@ -149,7 +162,7 @@ fn office_raster_is_exported_byte_for_byte_at_original_size() {
         },
         format: OutputFormat::Jpg,
     };
-    let result = export(&document, settings, temp.path(), |_, _| {}).unwrap();
+    let result = export_fixture(&document, settings, temp.path(), |_, _| {}).unwrap();
     let asset = Path::new(&result.directory).join("Ảnh nguồn_001.png");
     assert_eq!(fs::read(&asset).unwrap(), bytes);
     assert_eq!(load_image(&asset).unwrap().dimensions(), (31, 19));
@@ -168,7 +181,7 @@ fn office_legacy_and_open_xml_convert_to_resolume_frames() {
             .as_ref()
             .unwrap_or_else(|error| panic!("{extension}: {error}"));
         assert_eq!(pages.len(), 1, "{extension}");
-        let result = export(
+        let result = export_fixture(
             &document,
             ExportSettings {
                 mode: DocumentMode::Pages,
@@ -213,7 +226,7 @@ fn powerpoint_media_export_keeps_video_and_audio_bytes() {
         sizing: Sizing::LongEdge { pixels: 1920 },
         format: OutputFormat::Png,
     };
-    let result = export(&document, settings, root.path(), |_, _| {}).unwrap();
+    let result = export_fixture(&document, settings, root.path(), |_, _| {}).unwrap();
     assert_eq!(result.count, 2);
     let output = Path::new(&result.directory);
     assert_eq!(
@@ -224,4 +237,69 @@ fn powerpoint_media_export_keeps_video_and_audio_bytes() {
         fs::read(output.join("show_002.wav")).unwrap(),
         b"test audio"
     );
+}
+
+#[test]
+fn u06_cancellation_discards_incomplete_staging_and_stops_remaining_jobs() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("output");
+    let registry = root.path().join("registry");
+    fs::create_dir(&destination).unwrap();
+    let source = root.path().join("batch.pptx");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+    for item in ["one.mp4", "two.wav"] {
+        zip.start_file(format!("ppt/media/{item}"), zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"fixture").unwrap();
+    }
+    zip.finish().unwrap();
+    let document = Arc::new(prepare(&source).unwrap());
+    let store = DocumentStore::default();
+    let batch = store.start_export().unwrap();
+    let mut progress = Vec::new();
+    let result = export_batch(
+        &[(1, document.clone()), (2, document)],
+        ExportSettings { mode: DocumentMode::Media, sizing: Sizing::LongEdge { pixels: 1920 }, format: OutputFormat::Png },
+        &destination, &registry, &batch,
+        |id, completed, total| {
+            assert!(store.is_exporting());
+            assert!(store.start_export().is_err());
+            progress.push((id, completed, total));
+            if completed == 1 { batch.cancelled.store(true, Ordering::Release); }
+        },
+    ).unwrap();
+    assert!(result.cancelled);
+    assert_eq!(result.count, 0);
+    assert_eq!(progress, [(1, 0, 2), (1, 1, 2)]);
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&registry).unwrap().count(), 0);
+    drop(batch);
+    assert!(!store.is_exporting());
+}
+
+#[test]
+fn u06_startup_cleans_only_marked_unlocked_staging() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = root.path().join("registry");
+    let destination = root.path().join("output");
+    fs::create_dir(&destination).unwrap();
+    let abandoned = staging::Staging::new(&registry, &destination).unwrap();
+    let abandoned_path = abandoned.output().parent().unwrap().to_owned();
+    fs::write(abandoned.output().join("partial.png"), "fixture").unwrap();
+    drop(abandoned); // Release the process lock without running normal cleanup.
+
+    let active = staging::Staging::new(&registry, &destination).unwrap();
+    let unmarked = staging::Staging::new(&registry, &destination).unwrap();
+    let unmarked_path = unmarked.output().parent().unwrap().to_owned();
+    fs::remove_file(unmarked_path.join(".hs-control-document-export")).unwrap();
+    drop(unmarked);
+    let unrelated = destination.join(".hs-export-unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join(".hs-control-document-export"), ".hs-export-unrelated").unwrap();
+
+    staging::clean_orphans(&registry).unwrap();
+    assert!(!abandoned_path.exists());
+    assert!(active.output().is_dir());
+    assert!(unmarked_path.is_dir());
+    assert!(unrelated.is_dir());
+    active.clean().unwrap();
 }

@@ -1,6 +1,6 @@
 import { ipcListeners } from './ipcListeners';
 import Modal from './Modal';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { api, type DocumentInfo, type DocumentImageProgress, type DocumentImageSettings, type DocumentMediaItem, type DocumentSize } from './api';
 import './documentImages.css';
 
@@ -9,6 +9,7 @@ type Mode = DocumentImageSettings['mode'];
 type Row = { path: string; document?: DocumentInfo; error?: string };
 type ImagesInfo = { sizes?: DocumentSize[]; error?: string };
 type MediaInfo = { items?: DocumentMediaItem[]; error?: string };
+type QuitChoice = 'wait' | 'cancel' | 'stay';
 type Preview = { size: DocumentSize; url: string; key: string };
 
 function fileName(path: string) {
@@ -33,9 +34,10 @@ function validSizing(sizing: DocumentImageSettings['sizing']) {
   return true;
 }
 
-export default function DocumentImagesPanel({ onClose, onStatus }: {
+export default function DocumentImagesPanel({ onClose, onStatus, quitGuard }: {
   onClose: () => void;
   onStatus: (message: string) => void;
+  quitGuard: RefObject<(() => Promise<boolean>) | null>;
 }) {
   const documents = useRef(new Map<string, number>());
   const busy = useRef(false);
@@ -60,7 +62,7 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
   const [errors, setErrors] = useState<string[]>([]);
   const [output, setOutput] = useState('');
   const [progress, setProgress] = useState<DocumentImageProgress>();
-  const [exportingName, setExportingName] = useState('');
+  const [quitPrompt, setQuitPrompt] = useState<{ choose: (choice: QuitChoice) => void } | null>(null);
 
   const settings = useMemo<DocumentImageSettings>(() => ({
     mode,
@@ -89,8 +91,9 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
     ? ['ppt', 'pptx'].includes(extension(item.path))
     : mode === 'images' || item.document.pages.length > 0));
   const outputUnit = mode === 'media' ? 'tệp media' : 'ảnh';
+  const exportingName = rows.find(item => item.document?.id === progress?.id)?.path;
   const visibleStatus = progress && activity === 'exporting'
-    ? `${exportingName} · ${progress.completed}/${progress.total} ${outputUnit}`
+    ? `${fileName(exportingName ?? '')} · ${progress.completed}/${progress.total} ${outputUnit}`
     : status;
 
   const addPaths = useCallback(async (paths: string[]) => {
@@ -217,35 +220,42 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
       const directory = destination || await chooseFolder();
       if (!directory) return;
       const batch = scope === 'all' ? rows : row ? [row] : [];
-      let count = 0;
-      let last = '';
-      const failures: string[] = [];
-      for (const { path, document, error } of batch) {
-        if (!document) {
-          failures.push(`${fileName(path)}: ${error || 'Không đọc được tệp.'}`);
-          continue;
-        }
-        setProgress(undefined);
-        setExportingName(fileName(path));
-        setStatus(`Đang chuẩn bị ${fileName(path)}…`);
-        try {
-          const result = await api.documentExport(document.id, settings, directory);
-          count += result.count;
-          last = result.directory;
-        } catch (error) {
-          failures.push(`${fileName(path)}: ${message(error)}`);
-        }
+      const ids = batch.flatMap(item => item.document ? [item.document.id] : []);
+      const failures = batch.filter(item => !item.document).map(
+        item => `${fileName(item.path)}: ${item.error || 'Không đọc được tệp.'}`,
+      );
+      if (!ids.length) {
+        setErrors(failures);
+        return;
       }
-      const result = count === 0 ? `Chưa xuất được ${outputUnit}.` : `Đã xuất ${count} ${outputUnit}.`;
+      setStatus('Đang chuẩn bị tài liệu…');
+      const exported = api.documentExport(ids, settings, directory);
+      quitGuard.current = async () => {
+        const choice = await new Promise<QuitChoice>(choose => setQuitPrompt({ choose }));
+        setQuitPrompt(null);
+        if (choice === 'stay') return false;
+        try {
+          if (choice === 'cancel') await api.documentCancelExport();
+          await exported;
+          return true;
+        } catch (error) {
+          setStatus(message(error));
+          return false;
+        }
+      };
+      const { count, directory: last, errors, cancelled } = await exported;
+      const result = cancelled ? `Đã hủy. Đã xuất ${count} ${outputUnit}.`
+        : count === 0 ? `Chưa xuất được ${outputUnit}.` : `Đã xuất ${count} ${outputUnit}.`;
       setStatus(result);
-      setErrors(failures);
+      setErrors([...failures, ...errors]);
       if (count) {
-        setOutput(scope === 'all' ? directory : last);
+        setOutput(scope === 'all' ? directory : last ?? '');
         onStatus(result);
       }
     } catch (error) {
       setStatus(message(error));
     } finally {
+      quitGuard.current = null;
       busy.current = false;
       setActivity(null);
     }
@@ -265,6 +275,7 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
   }
 
   function requestClose() {
+    if (quitPrompt) { quitPrompt.choose('stay'); return; }
     if (busy.current) return;
     const ids = [...documents.current.values()];
     if (ids.length) void api.documentClose(ids).catch(error => onStatus(message(error)));
@@ -272,7 +283,7 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
   }
 
   const itemLabel = mode === 'media' ? 'Tệp' : mode === 'images' ? 'Ảnh' : extension(selected ?? '').startsWith('ppt') ? 'Slide' : 'Trang';
-  const isBusy = activity !== null;
+  const isBusy = activity !== null || quitPrompt !== null;
   const enabled = valid && !isBusy && (scope === 'current' ? currentCount > 0 : readyRows.length > 0);
   const exportLabel = mode === 'media' ? 'Tách media' : mode === 'images' ? 'Tách ảnh' : `Xuất ${format.toUpperCase()}`;
 
@@ -383,6 +394,12 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
         <span>{visibleStatus}</span>
         {output && <button type="button" onClick={() => void api.documentReveal(output).catch(error => setStatus(message(error)))}>Mở thư mục đầu ra</button>}
         {errors.length > 0 && <ul>{errors.map(error => <li key={error}>{error}</li>)}</ul>}
+      </div>}
+      {quitPrompt && <div className="docimg-feedback" role="group" aria-label="Thoát khi đang xuất tài liệu">
+        <span>Batch đang xuất. Bạn có thể chờ hoàn tất hoặc hủy phần đang xuất rồi thoát.</span>
+        <button type="button" autoFocus data-testid="docimg-quit-wait" onClick={() => quitPrompt.choose('wait')}>Chờ xong rồi thoát</button>
+        <button type="button" data-testid="docimg-quit-cancel" onClick={() => quitPrompt.choose('cancel')}>Hủy batch rồi thoát</button>
+        <button type="button" onClick={() => quitPrompt.choose('stay')}>Ở lại</button>
       </div>}
       <footer className="docimg-foot">
         <div className="docimg-destination">

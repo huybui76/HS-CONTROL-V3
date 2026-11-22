@@ -59,6 +59,7 @@ export default function App() {
   const [leftView, setLeftView] = useState<LeftView>('bai');
   const [cueListsOpen, setCueListsOpen] = useState(false);
   const [toolPanel, setToolPanel] = useState<ToolPanel>(null);
+  const documentQuitGuard = useRef<(() => Promise<boolean>) | null>(null);
   // Timeline view settings live here so the toolbar and the canvas agree on them.
   const [pxPerFrame, setPxPerFrame] = useState(4);
   // Lane height persists: it is the operator's viewing preference, not document
@@ -791,6 +792,7 @@ export default function App() {
         onToggleMode={setMode}
         onView={setLeftView}
         onOpenCueLists={() => setCueListsOpen(true)}
+        onBeforeQuit={() => documentQuitGuard.current?.() ?? Promise.resolve(true)}
         onOpenPanel={setToolPanel}
         onOpenMonitor={openMonitor}
         onAfterChange={() => void refreshCues()}
@@ -798,7 +800,7 @@ export default function App() {
       />
 
       {toolPanel === 'document-images' && (
-        <DocumentImagesPanel onClose={() => setToolPanel(null)} onStatus={setStatus} />
+        <DocumentImagesPanel onClose={() => setToolPanel(null)} onStatus={setStatus} quitGuard={documentQuitGuard} />
       )}
 
       {toolPanel === 'conv' && (

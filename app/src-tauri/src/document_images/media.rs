@@ -27,7 +27,7 @@ impl MediaArchive {
     pub fn write(
         &self,
         target: impl Fn(usize, &str) -> PathBuf,
-        mut progress: impl FnMut(usize, usize),
+        mut progress: impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<()> {
         let mut archive = open_archive(&self.path)?;
         for (offset, item) in self.items.iter().enumerate() {
@@ -37,7 +37,7 @@ impl MediaArchive {
             if written != item.bytes {
                 return Err(format!("Tệp nhúng {} không đọc được đầy đủ.", item.name));
             }
-            progress(offset + 1, self.items.len());
+            progress(offset + 1, self.items.len())?;
         }
         Ok(())
     }

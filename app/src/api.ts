@@ -404,8 +404,9 @@ export const api = {
   documentMediaInfo: (id: number) => call<DocumentMediaItem[]>('document_media_info', { id }),
   documentPreview: (id: number, index: number, settings: DocumentImageSettings) =>
     call<{ size: DocumentSize; url: string }>('document_preview', { id, index, settings }),
-  documentExport: (id: number, settings: DocumentImageSettings, directory: string) =>
-    call<{ count: number; directory: string }>('document_export', { id, settings, directory }),
+  documentExport: (ids: number[], settings: DocumentImageSettings, directory: string) =>
+    call<{ count: number; directory: string | null; errors: string[]; cancelled: boolean }>('document_export', { ids, settings, directory }),
+  documentCancelExport: () => call<void>('document_cancel_export'),
   documentClose: (ids: number[]) => call<void>('document_close', { ids }),
   documentReveal: (directory: string) => call<void>('document_reveal', { directory }),
   snapshot: () => call<Snapshot>('full_snapshot'),

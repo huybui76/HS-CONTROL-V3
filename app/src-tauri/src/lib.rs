@@ -2882,11 +2882,13 @@ fn redo(st: State<AppState>) -> bool {
 }
 
 #[tauri::command]
-fn quit_now(app: tauri::AppHandle) {
+fn quit_now(app: tauri::AppHandle) -> Result<(), String> {
+    if block_document_quit(&app) { return Err("Đang xuất tài liệu.".into()); }
     if let Some(st) = app.try_state::<AppState>() {
         st.lock().dirty = false;
     }
     app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -3075,6 +3077,7 @@ fn project_name_for(path: &std::path::Path) -> String {
 fn save_and_quit(
     app: tauri::AppHandle, st: State<AppState>, autosave: State<autosave::AutosaveWorker>,
 ) -> Result<(), String> {
+    if block_document_quit(&app) { return Err("Đang xuất tài liệu.".into()); }
     let path = {
         let g = st.lock();
         if g.dirty {
@@ -3782,6 +3785,12 @@ fn convert_cancel(st: State<convert::ConvertState>) {
     convert::cancel_cmd(&st);
 }
 
+fn block_document_quit(app: &tauri::AppHandle) -> bool {
+    if !app.state::<document_images::DocumentStore>().is_exporting() { return false; }
+    let _ = app.emit_to("main", "document-batch-quit-requested", ());
+    true
+}
+
 /// Intercept a window close. A dirty project is never discarded silently: the
 /// main window is kept open and the frontend is told to run its own unsaved guard.
 ///
@@ -3793,6 +3802,10 @@ fn convert_cancel(st: State<convert::ConvertState>) {
 fn handle_close_request(window: &tauri::Window, event: &tauri::WindowEvent) {
     let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
     if window.label() != "main" { return; }
+    if block_document_quit(window.app_handle()) {
+        api.prevent_close();
+        return;
+    }
     let st: tauri::State<AppState> = window.state();
     let dirty = { st.lock().dirty };
     if !dirty { return; }
@@ -4376,9 +4389,12 @@ pub fn run() {
             convert_start, convert_pause, convert_resume, convert_cancel,
             document_images::document_open, document_images::document_images_info,
             document_images::document_media_info, document_images::document_preview, document_images::document_export,
-            document_images::document_close, document_images::document_reveal
+            document_images::document_cancel_export, document_images::document_close, document_images::document_reveal
         ])
         .setup(|app| {
+            if let Err(error) = document_images::clean_orphaned_exports(app.handle()) {
+                eprintln!("document export staging: {error}");
+            }
             let autosave = autosave::AutosaveWorker::start()?;
             app.manage(autosave.clone());
             let state = app.state::<AppState>();
@@ -4399,6 +4415,10 @@ pub fn run() {
                 // Only the main window closing means "quit". The monitor and mini
                 // windows are views: closing one leaves the show running.
                 tauri::RunEvent::ExitRequested { api, .. } => {
+                    if block_document_quit(app) {
+                        api.prevent_exit();
+                        return;
+                    }
                     let st: tauri::State<AppState> = app.state();
                     let dirty = { st.lock().dirty };
                     if dirty {

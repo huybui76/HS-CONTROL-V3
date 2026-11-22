@@ -1,13 +1,14 @@
 mod embedded;
 mod media;
 mod sizing;
+mod staging;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage};
 use serde::{Deserialize, Serialize};
 use sizing::{PageSize, PixelSize, Sizing};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tempfile::TempDir;
 
 type Result<T> = std::result::Result<T, String>;
@@ -58,7 +59,7 @@ impl OutputFormat {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 pub struct ExportSettings {
     mode: DocumentMode,
     sizing: Sizing,
@@ -79,9 +80,17 @@ struct ExportProgress {
 }
 
 #[derive(Serialize)]
-pub struct ExportResult {
+struct ExportResult {
     directory: String,
     count: usize,
+}
+
+#[derive(Serialize)]
+pub struct BatchResult {
+    count: usize,
+    directory: Option<String>,
+    errors: Vec<String>,
+    cancelled: bool,
 }
 
 struct Document {
@@ -118,9 +127,22 @@ impl Document {
 pub struct DocumentStore {
     next_id: AtomicU64,
     documents: Mutex<HashMap<u64, Arc<Document>>>,
+    exporting: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl DocumentStore {
+    pub(crate) fn is_exporting(&self) -> bool {
+        self.exporting.lock().unwrap_or_else(|error| error.into_inner()).is_some()
+    }
+
+    fn start_export(&self) -> Result<ActiveExport> {
+        let mut current = self.exporting.lock().map_err(problem)?;
+        if current.is_some() { return Err("Đang có một batch xuất tài liệu.".into()); }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        *current = Some(cancelled.clone());
+        Ok(ActiveExport { current: self.exporting.clone(), cancelled })
+    }
+
     fn get(&self, id: u64) -> Result<Arc<Document>> {
         self.documents
             .lock()
@@ -129,6 +151,25 @@ impl DocumentStore {
             .cloned()
             .ok_or_else(|| "Tệp này đã được đóng.".into())
     }
+}
+
+struct ActiveExport {
+    current: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveExport {
+    fn drop(&mut self) {
+        *self.current.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+fn staging_registry(app: &AppHandle) -> Result<PathBuf> {
+    app.path().app_local_data_dir().map(|path| path.join("document-export-staging")).map_err(problem)
+}
+
+pub(crate) fn clean_orphaned_exports(app: &AppHandle) -> Result<()> {
+    staging::clean_orphans(&staging_registry(app)?).map_err(problem)
 }
 
 fn problem(error: impl std::fmt::Display) -> String {
@@ -476,6 +517,8 @@ fn export(
     document: &Document,
     settings: ExportSettings,
     directory: &Path,
+    output: &Path,
+    cancelled: &AtomicBool,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<ExportResult> {
     if !directory.is_absolute() || !directory.is_dir() {
@@ -506,10 +549,9 @@ fn export(
         settings.sizing.output(page)?;
         settings.sizing.content(page)?;
     }
-    let staging = tempfile::Builder::new()
-        .prefix(".hs-export-")
-        .tempdir_in(directory)
-        .map_err(problem)?;
+    let check_cancel = || {
+        if cancelled.load(Ordering::Acquire) { Err("Đã hủy xuất tài liệu.".into()) } else { Ok(()) }
+    };
     let stem: String = document.stem.trim_matches('.').chars().take(58).collect();
     let stem = if stem.trim().is_empty() {
         "Tai-lieu"
@@ -518,12 +560,11 @@ fn export(
     };
     let digits = count.to_string().len().max(3);
     let target = |index: usize, ext: &str| {
-        staging
-            .path()
-            .join(format!("{stem}_{index:0digits$}.{ext}"))
+        output.join(format!("{stem}_{index:0digits$}.{ext}"))
     };
     progress(0, count);
     for (index, &page) in pages.iter().enumerate() {
+        check_cancel()?;
         page_image(
             document,
             index,
@@ -538,12 +579,17 @@ fn export(
         progress(index + 1, count);
     }
     for (index, asset) in images.iter().enumerate() {
+        check_cancel()?;
         fs::copy(&asset.path, target(index + 1, asset.extension)).map_err(problem)?;
         progress(index + 1, count);
     }
     if let Some(media) = media {
-        media.write(target, &mut progress)?;
+        media.write(target, |done, total| {
+            progress(done, total);
+            check_cancel()
+        })?;
     }
+    check_cancel()?;
     let mut suffix = 1;
     let directory = loop {
         let name = if suffix == 1 {
@@ -558,9 +604,10 @@ fn export(
             Err(error) => return Err(problem(error)),
         }
     };
-    if let Err(error) = fs::rename(staging.path(), &directory) {
+    let publish = check_cancel().and_then(|()| fs::rename(output, &directory).map_err(problem));
+    if let Err(error) = publish {
         let _ = fs::remove_dir(&directory);
-        return Err(problem(error));
+        return Err(error);
     }
     Ok(ExportResult {
         directory: directory.to_string_lossy().into_owned(),
@@ -624,34 +671,69 @@ pub async fn document_preview(
         .map_err(problem)?
 }
 
+fn export_batch(
+    documents: &[(u64, Arc<Document>)],
+    settings: ExportSettings,
+    directory: &Path,
+    registry: &Path,
+    batch: &ActiveExport,
+    mut progress: impl FnMut(u64, usize, usize),
+) -> Result<BatchResult> {
+    if !directory.is_absolute() || !directory.is_dir() {
+        return Err("Chọn thư mục lưu hợp lệ.".into());
+    }
+    let directory = directory.canonicalize().map_err(problem)?;
+    let mut result = BatchResult { count: 0, directory: None, errors: Vec::new(), cancelled: false };
+    for (id, document) in documents {
+        if batch.cancelled.load(Ordering::Acquire) { break; }
+        let staging = staging::Staging::new(registry, &directory)?;
+        let exported = export(document, settings, &directory, &staging.output(), &batch.cancelled,
+            |completed, total| progress(*id, completed, total));
+        // Keep the batch busy until even the cancelled job has no staging left.
+        staging.clean()?;
+        match exported {
+            Ok(exported) => {
+                result.count += exported.count;
+                result.directory = Some(exported.directory);
+            }
+            Err(error) if !batch.cancelled.load(Ordering::Acquire) => {
+                result.errors.push(format!("{}: {error}", document.stem));
+            }
+            Err(_) => {}
+        }
+    }
+    result.cancelled = batch.cancelled.load(Ordering::Acquire);
+    Ok(result)
+}
+
 #[tauri::command]
 pub async fn document_export(
     app: AppHandle,
     store: State<'_, DocumentStore>,
-    id: u64,
+    ids: Vec<u64>,
     settings: ExportSettings,
     directory: String,
-) -> Result<ExportResult> {
-    let document = store.get(id)?;
+) -> Result<BatchResult> {
+    let documents = ids.into_iter().map(|id| store.get(id).map(|document| (id, document)))
+        .collect::<Result<Vec<_>>>()?;
+    let registry = staging_registry(&app)?;
+    let batch = store.start_export()?;
     tauri::async_runtime::spawn_blocking(move || {
-        export(
-            &document,
-            settings,
-            Path::new(&directory),
-            |completed, total| {
-                let _ = app.emit(
-                    "document-image-progress",
-                    ExportProgress {
-                        id,
-                        completed,
-                        total,
-                    },
-                );
-            },
-        )
+        export_batch(&documents, settings, Path::new(&directory), &registry, &batch,
+            |id, completed, total| {
+                let _ = app.emit("document-image-progress", ExportProgress { id, completed, total });
+            })
     })
     .await
     .map_err(problem)?
+}
+
+#[tauri::command]
+pub fn document_cancel_export(store: State<'_, DocumentStore>) -> Result<()> {
+    if let Some(cancelled) = store.exporting.lock().map_err(problem)?.as_deref() {
+        cancelled.store(true, Ordering::Release);
+    }
+    Ok(())
 }
 
 #[tauri::command]

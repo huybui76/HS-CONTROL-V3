@@ -16,7 +16,7 @@ export async function withBrowser(test, width=1280, height=720, bootstrap) {
       catch { await wait(40); }
     }
     if(!port) throw Error('Edge DevTools did not start');
-    const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+    const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(5000)})).json();
     socket=new WebSocket(pages.find(page=>page.type==='page').webSocketDebuggerUrl);
     await new Promise((ok,err)=>{socket.onopen=ok;socket.onerror=err;});
     let id=0;
@@ -24,10 +24,30 @@ export async function withBrowser(test, width=1280, height=720, bootstrap) {
     socket.onmessage=({data})=>{
       const message=JSON.parse(data);
       const resolver=pending.get(message.id);
-      if (message.method==="Runtime.exceptionThrown" && globalThis.process.env.HS_UI_DEBUG) console.error(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);      if(resolver){ pending.delete(message.id); message.error ? resolver.reject(Error(message.error.message)) : resolver.resolve(message.result); }
+      if (message.method==="Runtime.exceptionThrown" && globalThis.process.env.HS_UI_DEBUG) {
+        console.error(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
+      }
+      if (resolver) {
+        pending.delete(message.id);
+        clearTimeout(resolver.timer);
+        if (message.error) resolver.reject(Error(message.error.message));
+        else resolver.resolve(message.result);
+      }
+    };
+    socket.onclose=()=>{
+      for (const {timer,reject} of pending.values()) {
+        clearTimeout(timer);
+        reject(Error('Browser DevTools disconnected'));
+      }
+      pending.clear();
     };
     const call=(method,params={})=>new Promise((resolve,reject)=>{
-      const key=++id;pending.set(key,{resolve,reject});
+      const key=++id;
+      const timer=setTimeout(()=>{
+        pending.delete(key);
+        reject(Error('Browser DevTools timed out: '+method));
+      },20000);
+      pending.set(key,{resolve,reject,timer});
       socket.send(JSON.stringify({id:key,method,params}));
     });
     const js=async(expression)=>{
@@ -49,7 +69,10 @@ export async function withBrowser(test, width=1280, height=720, bootstrap) {
   } finally {
     socket?.close();
     const done=new Promise(resolve=>process.once('exit',resolve));
-    if(process.exitCode===null){process.kill();await done;}
+    if(process.exitCode===null && process.signalCode===null){
+      process.kill('SIGKILL');
+      await done;
+    }
     await rm(profile,{recursive:true,force:true,maxRetries:4});
   }
 }
