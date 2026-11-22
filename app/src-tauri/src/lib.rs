@@ -1,6 +1,7 @@
 //! Tauri shell. Contains NO timing logic: it translates commands into core
 //! intents and reads snapshots back. The core owns time.
 
+mod autosave;
 mod convert;
 mod document_images;
 
@@ -482,7 +483,26 @@ fn update_ltc_chase(
     }
 }
 
-fn spawn_tick_thread(inner: Arc<Mutex<Inner>>, log: Arc<Mutex<Vec<(f64, String)>>>, app: tauri::AppHandle) {
+fn with_autosave_snapshot<T, Job>(
+    state: &Mutex<T>,
+    snapshot: impl FnOnce(&T) -> Option<Job>,
+    submit: impl FnOnce(Job),
+) -> bool {
+    let job = {
+        let Ok(state) = state.lock() else { return false };
+        snapshot(&state)
+    };
+    let Some(job) = job else { return false };
+    submit(job);
+    true
+}
+
+fn spawn_tick_thread(
+    inner: Arc<Mutex<Inner>>,
+    log: Arc<Mutex<Vec<(f64, String)>>>,
+    app: tauri::AppHandle,
+    autosave: autosave::AutosaveWorker,
+) {
     std::thread::Builder::new()
         .name("show-tick".into())
         .spawn(move || {
@@ -916,12 +936,13 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>, log: Arc<Mutex<Vec<(f64, String)>
                     let now = std::time::Instant::now();
                     if now.duration_since(last_autosave).as_secs_f64() >= 5.0 {
                         last_autosave = now;
-                        let g = inner.lock().unwrap();
-                        if g.dirty {
-                            // An unsaved project is exactly the one most likely to
-                            // lose work, so it gets a scratch mirror too.
-                            let pkg = g.package.clone().unwrap_or_else(unsaved_autosave_dir);
-                            let _ = showcore::persist::write_autosave(&pkg, &g.project);
+                        if autosave.reserve_periodic()
+                            && !with_autosave_snapshot(&inner, |g| g.dirty.then(|| {
+                                let package = g.package.clone().unwrap_or_else(unsaved_autosave_dir);
+                                autosave.snapshot(package, &g.project)
+                            }), |snapshot| autosave.enqueue_periodic(snapshot))
+                        {
+                            autosave.release_periodic();
                         }
                     }
                 }
@@ -2238,15 +2259,18 @@ fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::V
 }
 
 #[tauri::command]
-fn save_project(st: State<AppState>, path: String) -> Result<(), String> {
-    let mut g = st.lock();
-    // The file name is the document name, so saving as "A1" renames the project.
-    g.project.name = project_name_for(std::path::Path::new(&path));
-    showcore::save_package(std::path::Path::new(&path), &g.project).map_err(|e| e.to_string())?;
-    g.dirty = false;
-    g.package = Some(std::path::PathBuf::from(&path));
-    // keep an autosave mirror alongside, so a crash still leaves a recoverable copy
-    let _ = showcore::persist::write_autosave(std::path::Path::new(&path), &g.project);
+fn save_project(st: State<AppState>, path: String, autosave: State<autosave::AutosaveWorker>) -> Result<(), String> {
+    let snapshot = {
+        let mut g = st.lock();
+        // The filename is also the document name.
+        let path = std::path::PathBuf::from(path);
+        g.project.name = project_name_for(&path);
+        showcore::save_package(&path, &g.project).map_err(|e| e.to_string())?;
+        g.dirty = false;
+        g.package = Some(path.clone());
+        autosave.snapshot(path, &g.project)
+    };
+    let _ = autosave.write_and_wait(snapshot);
     Ok(())
 }
 
@@ -2921,11 +2945,13 @@ fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
 /// Autosave the current session without touching the user's document.
 /// Test affordance, deliberately NOT registered: no UI calls it.
 #[allow(dead_code)]
-fn autosave_now(st: State<AppState>) -> Result<Option<String>, String> {
-    let g = st.lock();
-    let Some(pkg) = g.package.clone() else { return Ok(None) };
-    let p = showcore::persist::write_autosave(&pkg, &g.project).map_err(|e| e.to_string())?;
-    Ok(Some(p.display().to_string()))
+fn autosave_now(st: State<AppState>, autosave: State<autosave::AutosaveWorker>) -> Result<Option<String>, String> {
+    let snapshot = {
+        let g = st.lock();
+        let Some(pkg) = g.package.clone() else { return Ok(None) };
+        autosave.snapshot(pkg, &g.project)
+    };
+    autosave.write_and_wait(snapshot).map(|path| path.map(|path| path.display().to_string()))
 }
 
 /// Is there an autosave newer than the saved document? (recovery prompt)
@@ -3012,15 +3038,20 @@ fn project_name_for(path: &std::path::Path) -> String {
 }
 
 #[tauri::command]
-fn save_and_quit(app: tauri::AppHandle, st: State<AppState>) -> Result<(), String> {
-    {
+fn save_and_quit(
+    app: tauri::AppHandle, st: State<AppState>, autosave: State<autosave::AutosaveWorker>,
+) -> Result<(), String> {
+    let snapshot = {
         let mut g = st.lock();
         if g.dirty {
             let pkg = g.package.clone().ok_or("no package")?;
             showcore::save_package(&pkg, &g.project).map_err(|e| e.to_string())?;
-            let _ = showcore::persist::write_autosave(&pkg, &g.project);
             g.dirty = false;
-        }
+            Some(autosave.snapshot(pkg, &g.project))
+        } else { None }
+    };
+    if let Some(snapshot) = snapshot {
+        let _ = autosave.write_and_wait(snapshot);
     }
     app.exit(0);
     Ok(())
@@ -4274,8 +4305,10 @@ pub fn run() {
             document_images::document_close, document_images::document_reveal
         ])
         .setup(|app| {
+            let autosave = autosave::AutosaveWorker::start()?;
+            app.manage(autosave.clone());
             let state = app.state::<AppState>();
-            spawn_tick_thread(state.inner.clone(), state.sink_log.clone(), app.handle().clone());
+            spawn_tick_thread(state.inner.clone(), state.sink_log.clone(), app.handle().clone(), autosave);
             place_window_top_left(&app.handle());
             Ok(())
         })
@@ -4480,5 +4513,26 @@ mod output_transport_tests {
         project.clips.remove("next");
         set_audio_field_in_project(&mut project, "audio", "source_out_secs", 5.0, 30.0).unwrap();
         assert_eq!(project.clips["audio"].duration_frames, 150);
+    }
+
+    #[test]
+    fn b07_autosave_writer_does_not_hold_the_project_mutex() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let state = Arc::new(Mutex::new(Project::new("project")));
+        let other = state.clone();
+        let (writing, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let job = std::thread::spawn(move || {
+            with_autosave_snapshot(&other, |project| Some(project.clone()), |_| {
+                writing.send(()).unwrap();
+                blocked.recv().unwrap();
+            });
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let can_edit = state.try_lock().is_ok();
+        release.send(()).unwrap();
+        job.join().unwrap();
+        assert!(can_edit, "autosave kept the project locked during the write");
     }
 }

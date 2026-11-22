@@ -425,8 +425,25 @@ pub fn write_autosave(dir: &Path, project: &Project) -> Result<PathBuf, ProjectE
     let ad = dir.join(AUTOSAVE_DIR);
     std::fs::create_dir_all(&ad).map_err(|e| ProjectError::Malformed(e.to_string()))?;
     let json = to_json(project)?;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let p = ad.join("session.json");
-    std::fs::write(&p, json.as_bytes()).map_err(|e| ProjectError::Malformed(e.to_string()))?;
+    let (tmp, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = ad.join(format!(".session-{}-{id}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(ProjectError::Malformed(error.to_string())),
+        }
+    };
+    let written = file.write_all(json.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|()| std::fs::rename(&tmp, &p)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ProjectError::Malformed(error.to_string()));
+    }
     Ok(p)
 }
 
