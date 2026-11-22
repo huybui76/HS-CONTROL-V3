@@ -12,7 +12,7 @@
 //!   passed literally.
 //! * `-nostdin` always, because a waiting FFmpeg would otherwise consume the
 //!   parent's stdin.
-//! * Transcoding writes `<name>.<ext>.part` and renames only on success, so a
+//! * Transcoding writes an exclusively owned `.part` and renames only on success, so a
 //!   cancel or a crash never leaves a half-written file masquerading as audio.
 //! * A source file is never overwritten or deleted. If the destination resolves to
 //!   the source path, the conflict policy is forced to "rename".
@@ -70,7 +70,7 @@ impl OutFormat {
 
     /// FFmpeg muxer name.
     ///
-    /// Required because the output is written to `<name>.<ext>.part`: FFmpeg
+    /// Required because the output is written to a temporary `.part`: FFmpeg
     /// infers the container from the extension, and `.part` has none, so without
     /// this every conversion failed with "Unable to choose an output format".
     pub fn muxer(self) -> &'static str {
@@ -772,12 +772,11 @@ impl Run {
     }
 }
 
-/// Where a job's temp file lives: beside the destination, same filesystem, so the
-/// final rename is atomic.
-pub fn part_path(destination: &Path) -> PathBuf {
-    let mut s = destination.as_os_str().to_os_string();
-    s.push(".part");
-    PathBuf::from(s)
+fn create_part(destination: &Path) -> Result<tempfile::TempPath, String> {
+    let directory = destination.parent().ok_or("đích convert không có thư mục")?;
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    tempfile::Builder::new().prefix(".sc-convert-").suffix(".part").tempfile_in(directory)
+        .map(tempfile::NamedTempFile::into_temp_path).map_err(|error| error.to_string())
 }
 
 /// Give the child reduced CPU priority so a transcode cannot starve the show.
@@ -827,18 +826,12 @@ pub fn run_one(
     duration_secs: f64,
     mut on_progress: impl FnMut(f64),
 ) -> Result<(), String> {
-    let part = part_path(destination);
-    let _ = std::fs::remove_file(&part);
-    // Register the temp file *before* spawning: if the app is quit a moment later,
-    // shutdown() has to know what to delete.
-    run.parts.lock().unwrap().insert(src.display().to_string(), part.clone());
-    let args: Vec<String> = args
-        .iter()
-        .map(|a| {
-            // The last argument is the destination; point FFmpeg at the temp file.
-            if a == &destination.display().to_string() { part.display().to_string() } else { a.clone() }
-        })
-        .collect();
+    let part = create_part(destination)?;
+    let mut args = args.to_vec();
+    let output = args.last_mut().ok_or("thiếu tham số đích FFmpeg")?;
+    *output = part.display().to_string();
+    // Shutdown only sees paths that a job successfully created.
+    run.parts.lock().unwrap().insert(src.display().to_string(), part.to_path_buf());
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args(&args)
@@ -878,20 +871,17 @@ pub fn run_one(
     run.children.lock().unwrap().remove(&src.display().to_string());
 
     if run.cancelled.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&part);
         return Err("cancelled".into());
     }
     if !status.success() {
-        let _ = std::fs::remove_file(&part);
         let tail = err_tail.lock().unwrap().clone();
         let msg = last_lines(&tail, 4);
         return Err(if msg.trim().is_empty() { "FFmpeg lỗi".to_string() } else { msg });
     }
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("không tạo được thư mục: {e}"))?;
-    }
-    std::fs::rename(&part, destination)
-        .map_err(|e| format!("không đổi tên được {}: {e}", destination.display()))?;
+    std::fs::File::open(&part).and_then(|file| file.sync_all())
+        .map_err(|e| format!("không ghi được {}: {e}", destination.display()))?;
+    part.persist(destination)
+        .map_err(|e| format!("không đổi tên được {}: {}", destination.display(), e.error))?;
     Ok(())
 }
 
@@ -921,14 +911,9 @@ unsafe fn libc_kill(pid: i32, sig: i32) -> i32 { unsafe { kill(pid, sig) } }
 /// not tell the operator which field to fix.
 pub fn check_writable(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("không tạo được thư mục {}: {e}", dir.display()))?;
-    let probe = dir.join(".sc-convert-write-test");
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            Ok(())
-        }
-        Err(e) => Err(format!("không ghi được vào {}: {e}", dir.display())),
-    }
+    tempfile::Builder::new().prefix(".sc-convert-write-test-").tempfile_in(dir)
+        .and_then(|probe| probe.close())
+        .map_err(|e| format!("không ghi được vào {}: {e}", dir.display()))
 }
 
 // ---- Tauri commands --------------------------------------------------------
@@ -1548,10 +1533,44 @@ Encoders:
         assert_eq!(f.channels, 0);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn part_path_is_beside_the_destination() {
-        let p = part_path(Path::new("/out/album/track.wav"));
-        assert_eq!(p, Path::new("/out/album/track.wav.part"));
+    fn b10_convert_preserves_preexisting_probe_and_part_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let probe = root.join(".sc-convert-write-test");
+        let sentinel_part = root.join("track.wav.part");
+        std::fs::write(&probe, b"probe sentinel").unwrap();
+        std::fs::write(&sentinel_part, b"part sentinel").unwrap();
+
+        let ffmpeg = root.join("fake-ffmpeg");
+        std::fs::write(&ffmpeg, b"#!/bin/sh\nfor output do :; done\nprintf converted > \"$output\"\n").unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let src = root.join("track.mp3");
+        let dest = root.join("track.wav");
+        std::fs::write(&src, b"source fixture").unwrap();
+        check_writable(root).unwrap();
+        run_one(&Arc::new(Run::new(1)), &ffmpeg, &src, &dest,
+            &[dest.to_string_lossy().into_owned()], 1.0, |_| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"converted");
+        assert_eq!(std::fs::read(probe).unwrap(), b"probe sentinel");
+        assert_eq!(std::fs::read(sentinel_part).unwrap(), b"part sentinel");
+    }
+
+    #[test]
+    fn part_files_are_unique_and_owned_beside_the_destination() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dest = fixture.path().join("track.wav");
+        let first = create_part(&dest).unwrap();
+        let second = create_part(&dest).unwrap();
+        assert_eq!(first.parent(), dest.parent());
+        assert_eq!(first.extension().unwrap(), "part");
+        assert_ne!(first.to_path_buf(), second.to_path_buf());
+        let first_path = first.to_path_buf();
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(second.exists());
     }
 
     #[test]
