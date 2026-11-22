@@ -2822,7 +2822,7 @@ fn ltc_set_chase(st: State<AppState>, enabled: bool) {
     if !enabled { g.engine.reset_chase_tracking(); }
     g.chase_enabled = enabled;
     g.project.ltc.chase = enabled;
-    g.dirty = true;
+    g.touch_performance();
 }
 
 /// Persist which device the operator chose.
@@ -2830,7 +2830,7 @@ fn ltc_set_chase(st: State<AppState>, enabled: bool) {
 fn ltc_set_device(st: State<AppState>, device: String) {
     let mut g = st.lock();
     g.project.ltc.device = device;
-    g.dirty = true;
+    g.touch_performance();
 }
 
 /// Read the persisted LTC configuration (used when a project opens).
@@ -2926,6 +2926,7 @@ fn project_status(st: State<AppState>) -> serde_json::Value {
     serde_json::json!({
         "package": g.package.as_ref().map(|p| p.display().to_string()),
         "dirty": g.dirty,
+        "revision": g.revision.to_string(),
         "name": g.project.name,
         "cue_count": g.project.cues.len(),
         "media_count": g.project.media.len(),
@@ -2934,10 +2935,22 @@ fn project_status(st: State<AppState>) -> serde_json::Value {
     })
 }
 
-/// New empty project. Refuses silently-nothing: the caller must have checked dirty.
+fn require_project_revision(g: &Inner, confirmed: Option<&str>) -> Result<(), String> {
+    if confirmed.and_then(|token| token.parse::<u64>().ok()) == Some(g.revision) {
+        Ok(())
+    } else {
+        Err("Project đã thay đổi. Hãy kiểm tra và xác nhận lại.".into())
+    }
+}
+
+/// New empty project, conditional on the revision seen by the caller.
 #[tauri::command]
-fn new_project(st: State<AppState>, name: String) -> Result<(), String> {
-    let mut g = st.lock();
+fn new_project(st: State<AppState>, name: String, revision: String) -> Result<(), String> {
+    replace_with_new_project(&mut st.lock(), name, Some(&revision))
+}
+
+fn replace_with_new_project(g: &mut Inner, name: String, confirmed: Option<&str>) -> Result<(), String> {
+    require_project_revision(g, confirmed)?;
     let mut p = Project::new(if name.is_empty() { "Untitled".to_string() } else { name });
     if let Some(o) = p.osc_outputs.first_mut() { o.enabled = true; }
     g.project = p;
@@ -3008,8 +3021,12 @@ fn unsaved_autosave_dir() -> std::path::PathBuf {
 /// Moving to the Trash is reversible, which matters because this is one click away
 /// from the File menu. The caller confirms first; this only performs the move.
 #[tauri::command]
-fn delete_project_file(st: State<AppState>) -> Result<String, String> {
-    let pkg = { let g = st.lock(); g.package.clone() }.ok_or("chưa có file nào để xoá")?;
+fn delete_project_file(st: State<AppState>, revision: String) -> Result<String, String> {
+    let pkg = {
+        let g = st.lock();
+        require_project_revision(&g, Some(&revision))?;
+        g.package.clone().ok_or("chưa có file nào để xoá")?
+    };
     if !pkg.exists() {
         return Err(format!("không tìm thấy {}", pkg.display()));
     }
@@ -3019,7 +3036,7 @@ fn delete_project_file(st: State<AppState>) -> Result<String, String> {
     let mut g = st.lock();
     // The document it represented is gone: forget the path so the next save asks
     // for a new one instead of writing into a trashed folder.
-    g.package = None;
+    if g.package.as_ref() == Some(&pkg) { g.package = None; }
     Ok(name)
 }
 
@@ -3077,9 +3094,11 @@ fn save_and_quit(
 }
 
 #[tauri::command]
-fn load_project(st: State<AppState>, path: String) -> Result<(), String> {
+fn load_project(st: State<AppState>, path: String, revision: String) -> Result<(), String> {
+    require_project_revision(&st.lock(), Some(&revision))?;
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
     let mut g = st.lock();
+    require_project_revision(&g, Some(&revision))?;
     g.engine.stop_playing();
     g.engine.clear_playheads();
     g.clear_audio_context();
@@ -4070,7 +4089,7 @@ fn set_learn_window_ms(st: State<AppState>, ms: u64) -> Result<(), String> {
     let window = g.project.midi.learn_window_ms;
     g.learn.set_window_ms(window);
     g.learn_epoch = std::time::Instant::now();
-    g.dirty = true;
+    g.touch_performance();
     Ok(())
 }
 
@@ -4291,6 +4310,10 @@ fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool
 }
 
 
+fn initial_inner(project: Project, engine: PlaybackEngine) -> Inner {
+    Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }
+}
+
 pub fn run() {
     let project = Project::new("Untitled");
     let mut engine = PlaybackEngine::new(project.clone(), 0);
@@ -4309,7 +4332,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }));
+    let inner = Arc::new(Mutex::new(initial_inner(project, engine)));
     let sink_log = Arc::new(Mutex::new(Vec::new()));
 
     let st = AppState {
@@ -4593,5 +4616,21 @@ mod output_transport_tests {
         release.send(()).unwrap();
         job.join().unwrap();
         assert!(can_edit, "autosave kept the project locked during the write");
+    }
+}
+
+#[cfg(test)]
+mod project_replacement_tests {
+    use super::*;
+
+    #[test]
+    fn f01_an_edit_after_confirmation_preserves_the_current_project() {
+        let project = Project::new("Current");
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        touch(&mut g);
+        let confirmed = g.revision.to_string();
+        touch(&mut g);
+        assert!(replace_with_new_project(&mut g, "Replacement".into(), Some(&confirmed)).is_err());
+        assert_eq!(g.project.name, "Current");
     }
 }

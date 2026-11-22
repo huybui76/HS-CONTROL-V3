@@ -156,6 +156,7 @@ export interface LtcStatus {
 export interface ProjectStatus {
   package: string | null;
   dirty: boolean;
+  revision: string;
   name: string;
   cue_count: number;
   media_count: number;
@@ -544,7 +545,7 @@ export const api = {
   audioStop: () => call<void>('audio_stop'),
   audioLevel: () => call<AudioDiag>('audio_level'),
   projectStatus: () => call<ProjectStatus>('project_status'),
-  newProject: (name: string) => call<void>('new_project', { name }),
+  newProject: (name: string, revision: string) => call<void>('new_project', { name, revision }),
   recoveryAvailable: () => call<boolean>('recovery_available'),
   recoverFromAutosave: () => call<void>('recover_from_autosave'),
   quitNow: () => call<void>('quit_now'),
@@ -576,7 +577,7 @@ export const api = {
   // test-only: open by path, bypassing the native panel
   save: (path: string) => call<void>('save_project', { path }),
   /** Move the open project file to the Trash. Returns the file name. */
-  deleteProjectFile: () => call<string>('delete_project_file'),
+  deleteProjectFile: (revision: string) => call<string>('delete_project_file', { revision }),
   /** Save (if dirty) and quit the app. */
   saveAndQuit: () => call<void>('save_and_quit'),
   // Convert nhạc. Every call is independent of the show: no project, mixer or
@@ -592,5 +593,5 @@ export const api = {
   convertPause: () => call<void>('convert_pause'),
   convertResume: () => call<void>('convert_resume'),
   convertCancel: () => call<void>('convert_cancel'),
-  load: (path: string) => call<void>('load_project', { path }),
+  load: (path: string, revision: string) => call<void>('load_project', { path, revision }),
 };

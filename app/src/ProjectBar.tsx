@@ -1,3 +1,4 @@
+import { guardProjectReplacement } from './projectReplacement';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ProjectStatus, type RateOption } from './api';
 
@@ -28,7 +29,7 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
 
   const refresh = useCallback(async () => {
     if (!api.isTauri) {
-      setSt({ package: null, dirty: false, name: 'Untitled', cue_count: 0, media_count: 0, rate: '30', drop_frame: false });
+      setSt({ package: null, dirty: false, revision: '', name: 'Untitled', cue_count: 0, media_count: 0, rate: '30', drop_frame: false });
       return;
     }
     try {
@@ -73,26 +74,29 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
     return typeof picked === 'string' ? picked : null;
   };
 
-  const guardUnsaved = async (): Promise<boolean> => {
-    if (!st?.dirty) return true;
-    return confirmAsync('Project có thay đổi chưa lưu. Tiếp tục mà không lưu?',
-                        'Tiếp tục, bỏ thay đổi', 'Huỷ');
-  };
+  const guardUnsaved = () => guardProjectReplacement(api.projectStatus, () =>
+      confirmAsync('Project có thay đổi chưa lưu. Tiếp tục mà không lưu?',
+                   'Tiếp tục, bỏ thay đổi', 'Huỷ'));
 
   const doNew = async () => {
     if (!api.isTauri) return;
-    if (!(await guardUnsaved())) return;
-    try { await api.newProject('Untitled'); setMsg('new project'); onChanged(); await refresh(); }
+    try {
+      const revision = await guardUnsaved();
+      if (revision === null) return;
+      await api.newProject('Untitled', revision);
+      setMsg('new project'); onChanged(); await refresh();
+    }
     catch (e) { setMsg(String(e)); }
   };
 
   const doOpen = async () => {
     if (!api.isTauri) return;
-    if (!(await guardUnsaved())) return;
     try {
       const p = await pickPath(false);
       if (!p) { setMsg('cancelled'); return; }
-      await api.load(String(p));
+      const revision = await guardUnsaved();
+      if (revision === null) return;
+      await api.load(String(p), revision);
       setMsg(`đã mở ${String(p).split('/').pop()}`);
       onChanged(); await refresh();
     } catch (e) { setMsg(`open failed: ${e}`); }
@@ -136,17 +140,19 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
 
   /** Move the open file to the Trash, after an explicit confirmation. */
   const doDeleteFile = async () => {
-    if (!api.isTauri || !st?.package) return;
-    const name = String(st.package).split('/').pop();
-    const ok = await confirmAsync(
-      `Xoá file này?\n\n${name} sẽ được chuyển vào Thùng rác. ` +
-      `Thay đổi chưa lưu (nếu có) sẽ mất theo.\n\nSau khi xoá, app mở một project trống.`,
-      'Chuyển vào Thùng rác', 'Huỷ'
-    );
-    if (!ok) return;
+    if (!api.isTauri) return;
     try {
-      const gone = await api.deleteProjectFile();
-      await api.newProject('Untitled');
+      const status = await api.projectStatus();
+      if (!status.package) return;
+      const name = status.package.split('/').pop();
+      const ok = await confirmAsync(
+        `Xoá file này?\n\n${name} sẽ được chuyển vào Thùng rác. ` +
+        `Thay đổi chưa lưu (nếu có) sẽ mất theo.\n\nSau khi xoá, app mở một project trống.`,
+        'Chuyển vào Thùng rác', 'Huỷ'
+      );
+      if (!ok) return;
+      const gone = await api.deleteProjectFile(status.revision);
+      await api.newProject('Untitled', status.revision);
       setMsg(`đã chuyển ${gone} vào Thùng rác`);
       onChanged(); await refresh();
     } catch (e) { setMsg(`xoá thất bại: ${e}`); }
