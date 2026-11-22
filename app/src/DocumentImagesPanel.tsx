@@ -1,3 +1,4 @@
+import { ipcListeners } from './ipcListeners';
 import Modal from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type DocumentInfo, type DocumentImageProgress, type DocumentImageSettings, type DocumentMediaItem, type DocumentSize } from './api';
@@ -130,24 +131,27 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
 
   useEffect(() => {
     if (!api.isTauri) return;
-    let active = true;
-    const dragListener = import('@tauri-apps/api/webview').then(({ getCurrentWebview }) => getCurrentWebview().onDragDropEvent(event => {
-      if (!active) return;
-      const payload = event.payload;
-      if (payload.type === 'enter' || payload.type === 'over') setDragging(true);
-      if (payload.type === 'leave' || payload.type === 'drop') setDragging(false);
-      if (payload.type === 'drop') void addPaths(payload.paths);
-    }));
-    const progressListener = import('@tauri-apps/api/event').then(({ listen }) => listen<DocumentImageProgress>('document-image-progress', event => {
-      if (active) setProgress(event.payload);
-    }));
-    for (const listener of [dragListener, progressListener]) {
-      void listener.catch(error => { if (active) setStatus(message(error)); });
-    }
-    return () => {
-      active = false;
-      for (const listener of [dragListener, progressListener]) void listener.then(off => off()).catch(() => {});
-    };
+    const scope = ipcListeners();
+    const drag = import('@tauri-apps/api/webview').then(({ getCurrentWebview }) => {
+      if (scope.disposed) return;
+      return scope.track(getCurrentWebview().onDragDropEvent(event => {
+        if (scope.disposed) return;
+        const payload = event.payload;
+        if (payload.type === 'enter' || payload.type === 'over') setDragging(true);
+        if (payload.type === 'leave' || payload.type === 'drop') setDragging(false);
+        if (payload.type === 'drop') void addPaths(payload.paths);
+      }));
+    });
+    const progressListener = import('@tauri-apps/api/event').then(({ listen }) => {
+      if (scope.disposed) return;
+      return scope.track(listen<DocumentImageProgress>('document-image-progress', event => {
+        if (!scope.disposed) setProgress(event.payload);
+      }));
+    });
+    void Promise.all([drag, progressListener]).catch(error => {
+      if (!scope.disposed) setStatus(message(error));
+    });
+    return scope.dispose;
   }, [addPaths]);
 
   useEffect(() => {

@@ -1,3 +1,4 @@
+import { ipcListeners } from './ipcListeners';
 import { modalIsOpen } from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, makeMock, type AudioDiag, type Cue, type CueInstance, type Snapshot } from './api';
@@ -616,38 +617,30 @@ export default function App() {
    */
   useEffect(() => {
     if (!api.isTauri) return;
-    let un: (() => void) | undefined;
-    (async () => {
-      const { listen } = await import('@tauri-apps/api/event');
-      un = await listen('close-requested-dirty', async () => {
-        try {
-          const { ask } = await import('@tauri-apps/plugin-dialog');
-          const ok = await ask(
-            'Project có thay đổi chưa lưu. Vẫn đóng và mất các thay đổi đó?',
-            {
-              title: 'Đóng app', kind: 'warning',
-              okLabel: 'Đóng, bỏ thay đổi', cancelLabel: 'Huỷ',
-            });
-          if (ok) await api.quitNow();
-        } catch { /* dialog plugin unavailable: stay open rather than lose work */ }
-      });
-    })().catch(() => { /* event API unavailable */ });
-    return () => { un?.(); };
-  }, []);
-
-  useEffect(() => {
-    if (!api.isTauri) return;
-    let disposed = false;
-    let unsubscribe: (() => void) | undefined;
-    void import('@tauri-apps/api/event').then(({ listen }) =>
-      listen<string>('ltc-lost', event => {
-        if (!disposed) setStatus(event.payload);
-      }),
-    ).then(off => {
-      if (disposed) off();
-      else unsubscribe = off;
-    }).catch(error => { if (!disposed) setStatus(String(error)); });
-    return () => { disposed = true; unsubscribe?.(); };
+    const scope = ipcListeners();
+    void import('@tauri-apps/api/event').then(({ listen }) => {
+      if (scope.disposed) return;
+      return Promise.all([
+        scope.track(listen('close-requested-dirty', async () => {
+          if (scope.disposed) return;
+          try {
+            const { ask } = await import('@tauri-apps/plugin-dialog');
+            if (scope.disposed) return;
+            const ok = await ask(
+              'Project có thay đổi chưa lưu. Vẫn đóng và mất các thay đổi đó?',
+              {
+                title: 'Đóng app', kind: 'warning',
+                okLabel: 'Đóng, bỏ thay đổi', cancelLabel: 'Huỷ',
+              });
+            if (ok && !scope.disposed) await api.quitNow();
+          } catch { /* dialog plugin unavailable */ }
+        })),
+        scope.track(listen<string>('ltc-lost', event => {
+          if (!scope.disposed) setStatus(event.payload);
+        })),
+      ]);
+    }).catch(error => { if (!scope.disposed) setStatus(String(error)); });
+    return scope.dispose;
   }, []);
 
   // keyboard: mirrors the reference's verified shortcuts

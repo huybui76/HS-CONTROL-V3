@@ -1,3 +1,4 @@
+import { ipcListeners } from './ipcListeners';
 import Modal from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -257,29 +258,29 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
    */
   useEffect(() => {
     if (!api.isTauri) return;
-    let un: (() => void) | undefined;
-    (async () => {
-      const { listen } = await import('@tauri-apps/api/event');
-      un = await listen<ConvertProgress>('convert://progress', (e) => {
-        const p = e.payload;
-        setProgress((m) => ({ ...m, [p.file_id]: p }));
-        setOverall({ done: p.overall_done, total: p.overall_total });
-      });
-      const un2 = await listen<ConvertFinished>('convert://finished', (e) => {
-        setFinished(e.payload);
-        setRunning(false);
-        setPaused(false);
-        // The last file's progress event can be delivered after this summary; the
-        // bar must not stop at 119/120 on a run that finished completely.
-        setOverall((o) => ({ done: o.total, total: o.total }));
-        onStatus?.(`convert xong: ${e.payload.done} xong, ${e.payload.error} lỗi, `
-          + `${e.payload.skipped} bỏ qua`
-          + (e.payload.cancelled ? `, ${e.payload.cancelled} huỷ` : ''));
-      });
-      const prev = un;
-      un = () => { prev?.(); un2(); };
-    })();
-    return () => { un?.(); };
+    const scope = ipcListeners();
+    void import('@tauri-apps/api/event').then(({ listen }) => {
+      if (scope.disposed) return;
+      return Promise.all([
+        scope.track(listen<ConvertProgress>('convert://progress', (e) => {
+          if (scope.disposed) return;
+          const p = e.payload;
+          setProgress((m) => ({ ...m, [p.file_id]: p }));
+          setOverall({ done: p.overall_done, total: p.overall_total });
+        })),
+        scope.track(listen<ConvertFinished>('convert://finished', (e) => {
+          if (scope.disposed) return;
+          setFinished(e.payload);
+          setRunning(false);
+          setPaused(false);
+          setOverall((o) => ({ done: o.total, total: o.total }));
+          onStatus?.(`convert xong: ${e.payload.done} xong, ${e.payload.error} lỗi, `
+            + `${e.payload.skipped} bỏ qua`
+            + (e.payload.cancelled ? `, ${e.payload.cancelled} huỷ` : ''));
+        })),
+      ]);
+    }).catch(e => { if (!scope.disposed) setNote(errText(e)); });
+    return scope.dispose;
   }, [onStatus]);
 
   const addPaths = useCallback(async (paths: string[], recursive = true) => {
@@ -336,19 +337,20 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
    */
   useEffect(() => {
     if (!api.isTauri) return;
-    let un: (() => void) | undefined;
-    (async () => {
-      const { getCurrentWebview } = await import('@tauri-apps/api/webview');
-      un = await getCurrentWebview().onDragDropEvent((e) => {
+    const scope = ipcListeners();
+    void import('@tauri-apps/api/webview').then(({ getCurrentWebview }) => {
+      if (scope.disposed) return;
+      return scope.track(getCurrentWebview().onDragDropEvent((e) => {
+        if (scope.disposed) return;
         if (e.payload.type === 'over') { setDragOver(true); return; }
         if (e.payload.type === 'leave') { setDragOver(false); return; }
         if (e.payload.type === 'drop') {
           setDragOver(false);
           void addPaths(e.payload.paths);
         }
-      });
-    })();
-    return () => { un?.(); };
+      }));
+    }).catch(e => { if (!scope.disposed) setNote(errText(e)); });
+    return scope.dispose;
   }, [addPaths]);
 
   const pickOutDir = useCallback(async () => {
