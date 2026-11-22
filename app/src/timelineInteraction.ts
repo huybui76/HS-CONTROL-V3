@@ -190,13 +190,22 @@ export function cursorFor(
   return 'default';
 }
 
+/** Paint from the earliest start, using ID to break a tie. */
+export function compareCuePaintOrder(
+  a: { start_frame: number; id: string }, b: { start_frame: number; id: string },
+): number {
+  return a.start_frame - b.start_frame || a.id.localeCompare(b.id);
+}
+
 /** Which cue covers this point, using the lane the caller says it is drawn on. */
 export function hitCue(
   x: number, y: number, cues: CueLike[], v: View, laneOfCue: (c: CueLike) => number,
 ): CueLike | null {
   if (x < HEADER_W) return null;
   const lane = laneOf(y, v);
-  for (const c of cues) {
+  // The caller walks this same array forward when painting.
+  for (let index = cues.length - 1; index >= 0; index--) {
+    const c = cues[index];
     if (laneOfCue(c) !== lane) continue;
     // The hit box is the rectangle that was DRAWN: the appearance spans its whole
     // duration. A narrower hit box would make the visible bar unclickable past a

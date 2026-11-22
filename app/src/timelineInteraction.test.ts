@@ -7,7 +7,7 @@ import {
   laneHeights, laneTop, heightOf, playheadHit,
   marqueeSelect, normaliseRect, rectsIntersect, cueRect,
   keepsSelectionOnPress, clusterLaneDelta, playheadHeadHit,
-  trimEdgeAt, overlapSpans, wheelScroll,
+  trimEdgeAt, overlapSpans, wheelScroll, compareCuePaintOrder,
 } from './timelineInteraction.ts';
 import { CUE_DRAG_SENSITIVITY, ITEM_DRAG_SENSITIVITY } from './uiFormat.ts';
 
@@ -785,4 +785,14 @@ test('F02 vertical drags retrack at the same rounded frame', () => {
     { frame: 100, track: 'a2' });
   assert.equal(itemDragUpdate({ frame: 100, track: 'a2' }, frame,
     { id: 'a1', kind: 'audio', locked: true }, 'audio'), null);
+});
+
+test('F03 click in an overlap selects the last-painted cue and respects ID ties', () => {
+  const drawOrder = [
+    { id: 'z', start_frame: 120, duration_frames: 60 },
+    { id: 'older', start_frame: 100, duration_frames: 80 },
+    { id: 'a', start_frame: 120, duration_frames: 70 },
+  ].sort(compareCuePaintOrder).map(cue => ({ ...cue, trigger_frame: cue.start_frame }));
+  const at = (frame: number) => onPointerDown(xOf(frame, V), RULER_H + 10, [], drawOrder, V, false, laneOfCue);
+  assert.deepEqual(at(145), { kind: 'select', id: 'z', additive: false });
 });

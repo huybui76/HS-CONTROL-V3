@@ -17,7 +17,7 @@ import {
   HEADER_W as TW_HEADER_W, RULER_H as TW_RULER_H, ROW_H as TW_ROW_H,
   audioRect as twAudioRect, contextMenuTarget as twContextMenu, dragFrame as twDragFrame,
   onPointerDown as twPointerDown, trimFrame as twTrimFrame,
-  acceptsDrop, dropTarget, cursorFor as twCursor, itemDragUpdate,
+  acceptsDrop, dropTarget, cursorFor as twCursor, itemDragUpdate, hitCue, compareCuePaintOrder,
   laneHeights, laneTop as twLaneTop, heightOf as twHeightOf, laneOf as twLaneOf,
   playheadHit, playheadHeadHit, marqueeSelect as twMarquee, normaliseRect as twNormaliseRect,
   cueRect as twCueRect, keepsSelectionOnPress, clusterLaneDelta,
@@ -275,8 +275,16 @@ export default function Timeline({
   // Draw order: earlier starts below later starts, so an overlapping cue with a
   // larger start sits on top, as specified.
   const ordered = useMemo(
-    () => [...instances].sort((a, b) => a.start_frame - b.start_frame || a.id.localeCompare(b.id)),
+    () => [...instances].sort(compareCuePaintOrder),
     [instances]);
+
+  const cueGeoms = useMemo(() => ordered.map(inst => ({
+    id: inst.id, trigger_frame: inst.start_frame, duration_frames: inst.duration_frames, track: inst.track,
+  })), [ordered]);
+  const laneOfCue = (cue: { id: string }) => {
+    const track = (cue as { track?: string }).track;
+    return laneOfTrack(track ?? 'v1');
+  };
 
   const audioGeoms: AudioClipGeom[] = useMemo(
     () => clips.map((c) => ({
@@ -773,15 +781,8 @@ export default function Timeline({
 
   /** The cue block under a canvas point, for the razor. */
   const hitCueUnder = (x: number, y: number) => {
-    const lane = twLaneOf(y, view);
-    if (lane < 0) return null;
-    const trackId = tracks[lane]?.id;
-    return instances.find((i) => {
-      if (i.track !== trackId) return false;
-      const x0 = xOf(i.start_frame);
-      const x1 = x0 + Math.max(3, i.duration_frames * pxPerFrame);
-      return x >= x0 && x <= x1;
-    }) ?? null;
+    const hit = hitCue(x, y, cueGeoms, view, laneOfCue);
+    return hit ? ordered.find(inst => inst.id === hit.id) ?? null : null;
   };
 
   /** The audio clip under a canvas point, for the razor. */
@@ -916,8 +917,8 @@ export default function Timeline({
           // stack a second cue on top of it, which is never what was meant.
           const act = twPointerDown(
             x, y, audioGeoms,
-            instances.map((i) => ({ id: i.id, trigger_frame: i.start_frame, duration_frames: i.duration_frames, track: i.track })),
-            v, false, (c) => laneOfTrack((c as { track?: string }).track ?? 'v1'),
+            cueGeoms,
+            v, false, laneOfCue,
           );
           const onItem = act.kind === 'select' || act.kind === 'move' || act.kind === 'trim';
           setMenu({
@@ -1015,9 +1016,9 @@ export default function Timeline({
           const v = view;
           const act = twPointerDown(
             x, y, audioGeoms,
-            instances.map((i) => ({ id: i.id, trigger_frame: i.start_frame, duration_frames: i.duration_frames, track: i.track })),
+            cueGeoms,
             v, e.metaKey || e.shiftKey,
-            (c) => laneOfTrack((c as { track?: string }).track ?? 'v1'),
+            laneOfCue,
           );
           if (act.kind === 'seek') { onSeek(act.frame); return; }
           if (tool === 'cut') {
@@ -1199,8 +1200,8 @@ export default function Timeline({
             const v0 = view;
             setCursor(twCursor(
               x, y, audioGeoms,
-              instances.map((i) => ({ id: i.id, trigger_frame: i.start_frame, duration_frames: i.duration_frames, track: i.track })),
-              v0, (c) => laneOfTrack((c as { track?: string }).track ?? 'v1')) as never);
+              cueGeoms,
+              v0, laneOfCue) as never);
             return;
           }
           if (e.button !== 0 && e.buttons !== 1) return;
