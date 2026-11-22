@@ -198,3 +198,25 @@ test('F08 double-click removes a point and the next empty click adds one', () =>
     await wait(200);
     assert.equal(await js('window.envelopeCommits.at(-1).length'),2);
   },1280,720,`(${convertMock})(false,"envelope")`));
+
+test('U03 keeps a timeline menu inside the right and bottom edges', () =>
+  withBrowser(async ({js,call,until}) => {
+    const anchor = await js(`(() => {
+      const canvas = document.querySelector('[data-testid=timeline-canvas]');
+      const bounds = canvas.closest('.timeline').getBoundingClientRect();
+      const x = bounds.right-3;
+      const y = bounds.bottom-3;
+      canvas.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:x,clientY:y,button:2}));
+      return {x,y};
+    })()`);
+    const selector = '[data-testid=timeline-menu]';
+    await until(`!!document.querySelector('${selector}')`);
+    const { menu, timeline } = await js(`(() => {
+      const el = document.querySelector('${selector}');
+      return {menu:el.getBoundingClientRect().toJSON(),timeline:el.parentElement.getBoundingClientRect().toJSON()};
+    })()`);
+    assert.ok(menu.right <= anchor.x && menu.bottom <= anchor.y, JSON.stringify({menu,anchor}));
+    assert.ok(menu.left >= timeline.left && menu.top >= timeline.top);
+    await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    await until(`!document.querySelector('${selector}')`);
+  }));

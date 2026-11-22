@@ -136,6 +136,7 @@ export default function Timeline({
   lanes, onRemoveLane, onToggleLaneLock, onMoveAudio, onNudgeGroup,
 }: Props) {
   const cv = useRef<HTMLCanvasElement | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const [pxLocal, setPxLocal] = useState(4);
   const [scrollFrames, setScrollFrames] = useState(0);
   /** Elastic overshoot while the wheel is past the first/last lane. */
@@ -718,6 +719,7 @@ export default function Timeline({
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      setMenu(null);
       if (e.metaKey || e.ctrlKey) {
         const fAt = fOf(e.offsetX);
         const k = Math.exp(-e.deltaY * 0.0035);
@@ -750,6 +752,27 @@ export default function Timeline({
     };
   }, [fOf, pxPerFrame, setPxPerFrame]);
 
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    const parent = el?.offsetParent;
+    if (!menu || !el || !parent) return;
+    const bounds = parent.getBoundingClientRect();
+    const left = Math.max(0, -bounds.left);
+    const top = Math.max(0, -bounds.top);
+    const right = Math.min(bounds.width, window.innerWidth - bounds.left);
+    const bottom = Math.min(bounds.height, window.innerHeight - bounds.top);
+    el.style.maxWidth = `${Math.max(0, right - left)}px`;
+    el.style.maxHeight = `${Math.max(0, bottom - top)}px`;
+    el.style.minWidth = `${Math.min(150, Math.max(0, right - left))}px`;
+    const { width, height } = el.getBoundingClientRect();
+    const place = (anchor: number, size: number, min: number, max: number) => {
+      const preferred = anchor + 8 + size <= max ? anchor + 8 : anchor - 8 - size;
+      return Math.max(min, Math.min(max - size, preferred));
+    };
+    el.style.left = `${place(menu.x, width, left, right)}px`;
+    el.style.top = `${place(menu.y, height, top, bottom)}px`;
+  }, [menu]);
+
   // Escape must dismiss the menu, and so must a click anywhere else in the app.
   useEffect(() => {
     if (!menu) return;
@@ -762,9 +785,14 @@ export default function Timeline({
       if (t && t.closest('.ctxmenu')) return;
       setMenu(null);
     };
+    const dismiss = () => setMenu(null);
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('resize', dismiss);
     window.addEventListener('keydown', onKey);
     document.addEventListener('pointerdown', onDown);
     return () => {
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('resize', dismiss);
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('pointerdown', onDown);
     };
@@ -1376,7 +1404,7 @@ export default function Timeline({
       </div>
 
       {menu && (
-        <div className="ctxmenu" style={{ left: menu.x + 8, top: menu.y + 8 }}
+        <div ref={menuRef} className="ctxmenu"
              data-testid="timeline-menu"
              onMouseLeave={() => setMenu(null)}>
           {/* Add Cue is offered on cue lanes only. A1 is audio and R1 accepts cues
