@@ -723,6 +723,22 @@ impl PlaybackEngine {
         action
     }
 
+    pub fn reset_chase_tracking(&mut self) {
+        self.chaser.on_timecode_lost();
+        self.clock.set_rate_trim_ppm(0);
+    }
+
+    pub fn chase_signal_lost(&mut self) -> Option<crate::chase::ChaseAction> {
+        use crate::chase::{ChaseAction, ChaseState};
+        if self.chaser.state() == ChaseState::Idle { return None; }
+        let action = self.chaser.on_timecode_lost();
+        if action == ChaseAction::Stop {
+            self.clock.set_rate_trim_ppm(0);
+            self.stop_playing();
+        }
+        Some(action)
+    }
+
     pub fn chase_state(&self) -> crate::chase::ChaseState { self.chaser.state() }
     pub fn chase_stats(&self) -> (u64, u64, u64) {
         (self.chaser.frames_seen, self.chaser.jumps, self.chaser.slews)

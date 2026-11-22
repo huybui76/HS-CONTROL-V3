@@ -620,6 +620,21 @@ export default function App() {
     return () => { un?.(); };
   }, []);
 
+  useEffect(() => {
+    if (!api.isTauri) return;
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    void import('@tauri-apps/api/event').then(({ listen }) =>
+      listen<string>('ltc-lost', event => {
+        if (!disposed) setStatus(event.payload);
+      }),
+    ).then(off => {
+      if (disposed) off();
+      else unsubscribe = off;
+    }).catch(error => { if (!disposed) setStatus(String(error)); });
+    return () => { disposed = true; unsubscribe?.(); };
+  }, []);
+
   // keyboard: mirrors the reference's verified shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
