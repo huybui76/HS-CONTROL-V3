@@ -446,7 +446,13 @@ fn keys_is_continuous(key: &showcore::model::MidiControlKey) -> bool {
 /// It runs on a dedicated thread so playback is independent of the UI event
 /// loop: minimising or hiding the window cannot stall the show.
 fn ltc_position(frame: &showcore::ltc::LtcFrame, rate: showcore::time::Rate) -> Option<u64> {
-    Some(frame.total_frames(rate.nominal().max(1)))
+    showcore::time::timecode_to_frames(showcore::time::Timecode {
+        hours: frame.hours,
+        minutes: frame.minutes,
+        seconds: frame.seconds,
+        frames: frame.frames,
+        drop_frame: frame.drop_frame,
+    }, rate).ok()
 }
 
 fn update_ltc_chase(
@@ -4395,5 +4401,26 @@ mod output_transport_tests {
         assert_eq!(sink.0.len(), 1);
         assert_eq!(sink.0[0].kind, EmissionKind::HoldEnd);
         assert_eq!(sink.0[0].osc_address, "/hold");
+    }
+
+    #[test]
+    fn b11_ltc_position_decodes_drop_frame_and_preserves_non_drop() {
+        use showcore::{ltc::LtcFrame, time::Rate};
+        let position = |rate, hours, minutes, seconds, frames, drop_frame| {
+            ltc_position(&LtcFrame {
+                hours, minutes, seconds, frames, drop_frame, user_bits: 0, end_sample: 0,
+            }, rate)
+        };
+        let df = Rate::FPS_29_97;
+        assert_eq!(position(df, 0, 0, 59, 29, true), Some(1799));
+        assert_eq!(position(df, 0, 1, 0, 2, true), Some(1800));
+        assert_eq!(position(df, 0, 9, 0, 2, true), Some(16184));
+        assert_eq!(position(df, 0, 10, 0, 0, true), Some(17982));
+        assert_eq!(position(df, 1, 0, 0, 0, true), Some(107892));
+        assert_eq!(position(df, 0, 1, 0, 0, true), None);
+        assert_eq!(position(Rate::FPS_25, 0, 1, 0, 0, false), Some(1500));
+        assert_eq!(position(Rate::FPS_25, 1, 0, 0, 0, false), Some(90000));
+        assert_eq!(position(Rate::FPS_30, 0, 1, 0, 0, false), Some(1800));
+        assert_eq!(position(Rate::FPS_30, 1, 0, 0, 0, false), Some(108000));
     }
 }
