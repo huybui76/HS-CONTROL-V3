@@ -171,10 +171,7 @@ pub fn trim_clip(
             // An audio clip may never extend past the end of its file: the
             // timeline can run longer than the music, but the clip cannot invent
             // silence. When the file length is unknown the limit is unbounded.
-            if let Some(file_secs) = media_secs(p, clip) {
-                let available = ((file_secs - out.source_in_secs.max(0.0)).max(0.0) * fps.max(1.0)).round() as u64;
-                new_dur = new_dur.min(available);
-            }
+            new_dur = limit_audio_duration(p, clip, new_dur, fps);
             if new_dur == old_dur {
                 return Ok(TrimResult { clip: out, trimmed_left: 0, trimmed_right: 0 });
             }
@@ -186,7 +183,8 @@ pub fn trim_clip(
             }
             out.duration_frames = new_dur;
             // Right trim keeps source-in fixed and moves source-out.
-            out.source_out_secs = Some(out.source_in_secs + new_dur as f64 / fps.max(1.0));
+            let end = out.source_in_secs + new_dur as f64 / fps.max(1.0);
+            out.source_out_secs = Some(media_secs(p, clip).map_or(end, |limit| end.min(limit)));
         }
     }
 
@@ -199,10 +197,19 @@ pub fn trim_clip(
 /// file, because that would be inventing silence. Media that is missing from the
 /// library returns `None`, which leaves the trim unclamped rather than refusing
 /// the edit — a missing file must not block timeline work.
-fn media_secs(p: &Project, clip: &Clip) -> Option<f64> {
+pub fn media_secs(p: &Project, clip: &Clip) -> Option<f64> {
     let mid = clip.media_id.as_ref()?;
     let m = p.media.iter().find(|m| &m.id == mid)?;
-    if m.duration_secs > 0.0 { Some(m.duration_secs) } else { None }
+    if m.duration_secs.is_finite() && m.duration_secs > 0.0 { Some(m.duration_secs) } else { None }
+}
+
+/// Limit an audio window to whole timeline frames available in its source.
+pub fn limit_audio_duration(p: &Project, clip: &Clip, requested: u64, fps: f64) -> u64 {
+    media_secs(p, clip).map_or(requested, |end| {
+        let available = ((end - clip.source_in_secs.max(0.0)).max(0.0) * fps.max(1.0) + 1e-8)
+            .floor() as u64;
+        requested.min(available)
+    })
 }
 
 /// Move a clip, keeping its duration and source-in.

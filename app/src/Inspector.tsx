@@ -145,7 +145,7 @@ export default function Inspector({
   useEffect(() => {
     if (cue) { setName(cue.name); setAddr(cue.osc_address); setHex(normaliseHex(cue.color) ?? '#46f0b0'); }
   }, [cue?.id, cue?.name, cue?.osc_address, cue?.color]);
-  useEffect(() => { setErr(''); setOutPop(false); setWarnPop(false); setSaveState('idle'); }, [cue?.id, instance?.id]);
+  useEffect(() => { setErr(''); setOutPop(false); setWarnPop(false); setSaveState('idle'); }, [cue?.id, instance?.id, audio?.id]);
 
   // Click-away for both popovers. They are small and only ever one is open.
   useEffect(() => {
@@ -308,12 +308,20 @@ export default function Inspector({
                            value={outSecs.toFixed(2)}
                            onCommit={(raw) => {
                              const v = Number.parseFloat(raw);
-                             // Out must stay after in, or the clip would be zero-length.
-                             if (Number.isFinite(v) && v > inSecs) {
-                               onAudioField?.(audio.id, 'source_out_secs', v);
+                             if (!Number.isFinite(v) || v <= inSecs) {
+                               setErr('TRIM OUT phải sau TRIM IN.');
+                               return;
                              }
+                             const limit = audio.media_duration_secs ?? 0;
+                             if (limit > 0 && v > limit) {
+                               setErr(`TRIM OUT vượt thời lượng tệp (${limit.toFixed(3)} s).`);
+                               return;
+                             }
+                             setErr('');
+                             onAudioField?.(audio.id, 'source_out_secs', v);
                            }} />
             </div>
+            {err && <div className="cueinsp-err" role="alert">{err}</div>}
             <div className="cueinsp-row">
               <span className="cueinsp-lbl">Nguồn</span>
               <span className="cueinsp-dtext">

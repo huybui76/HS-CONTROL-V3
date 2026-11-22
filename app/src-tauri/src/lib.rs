@@ -2465,15 +2465,7 @@ fn trim_any(
         }
         let res = showcore::edit::trim_clip(&g.project, &id, e, frame, fps)
             .map_err(|err| err.to_string())?;
-        edit_gesture(&mut g, commit, |p| {
-            let song = res.clip.folder_id.clone().unwrap_or_else(|| p.active_folder_id.clone());
-            if let Some(other) = p.audio_collides_in(
-                &song, &res.clip.track, res.clip.start_frame, res.clip.duration_frames, Some(&id)) {
-                return Err(format!("chồng lấn với clip {}", other.id));
-            }
-            p.clips.insert(id.clone(), res.clip.clone());
-            Ok(())
-        })?;
+        edit_gesture(&mut g, commit, |p| commit_audio_trim(p, res.clip))?;
         return Ok(());
     }
 
@@ -2495,27 +2487,45 @@ fn set_audio_field(
     let clip = g.project.clips.get(&id).ok_or_else(|| format!("no clip {id}"))?.clone();
     let song = clip.folder_id.as_deref().unwrap_or(g.project.active_folder_id.as_str()).to_string();
     if g.project.lane_locked_in(&song, &clip.track) { return Err("lane is locked".into()); }
-    edit(&mut g, |p| {
-        let c = p.clips.get_mut(&id).ok_or_else(|| format!("no clip {id}"))?;
-        match field.as_str() {
-            "source_in_secs" => {
-                let out = c.source_out_secs
-                    .unwrap_or(c.source_in_secs + c.duration_frames as f64 / fps);
-                let new_in = value.max(0.0);
-                if new_in >= out { return Err("TRIM IN phải trước TRIM OUT".into()); }
-                c.source_in_secs = new_in;
-                c.duration_frames = (((out - new_in) * fps).round() as u64).max(1);
-            }
-            "source_out_secs" => {
-                if value <= c.source_in_secs { return Err("TRIM OUT phải sau TRIM IN".into()); }
-                c.source_out_secs = Some(value);
-                c.duration_frames =
-                    (((value - c.source_in_secs) * fps).round() as u64).max(1);
-            }
-            other => return Err(format!("không sửa được trường {other}")),
+    edit(&mut g, |p| set_audio_field_in_project(p, &id, &field, value, fps))
+}
+
+fn set_audio_field_in_project(p: &mut Project, id: &str, field: &str, value: f64, fps: f64) -> Result<(), String> {
+    if !value.is_finite() { return Err("giá trị không hợp lệ".into()); }
+    let mut c = p.clips.get(id).ok_or_else(|| format!("no clip {id}"))?.clone();
+    match field {
+        "source_in_secs" => {
+            let out = c.source_out_secs
+                .unwrap_or(c.source_in_secs + c.duration_frames as f64 / fps);
+            let new_in = value.max(0.0);
+            if new_in >= out { return Err("TRIM IN phải trước TRIM OUT".into()); }
+            c.source_in_secs = new_in;
+            c.duration_frames = (((out - new_in) * fps).round() as u64).max(1);
         }
-        Ok(())
-    })?;
+        "source_out_secs" => {
+            if value <= c.source_in_secs { return Err("TRIM OUT phải sau TRIM IN".into()); }
+            if let Some(end) = showcore::edit::media_secs(p, &c) {
+                if value > end { return Err(format!("TRIM OUT vượt thời lượng tệp ({end:.3} s)")); }
+            }
+            c.source_out_secs = Some(value);
+            c.duration_frames =
+                (((value - c.source_in_secs) * fps).round() as u64).max(1);
+        }
+        other => return Err(format!("không sửa được trường {other}")),
+    }
+    c.duration_frames = showcore::edit::limit_audio_duration(p, &c, c.duration_frames, fps);
+    if c.duration_frames == 0 { return Err("Phần cắt không đủ một frame âm thanh".into()); }
+    commit_audio_trim(p, c)
+}
+
+fn commit_audio_trim(p: &mut Project, clip: showcore::model::timeline::Clip) -> Result<(), String> {
+    let song = clip.folder_id.as_deref().unwrap_or(&p.active_folder_id);
+    if let Some(other) = p.audio_collides_in(
+        song, &clip.track, clip.start_frame, clip.duration_frames, Some(&clip.id),
+    ) {
+        return Err(format!("chồng lấn với clip {}", other.id));
+    }
+    p.clips.insert(clip.id.clone(), clip);
     Ok(())
 }
 
@@ -4438,5 +4448,31 @@ mod output_transport_tests {
         assert_eq!(position(Rate::FPS_25, 1, 0, 0, 0, false), Some(90000));
         assert_eq!(position(Rate::FPS_30, 0, 1, 0, 0, false), Some(1800));
         assert_eq!(position(Rate::FPS_30, 1, 0, 0, 0, false), Some(108000));
+    }
+
+    #[test]
+    fn b26_inspector_trim_rejects_past_end_and_same_lane_overlap() {
+        let mut project = Project::new("trim");
+        project.media.push(MediaRef {
+            id: "media".into(), name: "5 seconds.wav".into(),
+            relative_path: "media/test.wav".into(), original_path: None, sha256: None,
+            duration_secs: 5.0, sample_rate: 48_000,
+        });
+        let mut clip = showcore::model::timeline::Clip::new("audio", "a1", 0, 90);
+        clip.folder_id = Some("main".into());
+        clip.media_id = Some("media".into());
+        clip.source_out_secs = Some(3.0);
+        project.clips.insert(clip.id.clone(), clip);
+        assert!(set_audio_field_in_project(&mut project, "audio", "source_out_secs", 10.0, 30.0).is_err());
+        assert_eq!(project.clips["audio"].duration_frames, 90);
+        let mut next = project.clips["audio"].clone();
+        next.id = "next".into();
+        next.start_frame = 120;
+        project.clips.insert(next.id.clone(), next);
+        assert!(set_audio_field_in_project(&mut project, "audio", "source_out_secs", 5.0, 30.0).is_err());
+        assert_eq!(project.clips["audio"].source_out_secs, Some(3.0));
+        project.clips.remove("next");
+        set_audio_field_in_project(&mut project, "audio", "source_out_secs", 5.0, 30.0).unwrap();
+        assert_eq!(project.clips["audio"].duration_frames, 150);
     }
 }
