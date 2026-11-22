@@ -103,6 +103,20 @@ impl Voice {
         }
     }
 
+    fn preview_end(&self) -> Option<u64> {
+        let declared = self.source.frame_count();
+        let declared = (declared != 0).then_some(declared);
+        if self.source.finished() {
+            Some(declared.map_or(self.stream_pos, |end| end.min(self.stream_pos)))
+        } else {
+            declared
+        }
+    }
+
+    fn preview_finished(&self) -> bool {
+        self.is_preview() && self.preview_end().is_some_and(|end| self.src_cursor >= end as f64)
+    }
+
     /// Best guess at where the underlying source currently is. Used only to
     /// decide whether a re-seek is needed.
     fn source_position_guess(&self) -> f64 { self.src_cursor }
@@ -279,13 +293,37 @@ impl Mixer {
         self.prepare_resamplers();
     }
 
+    fn prepare_preview_resamplers(&mut self) {
+        for voice in self.voices.iter_mut().filter(|voice| voice.is_preview()) {
+            let format = voice.source.format();
+            let device_rate = self.device_sr.unwrap_or(format.sample_rate).max(1);
+            let step = f64::from(format.sample_rate.max(1)) / f64::from(device_rate)
+                * f64::from(preview_speed(&voice.mode));
+            let channels = usize::from(format.channels.max(1));
+            if voice.resamplers.first().is_none_or(|kernel| (kernel.step() - step).abs() > 1e-12) {
+                voice.resamplers = (0..channels)
+                    .map(|_| SincResampler::with_step(step, self.resample_quality)).collect();
+            }
+            let zc = self.resample_quality.zero_crossings();
+            let history = (2 * zc + 8) * channels;
+            if voice.hist.len() < history { voice.hist.resize(history, 0.0); }
+            let samples = ((MAX_RENDER_FRAMES as f64 * step).ceil() as usize + 2 * zc + 2) * channels;
+            if self.stream_buf.len() < samples { self.stream_buf.resize(samples, 0.0); }
+        }
+    }
+
     /// Create every resampler a voice could need for the current device rate.
     ///
     /// Called from `add_voice` and from `set_device_rate`, never from the render
     /// path.
     pub fn prepare_resamplers(&mut self) {
+        self.prepare_timeline_resamplers();
+        self.prepare_preview_resamplers();
+    }
+
+    fn prepare_timeline_resamplers(&mut self) {
         let Some(device_sr) = self.device_sr else { return };
-        for v in self.voices.iter_mut() {
+        for v in self.voices.iter_mut().filter(|voice| !voice.is_preview()) {
             let fmt = v.source.format();
             if fmt.sample_rate != device_sr && v.resamplers.is_empty() {
                 v.resamplers = (0..fmt.channels.max(1) as usize)
@@ -310,13 +348,18 @@ impl Mixer {
         self.resample_quality = quality;
         self.prepare_resamplers();
     }
+    pub(crate) fn observe_device_rate(&mut self, rate: u32) {
+        self.device_sr = Some(rate);
+        self.prepare_timeline_resamplers();
+    }
+
     /// Start (or replace) the single Music-library preview.
     ///
     /// Any existing preview is dropped first, so two files can never play at once.
     /// The preview never enters the timeline: it carries no clip, no cue and no
     /// document state.
     pub fn set_preview(&mut self, source: Box<dyn AudioSource>, speed: f32) -> Result<(), String> {
-        let speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+        let speed = if speed.is_finite() && speed > 0.0 { speed.clamp(0.5, 2.0) } else { 1.0 };
         self.voices.retain(|v| !v.is_preview());
         let mut v = Voice::new(Voice::PREVIEW_ID, source, 0);
         v.mode = VoiceMode::Preview { speed };
@@ -332,9 +375,10 @@ impl Mixer {
     pub fn timeline_voice_count(&self) -> usize { self.voices.iter().filter(|v| !v.is_preview()).count() }
 
     pub fn set_preview_speed(&mut self, speed: f32) -> bool {
-        let s = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+        let s = if speed.is_finite() && speed > 0.0 { speed.clamp(0.5, 2.0) } else { 1.0 };
         if let Some(v) = self.voices.iter_mut().find(|v| v.is_preview()) {
             v.mode = VoiceMode::Preview { speed: s };
+            self.prepare_preview_resamplers();
             true
         } else { false }
     }
@@ -517,7 +561,7 @@ impl Mixer {
         for v in self.voices.iter_mut() {
             let preview = matches!(v.mode, VoiceMode::Preview { .. });
             if preview {
-                if v.source.finished() { continue; }
+                if v.preview_finished() { continue; }
             } else if !v.is_active_at(show_frame)
                    || !Self::voice_audible(v.folder.as_ref(), audible.as_ref()) {
                 continue;
@@ -564,12 +608,15 @@ impl Mixer {
                 gain * envelope.clamp(0.0, 1.0) as f32
             };
 
+            let speed = f64::from(preview_speed(&v.mode));
             if preview {
-                // Free-running: consume its own position, scaled by preview speed.
-                v.rendered_frames += show_frames_in_buffer * preview_speed(&v.mode) as f64;
+                let expected_step = f64::from(src_rate) / f64::from(device_sr.max(1)) * speed;
+                if v.resamplers.first().is_none_or(|kernel| (kernel.step() - expected_step).abs() > 1e-12) {
+                    // Device reconfiguration prepares the preview on the control thread.
+                    continue;
+                }
             }
-
-            if src_rate == device_sr {
+            if !preview && src_rate == device_sr {
                 if resync || v.src_cursor.is_nan() {
                     let want = (src_start.max(0.0)) as u64;
                     let got = v.source.seek(want);
@@ -615,7 +662,10 @@ impl Mixer {
                 let step = v.resamplers[0].step();
                 let h = 2 * zc + 8;
                 let need_hist = h * src_ch;
-                if v.hist.len() < need_hist { v.hist.resize(need_hist, 0.0); }
+                if v.hist.len() < need_hist {
+                    if preview { continue; }
+                    v.hist.resize(need_hist, 0.0);
+                }
 
                 if resync || v.src_cursor.is_nan() {
                     let want = (src_start.max(0.0)) as u64;
@@ -630,6 +680,7 @@ impl Mixer {
                 let phase = v.src_cursor - base as f64;
                 let span = (frames as f64 * step).ceil() as usize + 2 * zc + 2;
                 if span * src_ch > self.stream_buf.len() {
+                    if preview { continue; }
                     // Only a device block larger than MAX_RENDER_FRAMES gets here.
                     self.stream_buf.resize(span * src_ch, 0.0);
                     self.alloc_avoided += 1;
@@ -679,22 +730,33 @@ impl Mixer {
                 }
                 v.hist_frames = keep;
 
-                if avail >= 2 {
+                let render_frames = if preview {
+                    v.preview_end().map_or(frames, |end| {
+                        (((end as f64 - v.src_cursor) / step).ceil() as usize).min(frames)
+                    })
+                } else { frames };
+                if (avail >= 2 || (preview && avail > 0)) && render_frames != 0 {
                     mixed += 1;
                     self.stats.resampled_blocks += 1;
                     if self.resampled.len() < frames * ch {
+                        if preview { self.stream_buf = buf; continue; }
                         self.resampled.resize(frames * ch, 0.0);
                     }
                     let mut rs_buf = std::mem::take(&mut self.resampled);
                     for c in 0..ch {
                         let sc = c.min(src_ch - 1);
-                        v.resamplers[sc].process_channel_into(
-                            &buf[..avail * src_ch], src_ch, sc,
-                            &mut rs_buf[..frames * ch], ch, c, frames, phase,
-                        );
+                        if preview && step == 1.0 && phase.fract() == 0.0 {
+                            for i in 0..render_frames {
+                                rs_buf[i * ch + c] = buf[(phase as usize + i) * src_ch + sc];
+                            }
+                        } else {
+                            v.resamplers[sc].process_channel_into(
+                                &buf[..avail * src_ch], src_ch, sc,
+                                &mut rs_buf[..frames * ch], ch, c, render_frames, phase,
+                            );
+                        }
                     }
-                    v.src_cursor += frames as f64 * step;
-                    for i in 0..frames {
+                    for i in 0..render_frames {
                         let gain = gain_at(i);
                         for c in 0..ch {
                             let s = rs_buf[i * ch + c] * gain;
@@ -705,10 +767,13 @@ impl Mixer {
                     }
                     self.resampled = rs_buf;
                 }
+                if preview || avail >= 2 {
+                    v.src_cursor += render_frames as f64 * step;
+                }
                 self.stream_buf = buf;
             }
             v.seek_fade_remaining = v.seek_fade_remaining.saturating_sub(frames);
-            v.rendered_frames = clip_pos + show_frames_in_buffer;
+            v.rendered_frames = clip_pos + show_frames_in_buffer * speed;
         }
 
         // soft clip to keep the output legal without hard distortion spikes
@@ -718,7 +783,7 @@ impl Mixer {
         self.stats.voices_mixed_max = self.stats.voices_mixed_max.max(mixed);
         // Release a preview that has run out, so a finished file cannot linger as a
         // silent voice and keep inflating the diagnostics count.
-        self.voices.retain(|v| !(v.is_preview() && v.source.finished()));
+        self.voices.retain(|v| !v.preview_finished());
         let _ = show_frame + show_frames_in_buffer;
     }
 }
@@ -1119,19 +1184,47 @@ mod preview_tests {
         assert!(pv_second > pv_first, "the preview must advance independently");
     }
 
+    struct PreviewRamp { rate: u32, cursor: u64 }
+    impl AudioSource for PreviewRamp {
+        fn format(&self) -> SourceFormat { SourceFormat { sample_rate: self.rate, channels: 1 } }
+        fn frame_count(&self) -> u64 { 2048 }
+        fn read(&mut self, out: &mut [f32], frames: usize) -> usize {
+            let n = frames.min(2048u64.saturating_sub(self.cursor) as usize).min(out.len());
+            for sample in out.iter_mut().take(n) {
+                *sample = 0.1 + self.cursor as f32 / 4096.0;
+                self.cursor += 1;
+            }
+            n
+        }
+        fn seek(&mut self, frame: u64) -> u64 { self.cursor = frame.min(2048); self.cursor }
+        fn finished(&self) -> bool { self.cursor >= 2048 }
+    }
+
     #[test]
-    fn preview_speed_changes_consumption_not_the_mixer_rate() {
-        let mut m = Mixer::new(Rate::FPS_30);
-        let rate_before = m.rate;
-        m.set_preview(Box::new(ToneSource::new(fmt(48_000), 4_800_000, 440.0)), 2.0).unwrap();
-        let mut buf = vec![0.0f32; 480];
-        m.render_at(0.0, &mut buf, 2, 48_000);
-        m.render_at(0.0, &mut buf, 2, 48_000);
-        let v = m.voices().iter().find(|v| matches!(v.mode, VoiceMode::Preview { .. })).unwrap();
-        // 2x speed consumes twice the show time per rendered block.
-        assert!((v.rendered_frames - 2.0 * (240.0 / 48_000.0) * 30.0).abs() < 0.2,
-                "expected ~2x consumption, got {}", v.rendered_frames);
-        assert_eq!(m.rate, rate_before, "preview speed must never change the show rate");
+    fn b22_preview_speed_changes_sample_cursor_and_duration() {
+        for source_rate in [48_000, 24_000] {
+            for speed in [0.5, 1.0, 2.0] {
+                let mut m = Mixer::new(Rate::FPS_30);
+                m.set_device_rate(48_000, Quality::Balanced);
+                m.set_preview(Box::new(PreviewRamp { rate: source_rate, cursor: 0 }), speed).unwrap();
+                let step = f64::from(source_rate) / 48_000.0 * f64::from(speed);
+                let mut out = [0.0; 64];
+                let mut blocks = 0;
+                while m.preview_count() != 0 && blocks < 200 {
+                    m.render_at(0.0, &mut out, 1, 48_000);
+                    blocks += 1;
+                    if blocks == 4 {
+                        let expected = 256.0 * step;
+                        assert!((m.voices()[0].src_cursor - expected).abs() < 1e-6,
+                            "{source_rate} Hz / {speed}x cursor: {}", m.voices()[0].src_cursor);
+                        let sample = 0.1 + (224.0 * step / 4096.0) as f32;
+                        assert!((out[32] - sample).abs() < 0.003, "{source_rate} Hz / {speed}x");
+                    }
+                }
+                assert_eq!(blocks * 64, (2048.0 / step) as usize);
+                assert_eq!(m.rate, Rate::FPS_30);
+            }
+        }
     }
 
     #[test]

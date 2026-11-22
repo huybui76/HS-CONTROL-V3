@@ -336,8 +336,7 @@ impl MixerHandle for SharedMixer {
                 // Record the device rate the first time we see it, so voices added
                 // LATER can prebuild their resampler off the audio thread.
                 if m.device_rate() != Some(sample_rate) {
-                    let q = m.quality();
-                    m.set_device_rate(sample_rate, q);
+                    m.observe_device_rate(sample_rate);
                 }
                 if let Some(rate) = rate { m.update_show_rate(rate); }
                 let next = m.render_at(show_frame, out, channels, sample_rate);

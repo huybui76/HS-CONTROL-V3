@@ -65,7 +65,16 @@ impl SincResampler {
     fn new_lazy(src_rate: u32, dst_rate: u32, q: Quality) -> Self {
         let src = src_rate.max(1) as f64;
         let dst = dst_rate.max(1) as f64;
-        let step = src / dst;
+        Self::with_step_lazy(src / dst, q)
+    }
+
+    pub(crate) fn with_step(step: f64, quality: Quality) -> Self {
+        let mut resampler = Self::with_step_lazy(step, quality);
+        resampler.ensure_table();
+        resampler
+    }
+
+    fn with_step_lazy(step: f64, q: Quality) -> Self {
         // Low-pass at the lower of the two Nyquists, with a little margin so the
         // transition band is inside the passband of whichever side is smaller.
         let cutoff = if step > 1.0 { 1.0 / step } else { 1.0 } * 0.95;

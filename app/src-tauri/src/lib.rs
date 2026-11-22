@@ -3280,6 +3280,12 @@ fn start_audio(st: &State<AppState>) -> Result<(), String> {
         backend.stop();
         return Ok(());
     }
+    {
+        use showcore::audio::AudioBackend as _;
+        let mut mixer = g.mixer_handle.inner_mut();
+        let quality = mixer.quality();
+        mixer.set_device_rate(backend.describe().sample_rate, quality);
+    }
     g.audio_bridge = Some(bridge);
     g.sync_timeline_audio();
     {
