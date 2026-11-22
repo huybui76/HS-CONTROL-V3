@@ -164,13 +164,7 @@ fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
     let continuous = !matches!(g.kind, MidiControlKind::Note | MidiControlKind::ProgramChange);
 
     match g.phase {
-        GesturePhase::Press => {
-            // A take already on this row at this instant is this press reported
-            // again (the key, then Resolume's `connect`). It must not be trimmed,
-            // re-initialised or duplicated: the block is already correct.
-            if let Some(id) = existing_take(project, &cue_id, g.start_frame) {
-                return Ok(Some(id));
-            }
+        GesturePhase::Press | GesturePhase::Point => {
             if continuous {
                 let id = new_instance(project, &cue_id, g.start_frame, default_frames)?;
                 if let Some(inst) = project.instances.get_mut(&id) {
@@ -228,11 +222,7 @@ fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
             }
             Ok(Some(id))
         }
-        GesturePhase::Point => {
-            // A program change is a one-shot like a note press: it gets the same
-            // default length, so its block is visible and its cue fires normally.
-            Ok(Some(new_instance(project, &cue_id, g.start_frame, default_frames)?))
-        }
+
     }
 }
 
@@ -251,9 +241,6 @@ pub fn record_connect_block(
     cue_id: &str,
     start_frame: u64,
 ) -> Result<String, ProjectError> {
-    // The echo of a take already on the row is that take, not a new one. Tested
-    // before the trim, which would otherwise shorten the very block it describes.
-    if let Some(id) = existing_take(project, cue_id, start_frame) { return Ok(id); }
     let default_frames = project.rate.nominal().max(1) as u64;
     let mode = project.cues.get(cue_id).map(|c| c.default_mode).unwrap_or_default();
     if mode != CueMode::Hold {
@@ -308,28 +295,48 @@ fn ensure_cue(
     Ok(id)
 }
 
-/// How close two blocks must be to be one take.
-///
-/// Resolume reports one press more than once — the key itself, then the `connect`
-/// it echoes — and those reports can be a frame or two apart. 60 ms is wide
-/// enough for every report of one press and far narrower than the gap between two
-/// taps on a pad.
-pub fn same_take_frames(project: &Project) -> u64 {
-    (project.rate.nominal().max(1) as u64 / 16).max(2)
+/// OSC reports may carry the identity of an already captured MIDI take.
+/// Only that take can be reused; independent reports always get a new block.
+pub fn record_connect_report(
+    project: &mut Project, cue_id: &str, frame: u64, captured_id: Option<&str>,
+) -> Result<String, ProjectError> {
+    if let Some(inst) = captured_id.and_then(|id| project.instances.get(id)) {
+        let same_song = project.cues.get(cue_id)
+            .and_then(|cue| cue.folder_id.as_deref()) == Some(inst.folder_id.as_str());
+        if same_song && inst.recorded { return Ok(inst.id.clone()); }
+    }
+    record_connect_block(project, cue_id, frame)
 }
 
-/// The block that already holds `frame` as the start of the same take, if any.
-///
-/// Resolume reports one press more than once — the key itself, then the `connect`
-/// it echoes — and those reports can be a frame or two apart. Callers test this
-/// *before* trimming, because trimming a block and then discovering it was the
-/// same take would cut a real block down to its minimum length.
-pub fn existing_take(project: &Project, cue_id: &str, frame: u64) -> Option<String> {
-    let tol = same_take_frames(project);
-    project.instances.values()
-        .filter(|i| i.cue_id == cue_id && i.start_frame.abs_diff(frame) <= tol)
-        .map(|i| i.id.clone())
-        .min()
+/// A MIDI capture expects at most one Resolume report for its address. Each
+/// match consumes the oldest outstanding capture and carries its block ID.
+#[derive(Default)]
+pub struct CaptureEchoes {
+    pending: std::collections::VecDeque<(String, String, f64)>,
+}
+
+impl CaptureEchoes {
+    pub fn clear(&mut self) { self.pending.clear(); }
+
+    pub fn expect(&mut self, address: &str, block_id: String, now: f64) {
+        let address = address.trim();
+        if address.is_empty() { return; }
+        self.expire(now);
+        if self.pending.len() == 256 { self.pending.pop_front(); }
+        self.pending.push_back((address.to_owned(), block_id, now));
+    }
+
+    pub fn take(&mut self, address: &str, now: f64) -> Option<String> {
+        self.expire(now);
+        let index = self.pending.iter().position(|(target, _, _)| target == address.trim())?;
+        self.pending.remove(index).map(|(_, id, _)| id)
+    }
+
+    fn expire(&mut self, now: f64) {
+        // Expire unmatched reports in wall time. Transport frames play no part
+        // in deduplication and a capture can only account for one report.
+        self.pending.retain(|(_, _, at)| now - *at <= 0.1);
+    }
 }
 
 /// Append one recorded block on the cue's row.
@@ -341,11 +348,6 @@ fn new_instance(
 ) -> Result<String, ProjectError> {
     let cue = project.cues.get(cue_id).cloned()
         .ok_or_else(|| ProjectError::UnknownFolder(cue_id.to_string()))?;
-    // One take per instant, asserted again here because `apply` fans a fader out
-    // to several cues and every path must collapse its own duplicates.
-    if let Some(id) = existing_take(project, cue_id, start_frame) {
-        return Ok(id);
-    }
     // Resolved per cue, never per control: one key may drive several addresses and
     // each cue must keep its own row, or three faders' blocks land on one lane.
     let track = project.ensure_row_for_cue(cue_id)?;
@@ -366,7 +368,7 @@ fn new_instance(
 /// shortens rather than stacks.
 fn trim_at(project: &mut Project, cue_id: &str, at: u64) {
     let ids: Vec<String> = project.instances.values()
-        .filter(|i| i.cue_id == cue_id && i.start_frame < at
+        .filter(|i| i.cue_id == cue_id && i.start_frame <= at
             && i.start_frame.saturating_add(i.duration_frames) > at)
         .map(|i| i.id.clone())
         .collect();
@@ -406,6 +408,40 @@ mod tests {
     }
 
     #[test]
+    fn b12_distinct_note_ons_one_frame_apart_do_not_overlap() {
+        let mut project = Project::new("Fixture");
+        let song = project.active_folder_id.clone();
+        let mut recorder = crate::record::MidiRecorder::new();
+        for (bytes, frame) in [([0x90, 60, 100], 30), ([0x80, 60, 0], 30), ([0x90, 60, 100], 31)] {
+            let event = crate::midi_in::decode("Pad", &bytes, frame as f64 / 30.0).unwrap();
+            for gesture in recorder.feed(&event, frame).gestures {
+                apply(&mut project, &song, &gesture).unwrap();
+            }
+        }
+        let mut blocks: Vec<_> = project.instances.values()
+            .map(|i| (i.start_frame, i.duration_frames)).collect();
+        blocks.sort_unstable();
+        assert_eq!(blocks, [(30, 1), (31, 30)]);
+    }
+
+    #[test]
+    fn b12_program_changes_use_the_same_trigger_trim() {
+        let mut project = Project::new("Fixture");
+        let song = project.active_folder_id.clone();
+        let mut recorder = crate::record::MidiRecorder::new();
+        for frame in [40, 45] {
+            let event = crate::midi_in::decode("Pad", &[0xc0, 5], frame as f64 / 30.0).unwrap();
+            for gesture in recorder.feed(&event, frame).gestures {
+                apply(&mut project, &song, &gesture).unwrap();
+            }
+        }
+        let mut blocks: Vec<_> = project.instances.values()
+            .map(|i| (i.start_frame, i.duration_frames)).collect();
+        blocks.sort_unstable();
+        assert_eq!(blocks, [(40, 5), (45, 30)]);
+    }
+
+    #[test]
     fn one_press_reported_twice_leaves_one_block() {
         // The key arrives on our MIDI port and Resolume echoes the same action as
         // a `connect`. With the transport stopped both land on the same frame, and
@@ -416,7 +452,11 @@ mod tests {
         let first = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 30, 30, 100, 100))
             .unwrap().unwrap();
         let cue_id = p.instances[&first].cue_id.clone();
-        let again = record_connect_block(&mut p, &cue_id, 30).unwrap();
+        let mut echoes = CaptureEchoes::default();
+        echoes.expect("/clip", first.clone(), 1.0);
+        let captured = echoes.take("/clip", 1.01);
+        let again = record_connect_report(&mut p, &cue_id, 31, captured.as_deref()).unwrap();
+        assert!(echoes.take("/clip", 1.02).is_none());
         assert_eq!(first, again, "the echo is the same take, not a second block");
         assert_eq!(p.instances.values().filter(|i| i.cue_id == cue_id).count(), 1);
     }
@@ -431,7 +471,7 @@ mod tests {
         c.osc_address = "/composition/layers/1/clips/1/connect".into();
         p.add_cue_to_folder(c, &p.active_folder_id.clone()).unwrap();
         let a = record_connect_block(&mut p, "c1", 100).unwrap();
-        let b = record_connect_block(&mut p, "c1", 100).unwrap();
+        let b = record_connect_report(&mut p, "c1", 100, Some(&a)).unwrap();
         assert_eq!(a, b);
         assert_eq!(p.instances.values().filter(|i| i.cue_id == "c1").count(), 1);
     }
