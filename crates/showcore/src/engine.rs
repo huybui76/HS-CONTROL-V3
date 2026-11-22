@@ -67,6 +67,9 @@ fn cue_payload(
 /// itself performs no I/O (keeps it testable and keeps SAFE mode honest).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Emission {
+    pub host: String,
+    pub port: u16,
+    pub output_id: String,
     pub cue_id: String,
     pub kind: EmissionKind,
     pub osc_address: String,
@@ -85,6 +88,12 @@ pub enum EmissionKind {
 /// the router says Forward.
 pub trait Sink: Send {
     fn send(&mut self, e: &Emission);
+
+    /// None defers accounting until the host performs I/O outside its state lock.
+    fn deliver(&mut self, e: &Emission) -> Option<bool> {
+        self.send(e);
+        Some(true)
+    }
 }
 
 /// Sink that discards everything (used in SAFE mode and in tests).
@@ -785,7 +794,6 @@ impl PlaybackEngine {
         for r in resolved {
             self.emit_resolved(r, sink, &mut sent);
         }
-        self.stats.lock().unwrap().0 += sent.len() as u64;
         sent
     }
 
@@ -814,20 +822,18 @@ impl PlaybackEngine {
             match self.router.route(&dest) {
                 RouteDecision::Forward => {
                     let e = Emission {
+                        host, port, output_id: id,
                         cue_id: r.cue_id.clone(),
                         kind: r.kind,
                         osc_address: r.address.clone(),
                         args: r.args.clone(),
                         epoch: r.epoch,
                     };
-                    sink.send(&e);
-                    // Remember what left, so the echo Resolume sends back is not
-                    // mistaken for an operator action while recording.
-                    self.note_own_send(&e.osc_address);
-                    // One packet out, counted against this destination. The count
-                    // lives here because this is the only place a packet is known
-                    // to have been handed to the transport.
-                    self.osc_stats.entry(id).or_default().sent += 1;
+                    match sink.deliver(&e) {
+                        Some(false) => continue,
+                        Some(true) => self.record_delivery(&e),
+                        None => {}
+                    }
                     sent.push(e);
                 }
                 _ => {
@@ -835,6 +841,12 @@ impl PlaybackEngine {
                 }
             }
         }
+    }
+
+    pub fn record_delivery(&mut self, emission: &Emission) {
+        self.note_own_send(&emission.osc_address);
+        self.osc_stats.entry(emission.output_id.clone()).or_default().sent += 1;
+        self.stats.lock().unwrap().0 += 1;
     }
 
     // ---- destination counters and two-way check ----------------------------
@@ -1005,7 +1017,6 @@ impl PlaybackEngine {
         if let Some(r) = resolved {
             self.emit_resolved(r, sink, &mut sent);
         }
-        self.stats.lock().unwrap().0 += sent.len() as u64;
         sent.len()
     }
 
@@ -1043,21 +1054,21 @@ impl PlaybackEngine {
             }));
             while run.load(Ordering::SeqCst) {
                 let frame = clk.frame();
+                let mut pending = Vec::new();
                 let p = proj.lock().unwrap();
                 let actions = sched.advance(&p, frame);
                 for a in actions {
                     if let SchedAction::EnvelopeTick { instance_id, cue_id, epoch, value_milli } = &a {
                         let (Some(c), Some(i)) = (p.cues.get(cue_id), p.instances.get(instance_id)) else { continue };
                         if !i.is_emitting(c) { continue; }
-                        let e = Emission {
+                        let e = Emission { host: "127.0.0.1".into(), port: 7001, output_id: String::new(),
                             cue_id: cue_id.clone(),
                             kind: EmissionKind::Trigger,
                             osc_address: c.osc_address.clone(),
                             args: vec![crate::model::cue::OscArg::Float(*value_milli as f32 / 1000.0)],
                             epoch: *epoch,
                         };
-                    sink.send(&e);
-                        st.lock().unwrap().0 += 1;
+                    pending.push(e);
                         continue;
                     }
                     let (instance_id, cue_id, kind, ep) = match &a {
@@ -1079,11 +1090,16 @@ impl PlaybackEngine {
                     } else {
                         i.args.clone()
                     };
-                    let e = Emission { cue_id, kind, osc_address: c.osc_address.clone(), args, epoch: ep };
-                    sink.send(&e);
-                    st.lock().unwrap().0 += 1;
+                    let e = Emission { host: "127.0.0.1".into(), port: 7001, output_id: String::new(), cue_id, kind, osc_address: c.osc_address.clone(), args, epoch: ep };
+                    pending.push(e);
                 }
                 drop(p);
+                for emission in pending {
+                    let destination = Destination::Osc { host: emission.host.clone(), port: emission.port };
+                    if router.route(&destination) == RouteDecision::Forward && sink.deliver(&emission) == Some(true) {
+                        st.lock().unwrap().0 += 1;
+                    }
+                }
                 thread::sleep(period);
             }
         });

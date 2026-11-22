@@ -26,8 +26,6 @@ use tauri::State;
 struct OscSink {
     log: Arc<Mutex<Vec<(f64, String)>>>,
     t0: std::time::Instant,
-    /// "host:port" strings, refreshed from the project on every tick.
-    targets: Vec<String>,
     /// reused socket: opening one per message is wasteful and was a real
     /// per-emission cost in the first version of this sink.
     sock: UdpSocket,
@@ -38,14 +36,15 @@ impl OscSink {
         OscSink {
             log,
             t0: std::time::Instant::now(),
-            targets: Vec::new(),
             sock: UdpSocket::bind("0.0.0.0:0").expect("bind osc sink"),
         }
     }
 }
 
 impl Sink for OscSink {
-    fn send(&mut self, e: &Emission) {
+    fn send(&mut self, e: &Emission) { let _ = self.deliver(e); }
+
+    fn deliver(&mut self, e: &Emission) -> Option<bool> {
         let args: Vec<rosc::OscType> = e.args.iter().map(|a| match a {
             OscArg::Int(i) => rosc::OscType::Int(*i),
             OscArg::Float(f) => rosc::OscType::Float(*f),
@@ -56,19 +55,35 @@ impl Sink for OscSink {
             addr: e.osc_address.clone(),
             args,
         });
-        let Ok(bytes) = rosc::encoder::encode(&pkt) else { return };
-        // Targets are supplied by the engine; the engine already filtered by router.
-        for t in self.targets.iter() {
-            let _ = self.sock.send_to(&bytes, t.as_str());
-        }
+        let result = rosc::encoder::encode(&pkt).map_err(|error| error.to_string())
+            .and_then(|bytes| self.sock.send_to(&bytes, (e.host.as_str(), e.port))
+                .map_err(|error| error.to_string()));
         let kind = match e.kind {
             EmissionKind::Trigger => "trigger",
             EmissionKind::HoldStart => "hold",
             EmissionKind::HoldEnd => "release",
         };
-        let mut log = self.log.lock().unwrap();
-        log.push((self.t0.elapsed().as_secs_f64(), format!("{kind} {}", e.osc_address)));
-        if log.len() > 500 { log.drain(0..100); }
+        if let Ok(mut log) = self.log.lock() {
+            let label = match &result {
+                Ok(_) => format!("{kind} {}", e.osc_address),
+                Err(error) => format!("OSC send error {}:{} {}: {error}", e.host, e.port, e.osc_address),
+            };
+            log.push((self.t0.elapsed().as_secs_f64(), label));
+            if log.len() > 500 { log.drain(0..100); }
+        }
+        Some(result.is_ok())
+    }
+}
+
+#[derive(Default)]
+struct PendingOsc(Vec<Emission>);
+
+impl Sink for PendingOsc {
+    fn send(&mut self, emission: &Emission) { self.0.push(emission.clone()); }
+
+    fn deliver(&mut self, emission: &Emission) -> Option<bool> {
+        self.send(emission);
+        None
     }
 }
 
@@ -433,15 +448,9 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
             let mut sink = OscSink::new(log_for_thread);
             let mut last_autosave = std::time::Instant::now();
             loop {
+                let mut pending = PendingOsc::default();
                 {
                     let mut g = inner.lock().unwrap();
-                    sink.targets = g
-                        .project
-                        .osc_outputs
-                        .iter()
-                        .filter(|o| o.enabled)
-                        .map(|o| format!("{}:{}", o.host, o.port))
-                        .collect();
                     // Only advance the show while actually playing; a paused or
                     // stopped transport must not consume scheduler passes.
                     // Inbound OSC. Drained once, then inspected twice: the host
@@ -827,13 +836,19 @@ fn spawn_tick_thread(inner: Arc<Mutex<Inner>>) -> Arc<Mutex<Vec<(f64, String)>>>
                     }
 
                     if g.engine.clock().state() == showcore::TransportState::Playing {
-                        let _ = g.engine.tick(&mut sink);
+                        let _ = g.engine.tick(&mut pending);
                     }
                     // Manual sends ("Phát ngay", auto-triggered cues) are queued by
                     // commands and inbound OSC because neither owns a sink. Draining
                     // here keeps one router for every path, and runs even while the
                     // transport is stopped, which is what "send now" means.
-                    let _ = g.engine.drain_pending_manual(&mut sink);
+                    let _ = g.engine.drain_pending_manual(&mut pending);
+                }
+                if !pending.0.is_empty() {
+                    pending.0.retain(|emission| sink.deliver(emission) == Some(true));
+                    if let Ok(mut g) = inner.lock() {
+                        for emission in &pending.0 { g.engine.record_delivery(emission); }
+                    }
                 }
                 // Periodic autosave: every 5 s of wall time, only when there is
                 // something to save and the project has unsaved edits. Writing the
@@ -3515,7 +3530,7 @@ fn diagnostics(st: State<AppState>) -> serde_json::Value {
         "frame": g.engine.clock().frame(),
         "epoch": g.engine.clock().epoch(),
         "held": g.engine.active_holds(),
-        "sent": log.len(),
+        "sent": g.engine.snapshot().forwarded,
         "recent": log.iter().rev().take(10).map(|(t, a)| serde_json::json!({"t": t, "what": a})).collect::<Vec<_>>(),
         "uptime_s": st.t0.elapsed().as_secs_f64(),
     })
@@ -4213,4 +4228,43 @@ pub fn run() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod output_transport_tests {
+    use super::*;
+
+    #[test]
+    fn b01_routes_each_datagram_to_its_selected_receiver() {
+        let a = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let b = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        for socket in [&a, &b] { socket.set_read_timeout(Some(std::time::Duration::from_millis(150))).unwrap(); }
+        let ports = [a.local_addr().unwrap().port(), b.local_addr().unwrap().port()];
+        let mut p = Project::new("loopback");
+        p.osc_outputs = ["a", "b"].into_iter().zip(ports).map(|(id, port)| {
+            let mut target = showcore::model::project::OscTarget::new(id, id, "127.0.0.1", port);
+            target.enabled = true;
+            target
+        }).collect();
+        for (id, targets) in [("one", vec!["a".into()]), ("both", vec!["a".into(), "b".into()])] {
+            let mut cue = Cue::new(id, id);
+            cue.osc_address = format!("/{id}");
+            cue.osc_out_ids = Some(targets);
+            p.add_cue_to_folder(cue, "main").unwrap();
+        }
+        let mut engine = PlaybackEngine::new(p, 0);
+        for port in ports { engine.enable_osc_destination("127.0.0.1", port); }
+        engine.set_mode(OutputMode::Live);
+        let mut sink = OscSink::new(Arc::new(Mutex::new(Vec::new())));
+        let mut buf = [0; 1024];
+        assert_eq!(engine.send_cue_now("one", None, &mut sink), 1);
+        assert!(a.recv(&mut buf).is_ok());
+        assert_eq!(b.recv(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(engine.send_cue_now("both", None, &mut sink), 2);
+        for socket in [&a, &b] {
+            assert!(socket.recv(&mut buf).is_ok());
+            assert_eq!(socket.recv(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+        assert_eq!(engine.snapshot().forwarded, 3);
+    }
 }
