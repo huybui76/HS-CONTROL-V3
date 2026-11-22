@@ -1245,6 +1245,111 @@ mod tests {
         e
     }
 
+    struct FloatLoopback(std::net::UdpSocket);
+
+    impl Sink for FloatLoopback {
+        fn send(&mut self, emission: &Emission) {
+            let [crate::model::cue::OscArg::Float(value)] = emission.args.as_slice()
+                else { panic!("expected one Float, got {:?}", emission.args) };
+            let packet = rosc::OscPacket::Message(rosc::OscMessage {
+                addr: emission.osc_address.clone(),
+                args: vec![rosc::OscType::Float(*value)],
+            });
+            let data = rosc::encoder::encode(&packet).unwrap();
+            self.0.send_to(&data, (emission.host.as_str(), emission.port)).unwrap();
+        }
+    }
+
+    fn float_loopback_fixture(mode: CueMode, with_envelope: bool)
+        -> (PlaybackEngine, FloatLoopback, std::net::UdpSocket)
+    {
+        use crate::model::instance::{CueInstance, EnvPoint};
+        use std::{net::UdpSocket, time::Duration};
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let mut project = Project::new("Envelope fixture");
+        project.osc_outputs[0].enabled = true;
+        project.osc_outputs[0].port = port;
+        let mut cue = Cue::new("envelope", "Envelope");
+        cue.osc_address = "/test/float".into();
+        cue.default_args = vec![crate::model::cue::OscArg::Float(0.5)];
+        cue.default_mode = mode;
+        project.add_cue_to_folder(cue.clone(), "main").unwrap();
+        let mut instance = CueInstance::from_cue("appearance", &cue, 10, "v1");
+        instance.folder_id = "main".into();
+        instance.duration_frames = 10;
+        if with_envelope {
+            instance.envelope = vec![EnvPoint::clamped(0, 0), EnvPoint::clamped(10, 250)];
+        }
+        project.add_instance(instance).unwrap();
+        let mut engine = PlaybackEngine::new(project, 0);
+        engine.play_song(Some("main".into()));
+        engine.enable_osc_destination("127.0.0.1", port);
+        engine.set_mode(OutputMode::Live);
+        (engine, FloatLoopback(UdpSocket::bind(("127.0.0.1", 0)).unwrap()), receiver)
+    }
+
+    fn advance_at(engine: &mut PlaybackEngine, sink: &mut FloatLoopback, frame: u64) {
+        let actions = engine.scheduler.advance(&engine.project_clone(), frame);
+        engine.emit_actions(actions, sink);
+    }
+
+    fn read_float_packets(receiver: &std::net::UdpSocket) -> Vec<f32> {
+        let mut result = Vec::new();
+        let mut buffer = [0; 256];
+        loop {
+            match receiver.recv(&mut buffer) {
+                Ok(n) => {
+                    let (_, rosc::OscPacket::Message(message)) = rosc::decoder::decode_udp(&buffer[..n]).unwrap()
+                        else { panic!("expected an OSC message") };
+                    assert_eq!(message.addr, "/test/float");
+                    let [rosc::OscType::Float(value)] = message.args.as_slice()
+                        else { panic!("expected a Float message") };
+                    result.push(*value);
+                }
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                Err(error) => panic!("receiving OSC failed: {error}"),
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn b14_envelope_udp_starts_with_the_curve_at_exact_and_missed_boundaries() {
+        let mut traces = Vec::new();
+        for next in [10, 12] {
+            let (mut engine, mut sink, receiver) = float_loopback_fixture(CueMode::Float, true);
+            for frame in [9, next, next + 1, 20, 21] {
+                advance_at(&mut engine, &mut sink, frame);
+            }
+            traces.push(read_float_packets(&receiver));
+        }
+        assert_eq!(traces, [vec![0.0, 0.025], vec![0.0, 0.05, 0.075]]);
+    }
+
+    #[test]
+    fn b14_envelope_udp_reanchors_after_seek() {
+        let (mut engine, mut sink, receiver) = float_loopback_fixture(CueMode::Float, true);
+        for frame in [12, 9, 10, 20] {
+            engine.seek(frame);
+            engine.tick(&mut sink);
+        }
+        assert_eq!(read_float_packets(&receiver), [0.05, 0.0]);
+    }
+
+    #[test]
+    fn b14_static_float_and_trigger_keep_their_payloads() {
+        for (mode, envelope, expected) in [
+            (CueMode::Float, false, vec![0.5, 0.5]),
+            (CueMode::Trigger, true, vec![0.5]),
+        ] {
+            let (mut engine, mut sink, receiver) = float_loopback_fixture(mode, envelope);
+            for frame in [9, 10, 16, 20] { advance_at(&mut engine, &mut sink, frame); }
+            assert_eq!(read_float_packets(&receiver), expected);
+        }
+    }
+
     #[test]
     fn safe_mode_forwards_nothing() {
         let mut e = engine_with(vec![Cue::new("a", "A")]);

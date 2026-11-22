@@ -198,6 +198,7 @@ impl CueScheduler {
         // First pass starts AT the current frame (a seek must not replay history).
         // Subsequent passes start one frame after the last processed frame so a
         // late pass catches up over the whole gap instead of skipping it.
+        let first_pass = self.last_frame.is_none();
         let from = self.last_frame.map(|f| f.saturating_add(1)).unwrap_or(frame);
         let to = frame + self.lookahead_frames;
         self.last_frame = Some(frame);
@@ -206,6 +207,21 @@ impl CueScheduler {
 
         let start = self.index.partition_point(|(f, _)| *f < from);
         let end = self.index.partition_point(|(f, _)| *f <= to);
+        if first_pass {
+            // A seek into an envelope starts at its current value. Leave
+            // static Float and Trigger scheduling to their normal start scan.
+            self.envelopes.clear();
+            self.floats.retain(|(id, _)| project.instances.get(id)
+                .is_some_and(|inst| inst.envelope.is_empty()));
+            for (_, id) in &self.index[..start] {
+                let Some(inst) = project.instances.get(id) else { continue };
+                if inst.mode == CueMode::Float && !inst.envelope.is_empty()
+                    && self.owns(inst) && frame < inst.end_frame()
+                {
+                    self.floats.push((id.clone(), inst.start_frame));
+                }
+            }
+        }
         for (_, instance_id) in &self.index[start..end] {
             let Some(inst) = project.instances.get(instance_id) else { continue };
             if !self.owns(inst) { continue; }
@@ -223,11 +239,25 @@ impl CueScheduler {
                     epoch: self.epoch,
                 }),
                 CueMode::Float => {
-                    actions.push(SchedAction::Trigger {
-                        instance_id: inst.id.clone(),
-                        cue_id: inst.cue_id.clone(),
-                        epoch: self.epoch,
-                    });
+                    if inst.envelope.is_empty() {
+                        actions.push(SchedAction::Trigger {
+                            instance_id: inst.id.clone(),
+                            cue_id: inst.cue_id.clone(),
+                            epoch: self.epoch,
+                        });
+                    } else {
+                        if frame >= inst.end_frame() { continue; }
+                        // Even if this pass crosses the start between ticks,
+                        // send the curve's boundary value before catch-up.
+                        let value = envelope_value(&inst.envelope, 0);
+                        actions.push(SchedAction::EnvelopeTick {
+                            instance_id: inst.id.clone(),
+                            cue_id: inst.cue_id.clone(),
+                            epoch: self.epoch,
+                            value_milli: value,
+                        });
+                        self.envelopes.push((inst.id.clone(), value));
+                    }
                     self.floats.push((inst.id.clone(), t));
                 }
                 CueMode::Hold => {
