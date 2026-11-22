@@ -21,6 +21,8 @@ pub const LIMITER_CEILING: f32 = 0.891;
 /// short enough that the gain is back to unity between phrases.
 const LIMITER_RELEASE_SECS: f32 = 0.08;
 
+const CLIP_FADE_SECS: f64 = 0.003;
+
 /// One playing clip.
 /// How a voice obtains its playback position.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,6 +50,9 @@ pub struct Voice {
     /// Clip length in show frames (0 = play to the end of the source).
     pub duration_frames: u64,
     pub gain: f32,
+    pub(crate) fade_start: bool,
+    pub(crate) fade_end: bool,
+    seek_fade_remaining: usize,
     /// Position already rendered, in show frames (fractional).
     pub rendered_frames: f64,
     /// One band-limited resampler per source channel, used when the source rate
@@ -84,6 +89,9 @@ impl Voice {
             source_offset: 0,
             duration_frames: 0,
             gain: 1.0,
+            fade_start: true,
+            fade_end: true,
+            seek_fade_remaining: 0,
             rendered_frames: 0.0,
             resamplers: Vec::new(),
             src_cursor: f64::NAN,
@@ -533,6 +541,29 @@ impl Mixer {
             let src_ch = v.source.format().channels.max(1) as usize;
             let src_rate = v.source.format().sample_rate;
 
+            let clip_sample = clip_pos * frames_per_show_frame;
+            let clip_samples = v.duration_frames as f64 * frames_per_show_frame;
+            let fade_samples = (CLIP_FADE_SECS * f64::from(device_sr)).min(clip_samples * 0.5);
+            let fade = !preview && fade_samples >= 1.0;
+            if fade && clip_sample > 0.5 && (resync || v.src_cursor.is_nan()) {
+                v.seek_fade_remaining = fade_samples.ceil() as usize;
+            }
+            let fade_start = v.fade_start;
+            let fade_end = v.fade_end;
+            let seek_fade = v.seek_fade_remaining;
+            let gain = v.gain;
+            let gain_at = |index: usize| {
+                if !fade { return gain; }
+                let sample = clip_sample + index as f64;
+                let mut envelope = 1.0f64;
+                if fade_start { envelope = envelope.min(sample / fade_samples); }
+                if fade_end { envelope = envelope.min((clip_samples - sample) / fade_samples); }
+                if seek_fade > index {
+                    envelope = envelope.min(1.0 - (seek_fade - index) as f64 / fade_samples.ceil());
+                }
+                gain * envelope.clamp(0.0, 1.0) as f32
+            };
+
             if preview {
                 // Free-running: consume its own position, scaled by preview speed.
                 v.rendered_frames += show_frames_in_buffer * preview_speed(&v.mode) as f64;
@@ -551,9 +582,10 @@ impl Mixer {
                 v.src_cursor += got as f64;
                 mixed += 1;
                 for i in 0..frames.min(got) {
+                    let gain = gain_at(i);
                     for c in 0..ch {
                         let sc = if src_ch == 1 { 0 } else { c.min(src_ch - 1) };
-                        let s = self.scratch[i * src_ch + sc] * v.gain;
+                        let s = self.scratch[i * src_ch + sc] * gain;
                         let d = &mut out[i * ch + c];
                         *d += s;
                         if *d > 1.0 || *d < -1.0 { self.stats.clipped_samples += 1; }
@@ -663,8 +695,9 @@ impl Mixer {
                     }
                     v.src_cursor += frames as f64 * step;
                     for i in 0..frames {
+                        let gain = gain_at(i);
                         for c in 0..ch {
-                            let s = rs_buf[i * ch + c] * v.gain;
+                            let s = rs_buf[i * ch + c] * gain;
                             let d = &mut out[i * ch + c];
                             *d += s;
                             if *d > 1.0 || *d < -1.0 { self.stats.clipped_samples += 1; }
@@ -674,6 +707,7 @@ impl Mixer {
                 }
                 self.stream_buf = buf;
             }
+            v.seek_fade_remaining = v.seek_fade_remaining.saturating_sub(frames);
             v.rendered_frames = clip_pos + show_frames_in_buffer;
         }
 

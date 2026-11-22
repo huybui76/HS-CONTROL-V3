@@ -27,6 +27,8 @@ pub struct VoiceWindow {
     pub duration_frames: u64,
     /// Seconds into the file where the clip begins (left trim).
     pub source_in_secs: f64,
+    pub fade_start: bool,
+    pub fade_end: bool,
 }
 
 /// The windows the document currently describes.
@@ -34,11 +36,33 @@ pub struct VoiceWindow {
 /// Ordered by start frame so a reconcile adds voices in timeline order, which
 /// keeps the mixer's iteration deterministic.
 pub fn windows_for(project: &Project) -> Vec<VoiceWindow> {
+    let mut starts = std::collections::HashMap::new();
+    let mut ends = std::collections::HashMap::new();
+    let rates: std::collections::HashMap<_, _> = project.media.iter()
+        .filter(|media| media.sample_rate != 0)
+        .map(|media| (media.id.as_str(), media.sample_rate)).collect();
+    let fps = project.rate.as_f64();
+    for clip in project.clips.values() {
+        let Some(media) = clip.media_id.as_deref() else { continue };
+        if clip.duration_frames == 0 { continue; }
+        let folder = clip.folder_id.as_deref();
+        let track = clip.track.as_str();
+        starts.insert((media, folder, track, clip.start_frame), clip.source_in_secs);
+        let end = clip.start_frame.saturating_add(clip.duration_frames);
+        ends.insert((media, folder, track, end), clip.source_in_secs + clip.duration_frames as f64 / fps);
+    }
     let mut out: Vec<VoiceWindow> = project
         .clips
         .values()
         .filter_map(|c| {
             let media_id = c.media_id.as_ref()?;
+            let key = (media_id.as_str(), c.folder_id.as_deref(), c.track.as_str());
+            let tolerance = 1.0 / f64::from(rates.get(key.0).copied().unwrap_or(48_000));
+            let end_frame = c.start_frame.saturating_add(c.duration_frames);
+            let source_end = c.source_in_secs + c.duration_frames as f64 / fps;
+            let continuous = |other: Option<&f64>, source: f64| {
+                other.is_some_and(|other| (other - source).abs() <= tolerance)
+            };
             Some(VoiceWindow {
                 clip_id: c.id.clone(),
                 media_id: media_id.clone(),
@@ -46,6 +70,8 @@ pub fn windows_for(project: &Project) -> Vec<VoiceWindow> {
                 start_frame: c.start_frame,
                 duration_frames: c.duration_frames,
                 source_in_secs: c.source_in_secs.max(0.0),
+                fade_start: !continuous(ends.get(&(key.0, key.1, key.2, c.start_frame)), c.source_in_secs),
+                fade_end: !continuous(starts.get(&(key.0, key.1, key.2, end_frame)), source_end),
             })
         })
         .collect();
@@ -80,6 +106,8 @@ pub struct VoiceUpdate {
     pub start_frame: u64,
     pub duration_frames: u64,
     pub source_offset: u64,
+    pub fade_start: bool,
+    pub fade_end: bool,
     pub folder: Option<String>,
     /// Shift applied to the voice's rendered position. A trim that keeps the
     /// source mapping under the playhead must not look like a seek, so the
@@ -137,7 +165,9 @@ pub fn plan(mixer: &Mixer, windows: &[VoiceWindow]) -> SyncPlan {
         let changed = v.start_frame != w.start_frame
             || v.duration_frames != w.duration_frames
             || v.source_offset != offset
-            || v.folder != w.folder;
+            || v.folder != w.folder
+            || v.fade_start != w.fade_start
+            || v.fade_end != w.fade_end;
         if !changed { continue; }
         // Source position (in source frames) at show frame 0 for this clip. When
         // it is unchanged, the same show instant reads the same source sample, so
@@ -156,6 +186,8 @@ pub fn plan(mixer: &Mixer, windows: &[VoiceWindow]) -> SyncPlan {
             duration_frames: w.duration_frames,
             source_offset: offset,
             folder: w.folder.clone(),
+            fade_start: w.fade_start,
+            fade_end: w.fade_end,
             rendered_shift,
             reseek,
         });
@@ -185,6 +217,8 @@ pub fn apply(
         v.duration_frames = u.duration_frames;
         v.source_offset = u.source_offset;
         v.folder = u.folder.clone();
+        v.fade_start = u.fade_start;
+        v.fade_end = u.fade_end;
         if u.reseek {
             // The clip no longer maps show time to the same source time (a move,
             // or a new in point): re-anchor on the next block.
@@ -207,6 +241,8 @@ pub fn apply(
         v.duration_frames = w.duration_frames;
         v.source_offset = (w.source_in_secs * rate as f64).round() as u64;
         v.folder = w.folder.clone();
+        v.fade_start = w.fade_start;
+        v.fade_end = w.fade_end;
         mixer.add_voice(v);
         stats.added += 1;
     }
@@ -269,6 +305,61 @@ mod tests {
         fn finished(&self) -> bool { self.pos >= self.n }
     }
 
+    fn b23_render(split: bool, seek: bool) -> Vec<f32> {
+        let mut p = Project::new("edge");
+        p.media.push(crate::model::MediaRef {
+            id: "m".into(), name: "ramp".into(), relative_path: "media/ramp.wav".into(),
+            original_path: None, sha256: None, duration_secs: 3.0, sample_rate: 48_000,
+        });
+        for (id, start, duration, source_in) in if split {
+            vec![("a", 3, 30, 0.5), ("b", 33, 30, 1.5)]
+        } else {
+            vec![("a", 3, 60, 0.5)]
+        } {
+            let mut clip = crate::model::timeline::Clip::new(id, "a1", start, duration);
+            clip.media_id = Some("m".into());
+            p.clips.insert(id.into(), clip);
+            if let Some(clip) = p.clips.get_mut(id) { clip.source_in_secs = source_in; }
+        }
+        let mut mixer = Mixer::new(Rate::FPS_30);
+        reconcile(&mut mixer, &windows_for(&p), |_| Some(Box::new(RampSource {
+            n: 150_000, pos: 0, fmt: SourceFormat { sample_rate: 48_000, channels: 1 },
+        })));
+        if seek {
+            let mut after_seek = vec![0.0; 256];
+            mixer.render_at(24.0, &mut after_seek, 1, 48_000);
+            return after_seek;
+        }
+        let mut output = vec![0.0; 102_400];
+        let mut position = 0.0;
+        for chunk in output.chunks_mut(128) {
+            position = mixer.render_at(position, chunk, 1, 48_000);
+        }
+        output
+    }
+
+    #[test]
+    fn b23_discontinuous_edges_and_seek_have_small_sample_steps() {
+        let mixed = b23_render(false, false);
+        for edge in [4800, 100800] {
+            let step = (mixed[edge] - mixed[edge - 1]).abs();
+            assert!(step < 0.01, "step at {edge}: {step}");
+        }
+        let sought = b23_render(false, true);
+        assert!(sought[0].abs() < 0.01);
+        assert!(sought[200] > 0.25);
+    }
+
+    #[test]
+    fn b23_a_contiguous_split_keeps_the_signal_at_the_join() {
+        let one = b23_render(false, false);
+        let split = b23_render(true, false);
+        let boundary = 52_800;
+        for i in (boundary - 200)..(boundary + 200) {
+            assert!((one[i] - split[i]).abs() < 0.00002, "join changed sample {i}");
+        }
+    }
+
     fn window(id: &str, start: u64, dur: u64, in_secs: f64) -> VoiceWindow {
         VoiceWindow {
             clip_id: id.into(),
@@ -277,6 +368,8 @@ mod tests {
             start_frame: start,
             duration_frames: dur,
             source_in_secs: in_secs,
+            fade_start: true,
+            fade_end: true,
         }
     }
 
