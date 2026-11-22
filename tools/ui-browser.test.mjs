@@ -28,3 +28,106 @@ test('U01 isolates transport and selection while Convert is open', () => withBro
   const afterEscape=await selection();
   assert.deepEqual({playing, afterDelete, afterEscape, closed}, {playing:false,afterDelete:before,afterEscape:before,closed:true});
 }));
+
+function convertMock(finishBeforeReply) {
+  const files = ['one', 'two'].map(id => ({
+    id, path: '/fixtures/' + id + '.mp3', relative_path: '', format:'mp3',
+    duration_sec: 1, sample_rate: 48000, channels:2, bit_depth:null, size_bytes:6000, error:null,
+  }));
+  let batch = null;
+  let next = 1;
+  const calls = window.convertCalls = [];
+  const handlers = new Map();
+  const listeners = new Map();
+  const send = (event,payload) => {
+    for (const entry of listeners.values()) {
+      if(entry.event===event) handlers.get(entry.handler)?.({ event, payload });
+    }
+  };
+  localStorage.setItem('hs.convert.settings',JSON.stringify({out_dir:'/fixtures/output'}));
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(_, id) { listeners.delete(id); } };
+  window.__TAURI_INTERNALS__ = {
+    metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},
+    transformCallback(cb){ const id=next++; handlers.set(id,cb); return id; },
+    async invoke(command,args={}){
+      if (command.startsWith('convert_')) calls.push(command);
+      switch(command){
+        case 'plugin:event|listen': { const id=next++; listeners.set(id,args); return id; }
+        case 'ffmpeg_status': return { ok:true, formats:['wav'] };
+        case 'convert_files': return files;
+        case 'convert_snapshot': return batch ? structuredClone(batch) : null;
+        case 'convert_start': {
+          batch={run_id:1,running:true,paused:false,jobs:files,progress:{},done:0,total:2,finished:null};
+          if(finishBeforeReply){
+            const finished={run_id:1,done:2,error:0,skipped:0,cancelled:0,out_dir:'/fixtures/output'};
+            Object.assign(batch,{running:false,finished,done:2});
+            send('convert://finished',finished);
+            await new Promise(resolve=>setTimeout(resolve,120));
+          }
+          return 2;
+        }
+        case 'convert_pause': batch.paused=true; return;
+        case 'convert_resume': batch.paused=false; return;
+        case 'convert_cancel': {
+          const finished={run_id:1,done:0,error:0,skipped:0,cancelled:2,out_dir:'/fixtures/output'};
+          Object.assign(batch,{running:false,paused:false,finished,done:2});
+          send('convert://finished',finished);
+          return;
+        }
+        case "full_snapshot": return {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:[]}],instances:[],clips:[],cues:[]};        case 'transport': return {frame:0,state:'stopped',rate:'30',revision:0};
+        case 'cues': return {revision:0,cues:[],instances:[],clips:[]};
+        case 'project_status': return {package:null,dirty:false,name:'Fixture',revision:'0'};
+        case "can_undo": return {undo:false,redo:false,depth:0};        case 'available_rates': return [];
+        case "resolume_map": return {clips:[]};
+        case "audio_devices":
+        case "ltc_devices": return [];        case "midi_learn_status": return null;        case "midi_ports": return [];        case 'library': return [];
+        default: return {};
+      }
+    },
+  };
+}
+
+const click = ({js}, selector) => js(`document.querySelector(${JSON.stringify(selector)}).click()`);
+async function openConvert(browser) {
+  await click(browser,'.mtop.tool');
+  await click(browser,'[data-testid=tool-menu] button:nth-of-type(2)');
+  await browser.until('!!document.querySelector("[data-testid=convert-panel]")');
+}
+const enabled = id => `!document.querySelector('[data-testid=${id}]').disabled`;
+const paused = 'document.querySelector("[data-testid=cv-pause]").title==="Tiếp tục"';
+
+test('F06 restores a paused two-file batch and enables Resume and Cancel', () =>
+  withBrowser(async browser => {
+    const {js,until,call}=browser;
+    await openConvert(browser);
+    await until(enabled('cv-convert'));
+    await click(browser,'[data-testid=cv-convert]');
+    await until(enabled('cv-pause'));
+    await click(browser,'[data-testid=cv-pause]');
+    await until(paused);
+    await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    await until('!!document.querySelector("[data-testid=cv-close-choice]")');
+    await click(browser,'[data-testid=cv-close-choice] button:nth-of-type(2)');
+    await until('!document.querySelector("[data-testid=convert-panel]")');
+    await openConvert(browser);
+    await until('document.querySelector("[data-testid=cv-count]").textContent==="2"');
+    await browser.wait(200);
+    assert.equal(await js(enabled('cv-pause')+' && '+enabled('cv-cancel')+' && '+paused),true);
+    await click(browser,'[data-testid=cv-pause]');
+    await until('window.convertCalls.includes("convert_resume")');
+    await click(browser,'[data-testid=cv-cancel]');
+    await until('window.convertCalls.includes("convert_cancel")');
+    await until('!('+enabled('cv-cancel')+')');
+  },1280,720,`(${convertMock})(false)`));
+
+test('F06 keeps a batch finished even when the start reply arrives later', () =>
+  withBrowser(async browser => {
+    const {js,until}=browser;
+    await openConvert(browser);
+    await until(enabled('cv-convert'));
+    await click(browser,'[data-testid=cv-convert]');
+    await until('window.convertCalls.includes("convert_start")');
+    await browser.wait(500);
+    assert.equal(await js(enabled('cv-convert')+' && !('+enabled('cv-pause')+')'),true);
+  },1280,720,`(${convertMock})(true)`));

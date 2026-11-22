@@ -298,6 +298,7 @@ export interface ConvertOptions {
 }
 
 export interface ConvertProgress {
+  run_id: number;
   file_id: string;
   status: ConvertStatus;
   percent: number;
@@ -307,11 +308,23 @@ export interface ConvertProgress {
 }
 
 export interface ConvertFinished {
+  run_id: number;
   done: number;
   error: number;
   skipped: number;
   cancelled: number;
   out_dir: string;
+}
+
+export interface ConvertSnapshot {
+  run_id: number;
+  running: boolean;
+  paused: boolean;
+  jobs: ConvertFile[];
+  progress: Record<string, ConvertProgress>;
+  done: number;
+  total: number;
+  finished: ConvertFinished | null;
 }
 
 export interface DocumentSize {
@@ -587,6 +600,7 @@ export const api = {
   /** `recursive: false` adds only the top-level files of a folder. */
   convertProbe: (paths: string[], recursive = true) =>
     call<ConvertFile[]>('convert_probe', { paths, recursive }),
+  convertSnapshot: () => call<ConvertSnapshot | null>('convert_snapshot'),
   convertFiles: () => call<ConvertFile[]>('convert_files'),
   convertClear: (ids: string[]) => call<void>('convert_clear', { ids }),
   convertStart: (options: ConvertOptions, fileIds: string[]) =>

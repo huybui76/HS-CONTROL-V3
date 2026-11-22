@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   type ConvertFile, type ConvertFinished, type ConvertFormat, type ConvertOptions,
-  type ConvertProgress, type ConvertStatus, type FfmpegStatus,
+  type ConvertProgress, type ConvertSnapshot, type ConvertStatus, type FfmpegStatus,
 } from './api';
 
 /**
@@ -198,13 +198,18 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
   const [status, setStatus] = useState<FfmpegStatus | null>(null);
   const [files, setFiles] = useState<ConvertFile[]>([]);
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [progress, setProgress] = useState<Record<string, ConvertProgress>>({});
+  const [batch, setBatch] = useState<ConvertSnapshot | null>(null);
+  const [batchReady, setBatchReady] = useState(!api.isTauri);
+  const knownRun = useRef(0);
+  const request = useRef(0);
+  const mounted = useRef(false);
+  const progress = batch?.progress ?? {};
+  const running = batch?.running ?? false;
+  const paused = batch?.paused ?? false;
+  const overall = { done: batch?.done ?? 0, total: batch?.total ?? 0 };
+  const finished = batch?.finished;
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
-  const [running, setRunning] = useState(false);
-  const [paused, setPaused] = useState(false);
-  const [overall, setOverall] = useState({ done: 0, total: 0 });
-  const [finished, setFinished] = useState<ConvertFinished | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [optsOpen, setOptsOpen] = useState(false);
 
@@ -249,39 +254,46 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(s)); } catch { /* quota */ }
   }, [format, qualityByFormat, outDir, keepStructure, keepMetadata, onConflict, reveal]);
 
-  /**
-   * Progress events.
-   *
-   * One listener for the whole run, applying events in state as they arrive. The
-   * backend already throttles to ~8 per file per second, so no extra batching is
-   * needed; rows not named by an event keep their identity and do not re-render.
-   */
+  const refreshBatch = useCallback(async () => {
+    const sequence = ++request.current;
+    const snapshot = await api.convertSnapshot();
+    if (!mounted.current || request.current !== sequence) return;
+    if (snapshot && snapshot.run_id < knownRun.current) return;
+    if (snapshot) knownRun.current = snapshot.run_id;
+    setBatch(snapshot);
+    setBatchReady(true);
+  }, []);
+
   useEffect(() => {
     if (!api.isTauri) return;
+    mounted.current = true;
     const scope = ipcListeners();
-    void import('@tauri-apps/api/event').then(({ listen }) => {
+    const refresh = () => refreshBatch().catch(e => {
+      if (!scope.disposed) setNote(errText(e));
+    });
+    void import('@tauri-apps/api/event').then(async ({ listen }) => {
       if (scope.disposed) return;
-      return Promise.all([
-        scope.track(listen<ConvertProgress>('convert://progress', (e) => {
-          if (scope.disposed) return;
-          const p = e.payload;
-          setProgress((m) => ({ ...m, [p.file_id]: p }));
-          setOverall({ done: p.overall_done, total: p.overall_total });
+      await Promise.all([
+        scope.track(listen<ConvertProgress>('convert://progress', ({ payload }) => {
+          if (!scope.disposed && payload.run_id >= knownRun.current) void refresh();
         })),
-        scope.track(listen<ConvertFinished>('convert://finished', (e) => {
-          if (scope.disposed) return;
-          setFinished(e.payload);
-          setRunning(false);
-          setPaused(false);
-          setOverall((o) => ({ done: o.total, total: o.total }));
-          onStatus?.(`convert xong: ${e.payload.done} xong, ${e.payload.error} lỗi, `
-            + `${e.payload.skipped} bỏ qua`
-            + (e.payload.cancelled ? `, ${e.payload.cancelled} huỷ` : ''));
+        scope.track(listen<ConvertFinished>('convert://finished', ({ payload }) => {
+          if (scope.disposed || payload.run_id < knownRun.current) return;
+          void refresh();
+          onStatus?.(`convert xong: ${payload.done} xong, ${payload.error} lỗi, `
+            + `${payload.skipped} bỏ qua`
+            + (payload.cancelled ? `, ${payload.cancelled} huỷ` : ''));
         })),
       ]);
-    }).catch(e => { if (!scope.disposed) setNote(errText(e)); });
-    return scope.dispose;
-  }, [onStatus]);
+    }).catch(e => { if (!scope.disposed) setNote(errText(e)); }).then(() => {
+      if (!scope.disposed) void refresh();
+    });
+    return () => {
+      scope.dispose();
+      mounted.current = false;
+      request.current++;
+    };
+  }, [onStatus, refreshBatch]);
 
   const addPaths = useCallback(async (paths: string[], recursive = true) => {
     if (!paths.length) return;
@@ -378,10 +390,7 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
   const clearAll = async () => {
     setFiles([]);
     setPicked(new Set());
-    setProgress({});
-    setOverall({ done: 0, total: 0 });
-    setFinished(null);
-    if (api.isTauri) await api.convertClear([]).catch(() => {});
+    if (api.isTauri) await api.convertClear([]).then(refreshBatch).catch(e => setNote(errText(e)));
   };
 
   const start = async () => {
@@ -390,9 +399,6 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
     if (!ids.length) { setNote('chưa chọn file nào'); return; }
     if (!outDir.trim()) { setNote('chưa chọn thư mục lưu'); return; }
     setNote('');
-    setFinished(null);
-    setProgress({});
-    setOverall({ done: 0, total: ids.length });
     setBusy(true);
     try {
       await api.convertStart({
@@ -400,8 +406,7 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
         keep_metadata: keepMetadata, on_conflict: onConflict,
         reveal_when_done: reveal,
       }, ids);
-      setRunning(true);
-      setPaused(false);
+      await refreshBatch();
       setOptsOpen(false);
     } catch (e) {
       setNote(errText(e));
@@ -410,21 +415,22 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
     }
   };
 
-  const doPause = async () => {
-    if (paused) { await api.convertResume().catch(() => {}); setPaused(false); }
-    else { await api.convertPause().catch(() => {}); setPaused(true); }
-  };
-  const doCancel = async () => {
-    await api.convertCancel().catch(() => {});
-    setPaused(false);
-  };
+  const doPause = () => (paused ? api.convertResume() : api.convertPause())
+    .then(refreshBatch).catch(e => setNote(errText(e)));
+
+  const doCancel = () => api.convertCancel()
+    .then(refreshBatch).catch(e => setNote(errText(e)));
 
   const [closeChoice, setCloseChoice] = useState(false);
   function requestClose() {
+    if (!batchReady) return;
     if (running) setCloseChoice(true);
     else onClose();
   }
 
+  const visibleFiles = running && batch ? [
+    ...files, ...batch.jobs.filter(job => !files.some(file => file.id === job.id)),
+  ] : files;
   const totalBytes = files.filter((f) => picked.has(f.id)).reduce((a, f) => a + f.size_bytes, 0);
   const pct = overall.total > 0 ? (overall.done / overall.total) * 100 : 0;
   const statusOf = (f: ConvertFile): ConvertStatus =>
@@ -501,7 +507,7 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
           {files.length === 0 && (
             <div className="cv-empty">Chưa có file — kéo vào hoặc bấm ＋</div>
           )}
-          {files.map((f) => (
+          {visibleFiles.map((f) => (
             <Row key={f.id} file={f} checked={picked.has(f.id)}
                  status={statusOf(f)} percent={pctOf(f)} message={msgOf(f)}
                  disabled={running} onToggle={toggle} />
@@ -554,7 +560,7 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
         <button className="cv-btn icon danger" data-testid="cv-cancel" disabled={!running}
                 title="Huỷ" onClick={() => void doCancel()}>✕</button>
         <button className="cv-btn primary" data-testid="cv-convert"
-                disabled={running || busy || !status?.ok || picked.size === 0 || !outDir.trim()}
+                disabled={!batchReady || running || busy || !status?.ok || picked.size === 0 || !outDir.trim()}
                 onClick={() => void start()}>Convert</button>
       </footer>
 

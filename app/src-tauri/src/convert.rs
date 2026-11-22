@@ -175,6 +175,7 @@ pub struct FfmpegStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProgressEvent {
+    pub run_id: u64,
     pub file_id: String,
     pub status: &'static str,
     pub percent: f64,
@@ -185,11 +186,24 @@ pub struct ProgressEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FinishedEvent {
+    pub run_id: u64,
     pub done: usize,
     pub error: usize,
     pub skipped: usize,
     pub cancelled: usize,
     pub out_dir: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RunSnapshot {
+    run_id: u64,
+    running: bool,
+    paused: bool,
+    jobs: Vec<ProbedFile>,
+    progress: HashMap<String, ProgressEvent>,
+    done: u64,
+    total: u64,
+    finished: Option<FinishedEvent>,
 }
 
 // ---- locating the binaries -------------------------------------------------
@@ -787,6 +801,9 @@ type ChildHandle = Arc<Mutex<std::process::Child>>;
 
 /// Shared state of one convert run.
 pub struct Run {
+    id: u64,
+    jobs: Vec<ProbedFile>,
+    progress: Mutex<HashMap<String, ProgressEvent>>,
     pub paused: AtomicBool,
     pub cancelled: AtomicBool,
     pub total: AtomicU64,
@@ -852,7 +869,11 @@ impl Run {
     }
 
     fn with_inputs(total: usize, inputs: impl IntoIterator<Item = PathBuf>) -> Self {
+        static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
         Run {
+            id: NEXT_RUN.fetch_add(1, Ordering::Relaxed),
+            jobs: Vec::new(),
+            progress: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             total: AtomicU64::new(total as u64),
@@ -863,6 +884,21 @@ impl Run {
             parts: Mutex::new(HashSet::new()),
         }
     }
+    fn snapshot(&self, finished: Option<FinishedEvent>) -> RunSnapshot {
+        let running = finished.is_none();
+        RunSnapshot {
+            run_id: self.id,
+            running,
+            paused: running && !self.cancelled.load(Ordering::Acquire)
+                && self.paused.load(Ordering::Acquire),
+            jobs: self.jobs.clone(),
+            progress: self.progress.lock().unwrap().clone(),
+            done: self.done.load(Ordering::Acquire),
+            total: self.total.load(Ordering::Relaxed),
+            finished,
+        }
+    }
+
 }
 
 fn create_part(destination: &Path) -> Result<tempfile::TempPath, String> {
@@ -1017,14 +1053,23 @@ pub fn check_writable(dir: &Path) -> Result<(), String> {
 pub struct Store {
     pub files: Vec<ProbedFile>,
     pub run: Option<Arc<Run>>,
+    finished: Option<RunSnapshot>,
 }
 
 impl Store {
     fn attach_run(&mut self, run: Arc<Run>) -> Result<(), String> {
         if self.run.is_some() { return Err("đang convert".into()); }
         begin_run_tally();
+        self.finished = None;
         self.run = Some(run);
         Ok(())
+    }
+
+    fn finish_run(&mut self, run: &Arc<Run>, snapshot: RunSnapshot) {
+        if self.run.as_ref().is_some_and(|current| Arc::ptr_eq(current, run)) {
+            self.finished = Some(snapshot);
+            self.run = None;
+        }
     }
 
     fn detach_run(&mut self, run: &Arc<Run>) {
@@ -1082,10 +1127,17 @@ pub fn files_cmd(st: &ConvertState) -> Vec<ProbedFile> {
     st.0.lock().unwrap().files.clone()
 }
 
+pub fn snapshot_cmd(st: &ConvertState) -> Option<RunSnapshot> {
+    let store = st.0.lock().unwrap();
+    if let Some(run) = &store.run { Some(run.snapshot(None)) }
+    else { store.finished.clone() }
+}
+
 pub fn clear_cmd(st: &ConvertState, ids: Vec<String>) {
     let mut g = st.0.lock().unwrap();
     if ids.is_empty() {
         g.files.clear();
+        g.finished = None;
     } else {
         g.files.retain(|f| !ids.iter().any(|i| i == &f.id));
     }
@@ -1168,7 +1220,9 @@ pub fn start_cmd(
     }
 
     let total = jobs.len();
-    let run = Arc::new(Run::with_inputs(total, jobs.iter().map(|job| PathBuf::from(&job.path))));
+    let mut run = Run::with_inputs(total, jobs.iter().map(|job| PathBuf::from(&job.path)));
+    run.jobs = jobs.clone();
+    let run = Arc::new(run);
     {
         let mut g = st.0.lock().unwrap();
         g.attach_run(run.clone())?;
@@ -1224,18 +1278,21 @@ pub fn start_cmd(
             let finished = run3.done.load(Ordering::Relaxed) as usize >= run3.total.load(Ordering::Relaxed) as usize;
             if busy || !finished { continue; }
             let summary = last_summary(&app3);
-            let _ = app3.emit("convert://finished", FinishedEvent {
+            let event = FinishedEvent {
+                run_id: run3.id,
                 done: summary.0,
                 error: summary.1,
                 skipped: summary.2,
                 cancelled: summary.3,
                 out_dir: out3.clone(),
-            });
+            };
+            if let Some(state) = app3.try_state::<ConvertState>() {
+                let snapshot = run3.snapshot(Some(event.clone()));
+                state.0.lock().unwrap().finish_run(&run3, snapshot);
+            }
+            let _ = app3.emit("convert://finished", event);
             if reveal && !out3.is_empty() {
                 reveal_dir(&out3);
-            }
-            if let Some(state) = app3.try_state::<ConvertState>() {
-                state.0.lock().unwrap().detach_run(&run3);
             }
             break;
         }
@@ -1269,14 +1326,17 @@ fn last_summary(_app: &AppHandle) -> (usize, usize, usize, usize) {
 
 fn emit(app: &AppHandle, file_id: &str, status: FileStatus, percent: f64,
         run: &Run, message: Option<String>) {
-    let _ = app.emit("convert://progress", ProgressEvent {
+    let event = ProgressEvent {
+        run_id: run.id,
         file_id: file_id.to_string(),
         status: status.as_str(),
         percent,
         overall_done: run.done.load(Ordering::Relaxed) as usize,
         overall_total: run.total.load(Ordering::Relaxed) as usize,
         message,
-    });
+    };
+    run.progress.lock().unwrap().insert(file_id.to_owned(), event.clone());
+    let _ = app.emit("convert://progress", event);
 }
 
 fn process_one(

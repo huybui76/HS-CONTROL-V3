@@ -3743,6 +3743,11 @@ fn convert_files(st: State<convert::ConvertState>) -> Vec<convert::ProbedFile> {
 }
 
 #[tauri::command]
+fn convert_snapshot(st: State<convert::ConvertState>) -> Option<convert::RunSnapshot> {
+    convert::snapshot_cmd(&st)
+}
+
+#[tauri::command]
 fn convert_clear(st: State<convert::ConvertState>, ids: Vec<String>) {
     convert::clear_cmd(&st, ids);
 }
@@ -4367,7 +4372,7 @@ pub fn run() {
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
             add_folder, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status,
-            ffmpeg_status, convert_probe, convert_files, convert_clear,
+            ffmpeg_status, convert_probe, convert_files, convert_snapshot, convert_clear,
             convert_start, convert_pause, convert_resume, convert_cancel,
             document_images::document_open, document_images::document_images_info,
             document_images::document_media_info, document_images::document_preview, document_images::document_export,

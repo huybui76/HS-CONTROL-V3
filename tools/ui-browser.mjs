@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
-export async function withBrowser(test, width=1280, height=720) {
+export async function withBrowser(test, width=1280, height=720, bootstrap) {
   const profile=await mkdtemp(join(tmpdir(),'hs-ui-'));
   const browser=globalThis.process.env.HS_UI_BROWSER ?? '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
   const process=spawn(browser,
@@ -24,7 +24,7 @@ export async function withBrowser(test, width=1280, height=720) {
     socket.onmessage=({data})=>{
       const message=JSON.parse(data);
       const resolver=pending.get(message.id);
-      if(resolver){ pending.delete(message.id); message.error ? resolver.reject(Error(message.error.message)) : resolver.resolve(message.result); }
+      if (message.method==="Runtime.exceptionThrown" && globalThis.process.env.HS_UI_DEBUG) console.error(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);      if(resolver){ pending.delete(message.id); message.error ? resolver.reject(Error(message.error.message)) : resolver.resolve(message.result); }
     };
     const call=(method,params={})=>new Promise((resolve,reject)=>{
       const key=++id;pending.set(key,{resolve,reject});
@@ -40,6 +40,9 @@ export async function withBrowser(test, width=1280, height=720) {
       throw Error('not ready: '+expression);
     };
     await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
+    await call('Page.enable');
+    if (globalThis.process.env.HS_UI_DEBUG) await call('Runtime.enable');
+    if (bootstrap) await call('Page.addScriptToEvaluateOnNewDocument',{source:bootstrap});
     await call('Page.navigate',{url:globalThis.process.env.HS_UI_URL ?? 'http://127.0.0.1:5193/'});
     await until('!!document.querySelector(".transport2")');
     await test({js,call,until,wait});
