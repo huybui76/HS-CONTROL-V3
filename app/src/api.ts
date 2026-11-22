@@ -239,6 +239,8 @@ export interface MidiStatus {
   clip_states_seen?: boolean;
   /** Why the last learn attempt refused to bind, when it did. */
   bind_reject?: string | null;
+  /** Learn window stored in the document, in milliseconds. */
+  learn_window_ms?: number;
 }
 
 /** One line in the monitor, whichever protocol produced it. */
@@ -306,6 +308,37 @@ export interface ConvertFinished {
   out_dir: string;
 }
 
+export interface DocumentSize {
+  width: number;
+  height: number;
+}
+
+export interface DocumentInfo {
+  id: number;
+  pages: DocumentSize[];
+  page_error: string | null;
+}
+
+export interface DocumentImageSettings {
+  mode: 'pages' | 'images' | 'media';
+  sizing: { kind: 'long_edge'; pixels: number }
+    | { kind: 'dpi'; dpi: number }
+    | { kind: 'canvas'; width: number; height: number };
+  format: 'png' | 'jpg';
+}
+
+export interface DocumentMediaItem {
+  name: string;
+  bytes: number;
+  kind: 'video' | 'audio';
+}
+
+export interface DocumentImageProgress {
+  id: number;
+  completed: number;
+  total: number;
+}
+
 const isTauri = typeof (globalThis as any).__TAURI_INTERNALS__ !== 'undefined';
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -347,6 +380,15 @@ export function makeMock(): Snapshot {
 
 export const api = {
   isTauri,
+  documentOpen: (path: string) => call<DocumentInfo>('document_open', { path }),
+  documentImagesInfo: (id: number) => call<DocumentSize[]>('document_images_info', { id }),
+  documentMediaInfo: (id: number) => call<DocumentMediaItem[]>('document_media_info', { id }),
+  documentPreview: (id: number, index: number, settings: DocumentImageSettings) =>
+    call<{ size: DocumentSize; url: string }>('document_preview', { id, index, settings }),
+  documentExport: (id: number, settings: DocumentImageSettings, directory: string) =>
+    call<{ count: number; directory: string }>('document_export', { id, settings, directory }),
+  documentClose: (ids: number[]) => call<void>('document_close', { ids }),
+  documentReveal: (directory: string) => call<void>('document_reveal', { directory }),
   snapshot: () => call<Snapshot>('full_snapshot'),
   transport: () => call<TransportSnap>('transport'),
   cues: () => call<{
@@ -437,7 +479,6 @@ export const api = {
 
   // ---- MIDI input and capture --------------------------------------------
   midiPorts: () => call<string[]>('midi_ports'),
-  midiArm: (ports: string[]) => call<void>('midi_arm', { ports }),
   midiDisarm: () => call<void>('midi_disarm'),
   setMidiRecord: (on: boolean) => call<void>('midi_record', { on }),
   midiStatus: () => call<MidiStatus>('midi_status'),
@@ -474,7 +515,14 @@ export const api = {
     call<[number, number][]>('waveform', { mediaId, px }),
   placeAudio: (mediaId: string, track: string, startFrame: number) =>
     call<string>('place_audio', { mediaId, track, startFrame }),
-  audioStart: () => call<boolean>('audio_start'),
+  /** Start audio on `device` (by name); omit to keep the current choice. */
+  audioStart: (device?: string | null) => call<boolean>('audio_start', { device: device ?? null }),
+  /** Output devices the host reports, by name. */
+  audioDevices: () => call<string[]>('audio_devices'),
+  /** Pick the output device; applies immediately when audio is running. */
+  audioSetDevice: (device: string | null) => call<void>('audio_set_device', { device }),
+  /** Arm MIDI ports. `remember: false` keeps the document clean for auto-arm. */
+  midiArm: (ports: string[], remember = true) => call<void>('midi_arm', { ports, remember }),
   previewPlay: (mediaId: string, speed?: number) =>
     call<void>('preview_play', { mediaId, speed: speed ?? 1 }),
   previewStop: () => call<void>('preview_stop'),

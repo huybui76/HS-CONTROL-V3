@@ -107,6 +107,30 @@ impl CpalBackend {
     pub fn last_error(&self) -> Option<String> { self.last_error.lock().unwrap().clone() }
 }
 
+/// Names of every output device the host reports, or an empty list if
+/// enumeration does not finish in time.
+///
+/// Enumeration is done on its own thread and abandoned on timeout: the same
+/// hazard that made `open_named_with_timeout` exist, now on the listing side.
+/// A hung core audio daemon must cost one menu that stays short, not a frozen UI.
+#[cfg(feature = "cpal-backend")]
+pub fn output_device_names(timeout: std::time::Duration) -> Vec<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let host = cpal::default_host();
+        let mut names = Vec::new();
+        if let Ok(list) = host.output_devices() {
+            for d in list {
+                if let Ok(n) = d.name() {
+                    if !names.iter().any(|x: &String| x == &n) { names.push(n); }
+                }
+            }
+        }
+        let _ = tx.send(names);
+    });
+    rx.recv_timeout(timeout).unwrap_or_default()
+}
+
 impl AudioBackend for CpalBackend {
     fn describe(&self) -> BackendInfo { self.info.clone() }
 

@@ -2,6 +2,10 @@
 //! intents and reads snapshots back. The core owns time.
 
 mod convert;
+mod document_images;
+
+#[cfg(target_os = "macos")]
+mod audio_mac;
 
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
@@ -97,6 +101,10 @@ pub struct Inner {
     pub dirty: bool,
     /// Present once audible playback has been started.
     pub audio_bridge: Option<showcore::audio::bridge::AudioBridge>,
+    /// Output device the operator picked, by name. `None` means the system
+    /// default. Kept on the shell rather than in the document: which soundcard
+    /// this machine has is not a property of the show.
+    pub audio_device: Option<String>,
     /// Shared mixer the device callback pulls from. Kept here so clips can be
     /// added at any time without tearing down the audio stream.
     pub mixer_handle: showcore::audio::bridge::SharedMixer,
@@ -3146,30 +3154,135 @@ fn place_audio(st: State<AppState>, media_id: String, track: String, start_frame
 }
 
 /// Start audible playback: attach the device, hand the mixer over, publish the clock.
+///
+/// `device` is the operator's choice of output, by name. It is remembered on the
+/// shell so a later `play` reopens the same soundcard instead of silently falling
+/// back to the system default. `None` keeps the current choice.
 #[tauri::command]
-fn audio_start(st: State<AppState>) -> Result<bool, String> {
-    let mut g = st.lock();
-    if g.engine.has_audio() { return Ok(true); }
-    let backend = showcore::audio::backend::CpalBackend::open_default()
-        .map_err(|e| e.to_string())?;
+fn audio_start(st: State<AppState>, device: Option<String>) -> Result<bool, String> {
+    if let Some(d) = device {
+        let d = d.trim().to_string();
+        let mut g = st.lock();
+        g.audio_device = if d.is_empty() { None } else { Some(d) };
+    }
+    start_audio(&st)?;
+    Ok(true)
+}
+
+/// Open the configured output and hand it the mixer.
+///
+/// Activation and device opening happen with the app lock released. On macOS
+/// opening a Bluetooth headset means first asking CoreAudio to route to it, which
+/// can take tens of milliseconds; the tick thread wants that same lock every few
+/// milliseconds, so holding it here would stutter the show.
+fn start_audio(st: &State<AppState>) -> Result<(), String> {
+    let (wanted, mixer) = {
+        let g = st.lock();
+        if g.engine.has_audio() { return Ok(()); }
+        (g.audio_device.clone(), g.mixer_handle.clone())
+    };
+
+    let mut backend = open_backend(wanted.as_deref())?;
     let bridge = showcore::audio::bridge::AudioBridge::new();
-
-    // The device callback pulls from this shared mixer. Voices are built from the
-    // document by the same reconcile used for every later edit, so there is one
-    // definition of "what should sound" rather than a startup-only copy.
-    g.audio_bridge = Some(bridge);
-    g.sync_timeline_audio();
-
-    let mut backend = backend;
     {
         use showcore::audio::AudioBackend as _;
-        let bridge = g.audio_bridge.as_ref().expect("bridge set above");
-        backend.start(Box::new(bridge.sink(g.mixer_handle.clone()))).map_err(|e| e.to_string())?;
+        // The device callback pulls from this shared mixer. Voices are built from
+        // the document by the same reconcile used for every later edit, so there
+        // is one definition of "what should sound".
+        backend.start(Box::new(bridge.sink(mixer))).map_err(|e| e.to_string())?;
     }
-    g.engine.attach_audio(Box::new(backend)).map_err(|e| e.to_string())?;
+
+    let mut g = st.lock();
+    if g.engine.has_audio() {
+        // Another caller finished first while this one was opening; keep theirs
+        // rather than leaving two streams on the same device.
+        use showcore::audio::AudioBackend as _;
+        backend.stop();
+        return Ok(());
+    }
+    g.audio_bridge = Some(bridge);
+    g.sync_timeline_audio();
+    {
+        use showcore::audio::AudioBackend as _;
+        // The name the device actually reports: a missing soundcard falls back to
+        // the default, and the panel must say which device is really open.
+        g.audio_device = Some(backend.describe().name);
+        g.engine.attach_audio(Box::new(backend)).map_err(|e| e.to_string())?;
+    }
     if let Some(b) = &g.audio_bridge { b.set_running(true); }
     g.set_audible_now();
-    Ok(true)
+    Ok(())
+}
+
+type CpalBackend = showcore::audio::backend::cpal_backend::CpalBackend;
+
+/// Open the output device `wanted`, or the system default for `None`.
+#[cfg(target_os = "macos")]
+fn open_backend(wanted: Option<&str>) -> Result<CpalBackend, String> {
+    use showcore::audio::AudioBackend as _;
+    let Some(name) = wanted else {
+        return CpalBackend::open_default().map_err(|e| e.to_string());
+    };
+    // macOS exposes a device's stream formats only while it is the active output,
+    // so an inactive Bluetooth headset cannot be opened directly. Routing to it
+    // activates it; cpal then opens the default device.
+    crate::audio_mac::set_default_output(name)?;
+    let mut last = String::from("thiết bị chưa sẵn sàng");
+    for _ in 0..8 {
+        match CpalBackend::open_default() {
+            Ok(b) => {
+                let actual = b.describe().name;
+                if actual == name { return Ok(b); }
+                last = format!("hệ thống vẫn đang phát qua {actual}");
+            }
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    Err(format!("không mở được “{name}”: {last}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_backend(wanted: Option<&str>) -> Result<CpalBackend, String> {
+    match wanted {
+        Some(name) => CpalBackend::open_named_with_timeout(
+            name, std::time::Duration::from_millis(800)),
+        None => CpalBackend::open_default(),
+    }.map_err(|e| e.to_string())
+}
+
+/// Every output device the host can see.
+///
+/// On macOS this asks CoreAudio, not cpal: cpal hides a device macOS is not
+/// currently routing to, which is every Bluetooth headset before it is picked.
+#[cfg(target_os = "macos")]
+fn list_output_devices() -> Vec<String> { crate::audio_mac::output_names() }
+
+#[cfg(not(target_os = "macos"))]
+fn list_output_devices() -> Vec<String> {
+    // Enumeration is timed and never runs on the show thread; a hung core audio
+    // daemon yields an empty list, not a freeze.
+    showcore::audio::backend::cpal_backend::output_device_names(
+        std::time::Duration::from_millis(800))
+}
+
+#[tauri::command]
+fn audio_devices() -> Vec<String> { list_output_devices() }
+
+/// Pick the output device. Applies immediately when audio is running.
+#[tauri::command]
+fn audio_set_device(st: State<AppState>, device: Option<String>) -> Result<(), String> {
+    let wanted = device.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+    {
+        let mut g = st.lock();
+        if g.audio_device == wanted && g.engine.has_audio() { return Ok(()); }
+        g.audio_device = wanted;
+        if !g.engine.has_audio() { return Ok(()); }
+        // Close the old stream, then reopen on the new device.
+        if let Some(b) = g.audio_bridge.take() { b.set_running(false); }
+        g.engine.detach_audio();
+    }
+    start_audio(&st)
 }
 
 #[tauri::command]
@@ -3331,7 +3444,7 @@ fn preview_play(st: State<AppState>, media_id: String, speed: Option<f32>) -> Re
 
     if !g.engine.has_audio() {
         drop(g);
-        audio_start(st.clone())?;
+        audio_start(st.clone(), None)?;
         g = st.lock();
     }
     g.mixer_handle.inner_mut().set_preview(Box::new(src), speed.unwrap_or(1.0))?;
@@ -3350,7 +3463,11 @@ fn preview_speed(st: State<AppState>, speed: f32) -> bool {
 
 #[tauri::command]
 fn audio_stop(st: State<AppState>) {
-    if let Some(b) = st.lock().audio_bridge.take() { b.set_running(false); }
+    let mut g = st.lock();
+    if let Some(b) = g.audio_bridge.take() { b.set_running(false); }
+    // The stream must be closed too, or the operator's next "Bật" would return
+    // early and stay silent on a device they thought they had stopped.
+    g.engine.detach_audio();
 }
 
 #[tauri::command]
@@ -3617,17 +3734,33 @@ fn midi_ports() -> Vec<String> {
     showcore::midi_in::available_ports()
 }
 
-/// Arm MIDI input on the named ports and remember them in the document, so
-/// reopening the show restores the operator's choice of controllers.
+/// Arm MIDI input on the named ports.
+///
+/// `remember` decides whether the choice is written into the document. The UI
+/// arms every available port on its own (the operator only excludes the ones they
+/// do not want), and that automatic choice must not mark a freshly opened show as
+/// edited — so it passes `false`.
 #[tauri::command]
-fn midi_arm(st: State<AppState>, ports: Vec<String>) -> Result<(), String> {
+fn midi_arm(st: State<AppState>, ports: Vec<String>, remember: Option<bool>) -> Result<(), String> {
     let mut g = st.lock();
+    if ports.is_empty() {
+        g.engine.stop_midi_listener();
+        g.project.midi.ports = Vec::new();
+        g.revision = g.revision.wrapping_add(1);
+        return Ok(());
+    }
     g.engine.start_midi_listener(&ports)?;
-    edit(&mut g, |p| {
-        p.midi.ports = ports.clone();
-        p.revision += 1;
+    if remember.unwrap_or(true) {
+        edit(&mut g, |p| {
+            p.midi.ports = ports.clone();
+            p.revision += 1;
+            Ok(())
+        })
+    } else {
+        g.project.midi.ports = ports;
+        g.revision = g.revision.wrapping_add(1);
         Ok(())
-    })
+    }
 }
 
 /// Disarm MIDI input. Closes every port.
@@ -3647,6 +3780,10 @@ fn midi_disarm(st: State<AppState>) -> Result<(), String> {
         }
     }
     if touched { g.touch_performance(); }
+    // Nothing is listening, so the document must not claim any port is armed:
+    // the MIDI tab reads this list to draw its checkboxes.
+    g.project.midi.ports.clear();
+    g.revision = g.revision.wrapping_add(1);
     Ok(())
 }
 
@@ -3809,9 +3946,10 @@ fn dedupe_cues(st: State<AppState>) -> Result<usize, String> {
 fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
     let mut g = st.lock();
     if on {
-        if !g.engine.midi_listener_active() {
-            return Err("chưa bật cổng MIDI".into());
-        }
+        // Recording does not require a MIDI port: taking a show also means
+        // clicking clips in Resolume, and those arrive as OSC. Refusing to arm
+        // without a controller blocked exactly the operator who runs the show
+        // from Resolume's own interface.
         // "One second" is the project's rate, never a literal 30 frames.
         let one_second = g.project.rate.nominal().max(1) as u64;
         g.engine.set_midi_default_frames(one_second);
@@ -3854,6 +3992,9 @@ fn midi_status(st: State<AppState>) -> serde_json::Value {
         "ignored": g.engine.midi_ignored(),
         "error": g.engine.midi_last_error(),
         "open_controls": g.engine.recorder().open_count(),
+        // The learn card lives in the OSC tab now, and it must show the window
+        // stored in the document rather than a hardcoded default.
+        "learn_window_ms": g.project.midi.learn_window_ms,
         // Whether Resolume is publishing clip state at all. Without it no press
         // can be classified, and the operator needs to know that rather than see
         // a cue silently keep its old mode.
@@ -3997,7 +4138,7 @@ pub fn run() {
         engine.enable_osc_destination(&o.host, o.port);
     }
 
-    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }));
+    let inner = Arc::new(Mutex::new(Inner { engine, project, next_id: 0, package: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }));
     let sink_log = spawn_tick_thread(inner.clone());
 
     let st = AppState {
@@ -4009,6 +4150,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(convert::ConvertState::default())
+        .manage(document_images::DocumentStore::default())
         .manage(st)
         .on_window_event(handle_close_request)
 
@@ -4031,14 +4173,17 @@ pub fn run() {
             set_master_db, get_master_db, trim_any, cut_after, set_audio_field, diagnostics,
             transport, cues, mini_toggle, mini_set_pinned, monitor_toggle, monitor_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
-            audio_start, audio_stop, audio_level, audio_add_clip,
+            audio_start, audio_stop, audio_level, audio_add_clip, audio_devices, audio_set_device,
             preview_play, preview_stop, preview_speed,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,
             add_folder, clips_copy, clips_paste, clips_cut, clips_duplicate, clips_delete, clipboard_size,
             ltc_devices, ltc_start, ltc_stop, ltc_set_chase, ltc_set_device, ltc_config, ltc_status,
             ffmpeg_status, convert_probe, convert_files, convert_clear,
-            convert_start, convert_pause, convert_resume, convert_cancel
+            convert_start, convert_pause, convert_resume, convert_cancel,
+            document_images::document_open, document_images::document_images_info,
+            document_images::document_media_info, document_images::document_preview, document_images::document_export,
+            document_images::document_close, document_images::document_reveal
         ])
         .setup(|app| {
             place_window_top_left(&app.handle());

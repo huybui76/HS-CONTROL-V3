@@ -5,17 +5,18 @@ import { viewedFrame } from './uiFormat';
 import { shouldSuppressSelection } from './dragPayload';
 import Timeline from './Timeline';
 import MediaLibraryUnused from './MediaLibrary';
-import OscPanel from './OscPanel';
 import SidePanel, { type SideTab } from './SidePanel';
 import LtcPanel from './LtcPanel';
 import LeftColumn, { type LeftView } from './LeftColumn';
 import Inspector from './Inspector';
 import ConvertPanel from './ConvertPanel';
+import DocumentImagesPanel from './DocumentImagesPanel';
 import CueListDrawer from './CueListDrawer';
 import MenuBar, { type ToolPanel } from './MenuBar';
 import MidiRecBar from './MidiRecBar';
 import { useSidebarWidths, SIDEBAR_DEFAULT } from './useSidebarWidths';
 import { readSideTab } from './sideTabs';
+import { oscPrefs } from './oscPrefs';
 
 // Fallback only: the authoritative rate comes from the core snapshot.
 const DEFAULT_FPS = 30;
@@ -29,7 +30,29 @@ export default function App() {
   const [status, setStatus] = useState<string>(api.isTauri ? 'core connected' : 'browser mock (no core)');
   const [level, setLevel] = useState(0);
   const [audioDiag, setAudioDiag] = useState<AudioDiag | null>(null);
-  const [diag, setDiag] = useState<{ sent: number; held: number; epoch: number; uptime_s: number } | null>(null);
+  /**
+   * Output device the operator picked, remembered per machine.
+   *
+   * It is a workspace preference, not document data: the show travels between
+   * laptops, the soundcard does not. An empty string means "system default".
+   */
+  const [audioDevice, setAudioDeviceState] = useState(() => {
+    try { return localStorage.getItem('audio.device') ?? ''; } catch { return ''; }
+  });
+  const setAudioDevice = useCallback((name: string) => {
+    setAudioDeviceState(name);
+    try { localStorage.setItem('audio.device', name); } catch { /* private mode */ }
+    // Applies immediately when audio is running; stores the choice otherwise.
+    if (api.isTauri) void api.audioSetDevice(name || null).catch((e) => setStatus(`audio: ${e}`));
+  }, []);
+  /** The OSC listener is part of the app running, not a mode to enter. */
+  useEffect(() => {
+    if (!api.isTauri || oscPrefs.autoOff()) return;
+    void api.oscStart('0.0.0.0', oscPrefs.port())
+      // The card shows state, but a refused bind has no listener to report it,
+      // so the reason goes to the status line.
+      .catch((e) => setStatus(`OSC: ${e}`));
+  }, []);
   const [clipboardCount, setClipboardCount] = useState(0);
   const [leftView, setLeftView] = useState<LeftView>('bai');
   const [cueListsOpen, setCueListsOpen] = useState(false);
@@ -64,8 +87,6 @@ export default function App() {
   /** Live MIDI input status, polled while the bar is visible. */
   const [midiLive, setMidiLive] = useState<{ ports: string[]; recording: boolean; learning: string | null }>(
     { ports: [], recording: false, learning: null });
-  const [machine] = useState(() =>
-    typeof navigator !== 'undefined' ? (navigator.platform || 'macOS') : 'macOS');
   const fps = useMemo(() => {
     const n = Number(snap.rate);
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
@@ -236,7 +257,7 @@ export default function App() {
 
   const play = () => act(async () => {
     if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'playing' })); return; }
-    try { await api.audioStart(); } catch (e) { setStatus(`audio unavailable: ${e}`); }
+    try { await api.audioStart(audioDevice || null); } catch (e) { setStatus(`audio unavailable: ${e}`); }
     await api.play();
   }, 'play');
 
@@ -303,14 +324,6 @@ export default function App() {
         .catch(() => { peakFetched.current.delete(mid); });
     }
   }, [songClips]);
-
-  useEffect(() => {
-    if (!api.isTauri) return;
-    const id = setInterval(() => {
-      api.diagnostics().then((d) => setDiag(d as never)).catch(() => {});
-    }, 1000);
-    return () => clearInterval(id);
-  }, []);
 
   useEffect(() => {
     const id = setInterval(async () => {
@@ -610,6 +623,7 @@ export default function App() {
   // keyboard: mirrors the reference's verified shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (toolPanel === 'document-images') return;
       const t = e.target as HTMLElement;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
       if (e.code === 'Space') { e.preventDefault(); snapRef.current.state === 'playing' ? pause() : play(); }
@@ -646,6 +660,7 @@ export default function App() {
     // V / C arm the timeline tool. Ignored while typing, so a cue name containing
   // "v" does not silently switch the pointer to select mode.
   const onToolKey = (e: KeyboardEvent) => {
+    if (toolPanel === 'document-images') return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const el = e.target as HTMLElement | null;
     if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
@@ -759,6 +774,10 @@ export default function App() {
         onAfterChange={() => void refreshCues()}
         onStatus={setStatus}
       />
+
+      {toolPanel === 'document-images' && (
+        <DocumentImagesPanel onClose={() => setToolPanel(null)} onStatus={setStatus} />
+      )}
 
       {toolPanel === 'conv' && (
         <ConvertPanel onClose={() => setToolPanel(null)} onStatus={setStatus} />
@@ -1003,15 +1022,14 @@ export default function App() {
             hidden onHide={setSideHidden}
             outputs={snap.osc_outputs ?? []}
             audio={{ level, diag: audioDiag }}
-            system={diag}
-            machine={machine}
+            audioDevice={audioDevice}
+            onAudioDevice={setAudioDevice}
             onAudioStart={() => void act(async () => {
-              if (!api.isTauri) return; await api.audioStart(); setStatus('audio started');
+              if (!api.isTauri) return; await api.audioStart(audioDevice || null); setStatus('audio started');
             }, 'audio start')}
             onAudioStop={() => void act(async () => {
               if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
             }, 'audio stop')}
-            onOpenMonitor={openMonitor}
             onChange={() => void refreshCues()} onStatus={setStatus}
           />
         ) : (
@@ -1020,15 +1038,14 @@ export default function App() {
             hidden={false} onHide={setSideHidden}
             outputs={snap.osc_outputs ?? []}
             audio={{ level, diag: audioDiag }}
-            system={diag}
-            machine={machine}
+            audioDevice={audioDevice}
+            onAudioDevice={setAudioDevice}
             onAudioStart={() => void act(async () => {
-              if (!api.isTauri) return; await api.audioStart(); setStatus('audio started');
+              if (!api.isTauri) return; await api.audioStart(audioDevice || null); setStatus('audio started');
             }, 'audio start')}
             onAudioStop={() => void act(async () => {
               if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
             }, 'audio stop')}
-            onOpenMonitor={openMonitor}
             onChange={() => void refreshCues()} onStatus={setStatus}
           />
         )}

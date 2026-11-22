@@ -4,6 +4,7 @@ import {
   type AudioDiag, type MidiStatus, type OscOutputInfo,
 } from './api';
 import OscPanel from './OscPanel';
+import { MIDI_EXCLUDED_KEY, portsToArm, readExcluded, toggleExcluded } from './midiPorts';
 import type { SideTab } from './sideTabs';
 
 export type { SideTab } from './sideTabs';
@@ -11,16 +12,14 @@ export type { SideTab } from './sideTabs';
 /**
  * The right sidebar: two tabs and a way to hide the whole thing.
  *
- * The sidebar answers two questions that used to be spread over five stacked
- * panes: where do packets go (OSC), and what is being played into the show (MIDI).
- * The "what is happening right now" feed lives in the separate monitor window,
- * opened from the GIÁM SÁT card.
+ * OSC answers "where do packets go, and where do we listen"; MIDI answers
+ * "which controllers are plugged in". Both are setup, not monitoring — the
+ * live feed lives in the separate monitor window, opened from the Công cụ menu.
  *
- * The SET button hides the entire sidebar instead of collapsing its content: the
- * reason to hide it is to give the timeline the width back, and a 34px strip of
- * tabs would not do that.
+ * The SET button hides the entire sidebar rather than collapsing its content:
+ * the reason to hide it is to give the timeline the width back, and a 34px
+ * strip of tabs would not do that.
  */
-
 
 interface Props {
   /** Current tab, so re-opening the sidebar returns where the operator was. */
@@ -29,15 +28,13 @@ interface Props {
   hidden: boolean;
   onHide: (hidden: boolean) => void;
   outputs: OscOutputInfo[];
-  /** Live audio health, shown under the monitor feed. */
+  /** Live audio level and health, shown in the output-device card. */
   audio?: { level: number; diag: AudioDiag | null };
-  /** Counters and host identity, shown under the monitor feed. */
-  system?: { sent: number; held: number; epoch: number; uptime_s: number } | null;
-  machine: string;
+  /** Output device the operator picked; empty string means the system default. */
+  audioDevice: string;
+  onAudioDevice: (name: string) => void;
   onAudioStart: () => void;
   onAudioStop: () => void;
-  /** Opens the separate monitor window that owns the MIDI/OSC feed. */
-  onOpenMonitor: () => void;
   onChange: () => void;
   onStatus: (s: string) => void;
 }
@@ -46,8 +43,8 @@ const TAB_LABEL: Record<SideTab, string> = { osc: 'OSC', midi: 'MIDI' };
 
 /**
  * Tab marks are drawn rather than typed: the geometric glyphs that read as a
- * screen, a note and a list are not in every system font, and a missing one falls
- * back to an empty box, which is worse than no icon at all.
+ * screen and a note are not in every system font, and a missing one falls back
+ * to an empty box, which is worse than no icon at all.
  */
 function TabIcon({ tab }: { tab: SideTab }) {
   if (tab === 'osc') {
@@ -58,26 +55,27 @@ function TabIcon({ tab }: { tab: SideTab }) {
       </svg>
     );
   }
-  if (tab === 'midi') {
-    return (
-      <svg className="ic" viewBox="0 0 12 12" aria-hidden="true">
-        <path d="M4.5 9V3l5-1v6" />
-        <circle cx="3.3" cy="9.2" r="1.3" />
-        <circle cx="8.3" cy="8.2" r="1.3" />
-      </svg>
-    );
-  }
-  return null;
+  return (
+    <svg className="ic" viewBox="0 0 12 12" aria-hidden="true">
+      <path d="M4.5 9V3l5-1v6" />
+      <circle cx="3.3" cy="9.2" r="1.3" />
+      <circle cx="8.3" cy="8.2" r="1.3" />
+    </svg>
+  );
 }
 
 export default function SidePanel({
-  tab, onTab, hidden, onHide, outputs, audio, system, machine,
-  onAudioStart, onAudioStop, onOpenMonitor, onChange, onStatus,
+  tab, onTab, hidden, onHide, outputs, audio, audioDevice,
+  onAudioDevice, onAudioStart, onAudioStop, onChange, onStatus,
 }: Props) {
   const [midi, setMidi] = useState<MidiStatus | null>(null);
   const [ports, setPorts] = useState<string[]>([]);
+  const [excluded, setExcluded] = useState<string[]>(
+    () => readExcluded(typeof localStorage === 'undefined' ? null : localStorage.getItem(MIDI_EXCLUDED_KEY)));
   const [err, setErr] = useState('');
   const [pingBusy, setPingBusy] = useState<string | null>(null);
+  /** Last set actually sent to the core, so the auto-arm effect cannot loop. */
+  const applied = useRef<string | null>(null);
 
   const refreshMidi = useCallback(async () => {
     if (!api.isTauri) return;
@@ -89,7 +87,30 @@ export default function SidePanel({
     try { setPorts(await api.midiPorts()); } catch { /* no MIDI backend */ }
   }, []);
 
-  useEffect(() => { void refreshMidi(); void refreshPorts(); }, [refreshMidi, refreshPorts]);
+  useEffect(() => {
+    void refreshMidi();
+    void refreshPorts();
+    const id = window.setInterval(() => { void refreshMidi(); }, 2000);
+    return () => window.clearInterval(id);
+  }, [refreshMidi, refreshPorts]);
+
+  /**
+   * Every available port is armed unless the operator excluded it.
+   *
+   * Arming happens here rather than in a button handler so a controller plugged
+   * in after launch is picked up by the next scan without extra ceremony. The
+   * choice is deliberately not written to the document (`remember: false`):
+   * auto-arming must not make a freshly opened show look edited.
+   */
+  useEffect(() => {
+    if (!api.isTauri || ports.length === 0) return;
+    const desired = portsToArm(ports, excluded);
+    const key = desired.join('\u0000');
+    if (key === applied.current) return;
+    applied.current = key;
+    const run = desired.length === 0 ? api.midiDisarm() : api.midiArm(desired, false);
+    void run.then(refreshMidi).catch((e) => setErr(String(e)));
+  }, [ports, excluded, refreshMidi]);
 
   const guard = async (fn: () => Promise<unknown>, label: string) => {
     try { await fn(); setErr(''); onStatus(label); onChange(); }
@@ -97,15 +118,14 @@ export default function SidePanel({
   };
 
   const togglePort = (name: string) => {
-    const armed = midi?.armed ?? [];
-    const next = armed.includes(name) ? armed.filter((p) => p !== name) : [...armed, name];
-    if (next.length === 0) {
-      void guard(async () => api.midiDisarm().then(() => undefined), 'MIDI đã tắt');
-    } else {
-      void guard(async () => api.midiArm(next).then(() => undefined), `MIDI: ${next.length} cổng`);
-    }
-    void refreshMidi();
+    const next = toggleExcluded(excluded, name);
+    setExcluded(next);
+    try { localStorage.setItem(MIDI_EXCLUDED_KEY, JSON.stringify(next)); } catch { /* quota */ }
   };
+
+  const armedNow = useMemo(
+    () => new Set(midi?.armed ?? []),
+    [midi?.armed]);
 
   const tabBadge = (t: SideTab) => {
     if (t === 'osc') return String(outputs.length);
@@ -153,39 +173,80 @@ export default function SidePanel({
         {err && <div className="side-err" data-testid="side-err">{err}</div>}
 
         {tab === 'osc' && (
-          <OscTab
-            outputs={outputs}
-            pingBusy={pingBusy}
-            onPing={async (id) => {
-              setPingBusy(id);
-              try { await api.pingOscOutput(id); await new Promise((r) => setTimeout(r, 260)); }
-              catch (e) { setErr(String(e)); }
-              setPingBusy(null);
-              onChange();
-            }}
-            onAdd={() => void guard(async () => {
-              await api.addOscOutput(`OSC Out ${outputs.length + 1}`, '127.0.0.1', 7001);
-            }, 'thêm OSC out')}
-            onField={(id, field, value) =>
-              void guard(() => api.setOscOutputField(id, field, value), 'cập nhật OSC out')}
-            onRemove={(id) => void guard(() => api.removeOscOutput(id), 'xoá OSC out')}
-            audio={audio} system={system} machine={machine}
-            onAudioStart={onAudioStart} onAudioStop={onAudioStop}
-            onOpenMonitor={onOpenMonitor}
-          />
+          <>
+            <OscPanel />
+
+            <section className="sidecard" data-testid="osc-tx">
+              <header>
+                <h4>GỬI TỚI · TX</h4>
+                <span className="spacer" />
+                <button className="mini-btn pri" data-testid="osc-add" onClick={() => void guard(async () => {
+                  await api.addOscOutput(`OSC Out ${outputs.length + 1}`, '127.0.0.1', 7001);
+                }, 'thêm OSC out')}>+ Thêm</button>
+              </header>
+
+              {outputs.map((o) => <OutputCard key={o.id} out={o}
+                pingBusy={pingBusy === o.id}
+                onField={(field, value) =>
+                  void guard(() => api.setOscOutputField(o.id, field, value), 'cập nhật OSC out')}
+                onPing={async () => {
+                  setPingBusy(o.id);
+                  try { await api.pingOscOutput(o.id); await new Promise((r) => setTimeout(r, 260)); }
+                  catch (e) { setErr(String(e)); }
+                  setPingBusy(null);
+                  onChange();
+                }}
+                onRemove={() => void guard(() => api.removeOscOutput(o.id), 'xoá OSC out')}
+              />)}
+
+              {outputs.length === 0 && (
+                <div className="hint">Chưa có địa chỉ nào. Bấm “+ Thêm” để thêm máy nhận.</div>
+              )}
+            </section>
+
+            <AudioCard
+              audio={audio} device={audioDevice}
+              onDevice={onAudioDevice}
+              onStart={onAudioStart} onStop={onAudioStop}
+            />
+
+            <LearnCard windowMs={midi?.learn_window_ms} />
+          </>
         )}
 
         {tab === 'midi' && (
-          <MidiTab
-            midi={midi}
-            ports={ports}
-            onTogglePort={togglePort}
-            onRefreshPorts={() => void refreshPorts()}
-            onRecord={(on) => { void guard(() => api.setMidiRecord(on), on ? 'bắt đầu ghi' : 'dừng ghi'); void refreshMidi(); }}
-          />
+          <section className="sidecard" data-testid="midi-ports">
+            <header>
+              <h4>CỔNG VÀO</h4>
+              <span className="nt2">{armedNow.size} / {ports.length}</span>
+              <span className="spacer" />
+              <button className="mini-btn" title="Quét lại cổng" data-testid="midi-refresh"
+                      onClick={() => { applied.current = null; void refreshPorts(); }}>↻</button>
+            </header>
+
+            {ports.length === 0 && (
+              <div className="hint">Không tìm thấy cổng MIDI nào. Cắm bàn phím rồi bấm ↻.</div>
+            )}
+
+            {ports.map((p) => {
+              const on = !excluded.includes(p);
+              return (
+                <button key={p} className={`port ${on ? 'on' : ''}`}
+                        data-testid={`midi-port-${p}`}
+                        title={on ? 'Đang kết nối — bấm để bỏ' : 'Đang bỏ — bấm để kết nối'}
+                        onClick={() => togglePort(p)}>
+                  <span className={`chk ${on ? 'on' : ''}`}>{on ? '✓' : ''}</span>
+                  <span className="nm">{p}</span>
+                </button>
+              );
+            })}
+
+            {ports.length > 0 && (
+              <div className="hint">Bấm vào cổng để bỏ kết nối. Mặc định kết nối tất cả.</div>
+            )}
+            {midi?.error && <div className="hint bad">{midi.error}</div>}
+          </section>
         )}
-
-
       </div>
     </aside>
   );
@@ -196,12 +257,7 @@ export default function SidePanel({
  *
  * Binding a text field straight to the polled document looks simpler and is wrong:
  * every keystroke becomes a command, the command bumps the revision, the poll
- * refetches, and the response overwrites the field before the next character. A
- * host or port could therefore never be retyped — the only reachable values were
- * the ones that happened to survive a round-trip.
- *
- * The draft is reset when the stored value changes from elsewhere (another window,
- * an undo), so the field still reflects the document.
+ * refetches, and the response overwrites the field before the next character.
  */
 function DebouncedInput({
   value, onCommit, testid, className, placeholder, inputMode,
@@ -244,287 +300,187 @@ function DebouncedInput({
   );
 }
 
-// ---------------------------------------------------------------- OSC tab
+// ------------------------------------------------------------- OSC out card
 
-function OscTab({
-  outputs, pingBusy, onPing, onAdd, onField, onRemove,
-  audio, system, machine, onAudioStart, onAudioStop, onOpenMonitor,
+/** One destination. Four distinct facts, never collapsed into one:
+ *    off            the operator disconnected it
+ *    2 CHIỀU        it answered a probe
+ *    CHỈ GỬI         probed, silent, but packets have gone out
+ *    CHƯA KIỂM TRA   nothing has been sent or probed yet
+ *  The pill carries the state; the tooltip carries the sentence that used to
+ *  sit under it as a paragraph. */
+function OutputCard({
+  out, pingBusy, onField, onPing, onRemove,
 }: {
-  outputs: OscOutputInfo[];
-  pingBusy: string | null;
-  onPing: (id: string) => void;
-  onAdd: () => void;
-  onField: (id: string, field: 'name' | 'host' | 'port' | 'enabled', value: unknown) => void;
-  onRemove: (id: string) => void;
-  audio?: { level: number; diag: AudioDiag | null };
-  system?: { sent: number; held: number; epoch: number; uptime_s: number } | null;
-  machine: string;
-  onAudioStart: () => void;
-  onAudioStop: () => void;
-  onOpenMonitor: () => void;
+  out: OscOutputInfo;
+  pingBusy: boolean;
+  onField: (field: 'name' | 'host' | 'port' | 'enabled', value: unknown) => void;
+  onPing: () => void;
+  onRemove: () => void;
 }) {
-  return (
-    <>
-      <section className="sidecard" data-testid="open-monitor-card">
-        <header><h4>GIÁM SÁT</h4><span className="spacer" /></header>
-        <div className="hint">MIDI và OSC vào/ra — xem trong cửa sổ riêng.</div>
-        <div className="rowbtns">
-          <button className="mini-btn pri" data-testid="open-monitor-window"
-                  title="Mở cửa sổ MIDI/OSC riêng (ghim được, đặt sang màn hình 2)"
-                  onClick={onOpenMonitor}>Mở cửa sổ giám sát ↗</button>
-        </div>
-      </section>
-
-      {/* The receive side is the existing OSC panel: it already owns the port
-          probe, the binding table and the inbound log, and duplicating any of that
-          here would give the operator two places to start a listener. */}
-      <section className="sidecard oscrx" data-testid="osc-rx">
-        <OscPanel />
-      </section>
-
-      <section className="sidecard" data-testid="osc-tx">
-        <header>
-          <h4>GỬI TỚI · TX</h4>
-          <span className="spacer" />
-          <button className="mini-btn pri" data-testid="osc-add" onClick={onAdd}>+ Thêm</button>
-        </header>
-
-        {outputs.map((o) => {
-          // Four distinct facts, never collapsed into one:
-          //   off          the operator disconnected it
-          //   2 CHIỀU      it answered a probe
-          //   CHỈ GỬI      probed, silent, but packets have gone out
-          //   CHƯA KIỂM TRA  nothing has been sent or probed yet
-          const twoWay = !!o.answered;
-          const sent = o.sent ?? 0;
-          const state = !o.enabled ? 'off' : twoWay ? 'ok' : (o.probed || sent > 0) ? 'half' : 'off';
-          const label = !o.enabled ? 'TẮT'
-            : twoWay ? '2 CHIỀU'
-            : (o.probed || sent > 0) ? 'CHỈ GỬI'
-            : 'CHƯA KIỂM TRA';
-          return (
-            <div key={o.id} className={`oscout ${o.enabled ? 'on' : ''}`} data-testid={`osc-out-${o.id}`}>
-              <div className="oscout-head">
-                <button className={`chk ${o.enabled ? 'on' : ''}`}
-                        data-testid={`osc-out-toggle-${o.id}`}
-                        title={o.enabled ? 'Đang bật — bấm để tắt' : 'Đang tắt — bấm để bật'}
-                        onClick={() => onField(o.id, 'enabled', !o.enabled)}>
-                  {o.enabled ? '✓' : ''}
-                </button>
-                <DebouncedInput className="oscout-name" value={o.name}
-                                testid={`osc-out-name-${o.id}`}
-                                onCommit={(v) => onField(o.id, 'name', v)} />
-                <span className={`st ${state}`}><i />{label}</span>
-                <button className="mini-btn danger" title="Xoá địa chỉ"
-                        data-testid={`osc-out-del-${o.id}`}
-                        onClick={() => onRemove(o.id)}>🗑</button>
-              </div>
-              <div className="frow">
-                <label className="fcol host">
-                  <span>HOST / IP</span>
-                  <DebouncedInput value={o.host} placeholder="127.0.0.1"
-                                  testid={`osc-out-host-${o.id}`}
-                                  onCommit={(v) => onField(o.id, 'host', v)} />
-                </label>
-                <label className="fcol port">
-                  <span>PORT</span>
-                  <DebouncedInput value={String(o.port)} inputMode="numeric"
-                                  testid={`osc-out-port-${o.id}`}
-                                  onCommit={(v) => {
-                                    const n = Number(v.replace(/\D/g, ''));
-                                    if (n > 0 && n <= 65535) onField(o.id, 'port', n);
-                                  }} />
-                </label>
-              </div>
-              <div className="counters">
-                <span>gửi <b>{o.sent ?? 0}</b></span>
-                <span>nhận <b>{o.received ?? 0}</b></span>
-                {o.ping_ms != null && <span>ping <b>{o.ping_ms.toFixed(0)}ms</b></span>}
-              </div>
-              <div className="rowbtns">
-                {/* Two separate acts, deliberately not merged:
-                    Kết nối arms the destination in the router so cue traffic can
-                    flow; Kiểm tra asks the far end whether it is actually there.
-                    A media server usually answers neither, so the two states are
-                    independent and both are shown. */}
-                <button className="mini-btn pri" data-testid={`osc-out-connect-${o.id}`}
-                        onClick={() => onField(o.id, 'enabled', !o.enabled)}>
-                  {o.enabled ? 'Ngắt kết nối' : 'Kết nối'}
-                </button>
-                <button className="mini-btn" data-testid={`osc-out-ping-${o.id}`}
-                        disabled={pingBusy === o.id}
-                        onClick={() => onPing(o.id)}>
-                  {pingBusy === o.id ? 'đang kiểm tra…' : 'Kiểm tra'}
-                </button>
-              </div>
-              {o.answered && (
-                <div className="hint ok" data-testid={`osc-out-ok-${o.id}`}>
-                  Có phản hồi{o.ping_ms != null ? ` · ${o.ping_ms.toFixed(0)}ms` : ''} — liên kết hai chiều.
-                </div>
-              )}
-              {o.enabled && !o.answered && (o.sent ?? 0) > 0 && (
-                <div className="hint warn">Chỉ gửi được — máy đích không trả lời kiểm tra.</div>
-              )}
-              {!o.enabled && (
-                <div className="hint warn">Chưa kết nối — cue sẽ không gửi tới máy này.</div>
-              )}
-            </div>
-          );
-        })}
-
-        {outputs.length === 0 && (
-          <div className="hint">Chưa có địa chỉ nào. Bấm “+ Thêm” để thêm máy nhận.</div>
-        )}
-      </section>
-
-      <AudioSystemCards
-        audio={audio} system={system} machine={machine}
-        onAudioStart={onAudioStart} onAudioStop={onAudioStop} />
-    </>
-  );
-}
-
-/** Audio health and host identity. They used to sit under the monitor feed in
- *  the sidebar; the feed moved to its own panel, so these stay here as status. */
-function AudioSystemCards({
-  audio, system, machine, onAudioStart, onAudioStop,
-}: {
-  audio?: { level: number; diag: AudioDiag | null };
-  system?: { sent: number; held: number; epoch: number; uptime_s: number } | null;
-  machine: string;
-  onAudioStart: () => void;
-  onAudioStop: () => void;
-}) {
-  return (
-    <>
-      <section className="sidecard" data-testid="audio-pane">
-        <header><h4>AUDIO</h4><span className="spacer" /></header>
-        <div className="meter"><div className="fill" style={{ width: `${Math.min(100, (audio?.level ?? 0) * 100)}%` }} /></div>
-        <div className="hint" data-testid="audio-diag">
-          {audio?.diag
-            ? `${audio.diag.device || 'no device'} · blocks ${audio.diag.blocks}`
-              + ` · active ${audio.diag.active ?? 0}`
-              + ` · mất lock ${audio.diag.lock_misses ?? 0}`
-              + ` · giữ lock ${(audio.diag.sync_ms ?? 0).toFixed(2)}ms`
-            : 'audio not started'}
-        </div>
-        <div className="rowbtns">
-          <button className="mini-btn" data-testid="audio-start" onClick={onAudioStart}>Bật</button>
-          <button className="mini-btn" data-testid="audio-stop" onClick={onAudioStop}>Tắt</button>
-        </div>
-      </section>
-
-      <section className="sidecard" data-testid="system-pane">
-        <header><h4>HỆ THỐNG</h4><span className="spacer" /></header>
-        <div className="kv"><span>đã gửi</span><b data-testid="diag-sent">{system ? system.sent : '—'}</b></div>
-        <div className="kv"><span>đang giữ</span><b>{system ? system.held : '—'}</b></div>
-        <div className="kv"><span>epoch</span><b>{system ? system.epoch : '—'}</b></div>
-        <div className="kv"><span>hoạt động</span><b>{system ? Math.round(system.uptime_s) + 's' : '—'}</b></div>
-        <div className="kv"><span>máy</span><b>{machine}</b></div>
-      </section>
-    </>
-  );
-}
-
-// --------------------------------------------------------------- MIDI tab
-
-function MidiTab({
-  midi, ports, onTogglePort, onRefreshPorts, onRecord,
-}: {
-  midi: MidiStatus | null;
-  ports: string[];
-  onTogglePort: (name: string) => void;
-  onRefreshPorts: () => void;
-  onRecord: (on: boolean) => void;
-}) {
-  const armed = midi?.armed ?? [];
-  const recording = midi?.recording ?? false;
+  const twoWay = !!out.answered;
+  const sent = out.sent ?? 0;
+  const state = !out.enabled ? 'off' : twoWay ? 'ok' : (out.probed || sent > 0) ? 'half' : 'off';
+  const label = !out.enabled ? 'TẮT'
+    : twoWay ? '2 CHIỀU'
+    : (out.probed || sent > 0) ? 'CHỈ GỬI'
+    : 'CHƯA KIỂM TRA';
+  const why = !out.enabled ? 'Chưa kết nối — cue sẽ không gửi tới máy này.'
+    : twoWay ? `Có phản hồi${out.ping_ms != null ? ` · ${out.ping_ms.toFixed(0)}ms` : ''} — liên kết hai chiều.`
+    : (out.probed || sent > 0) ? 'Chỉ gửi được — máy đích không trả lời kiểm tra.'
+    : 'Chưa kiểm tra lần nào.';
 
   return (
-    <>
-      <section className="sidecard hero" data-testid="midi-rec">
-        <header>
-          <h4>GHI VÀO LÀN R</h4>
-          <span className="spacer" />
-          <span className={`st ${recording ? 'bad' : 'off'}`}>
-            <i />{recording ? 'ĐANG GHI' : 'CHỜ'}
-          </span>
-        </header>
-        <div className="rowbtns">
-          <button className={`mini-btn ${recording ? '' : 'pri'}`} style={{ flex: 1, height: 24 }}
-                  data-testid="midi-rec-start" disabled={recording}
-                  onClick={() => onRecord(true)}>● Ghi</button>
-          <button className="mini-btn ${''}" style={{ flex: 1, height: 24 }}
-                  data-testid="midi-rec-stop" disabled={!recording}
-                  onClick={() => onRecord(false)}>■ Dừng</button>
-        </div>
-        <div className="hint">
-          Mỗi phím / fader / núm khác nhau tự tạo một làn R riêng. Cùng một phím bấm
-          nhiều lần thì ghi vào cùng làn.
-        </div>
-        {midi?.open_controls ? (
-          <div className="counters"><span>đang giữ <b>{midi.open_controls}</b></span></div>
-        ) : null}
-        {midi?.bind_reject ? (
-          <div className="hint bad" data-testid="midi-bind-reject">{midi.bind_reject}</div>
-        ) : null}
-        {midi && midi.received > 0 && midi.clip_states_seen === false ? (
-          <div className="hint bad" data-testid="midi-no-connected">
-            Resolume chưa gửi /connected, bật OSC Output gửi đủ message
-            (preset đã đo: OutputAllMessages). Hiện giữ mode cũ.
-          </div>
-        ) : null}
-      </section>
+    <div className={`oscout ${out.enabled ? 'on' : ''}`} data-testid={`osc-out-${out.id}`}>
+      <div className="oscout-head">
+        <button className={`chk ${out.enabled ? 'on' : ''}`}
+                data-testid={`osc-out-toggle-${out.id}`}
+                title={out.enabled ? 'Đang bật — bấm để tắt' : 'Đang tắt — bấm để bật'}
+                onClick={() => onField('enabled', !out.enabled)}>
+          {out.enabled ? '✓' : ''}
+        </button>
+        <DebouncedInput className="oscout-name" value={out.name}
+                        testid={`osc-out-name-${out.id}`}
+                        onCommit={(v) => onField('name', v)} />
+        <span className={`st ${state}`} title={why}><i />{label}</span>
+        <button className="mini-btn danger" title="Xoá địa chỉ"
+                data-testid={`osc-out-del-${out.id}`}
+                onClick={onRemove}>🗑</button>
+      </div>
 
-      <section className="sidecard" data-testid="midi-ports">
-        <header>
-          <h4>CỔNG VÀO</h4>
-          <span className="spacer" />
-          <button className="mini-btn" title="quét lại cổng" onClick={onRefreshPorts}>↻</button>
-        </header>
-        {ports.length === 0 && (
-          <div className="hint">Không tìm thấy cổng MIDI nào. Cắm bàn phím rồi bấm ↻.</div>
-        )}
-        {ports.map((p) => {
-          const on = armed.includes(p);
-          return (
-            <button key={p} className={`port ${on ? 'on' : ''}`}
-                    data-testid={`midi-port-${p}`}
-                    onClick={() => onTogglePort(p)}>
-              <span className={`chk ${on ? 'on' : ''}`}>{on ? '✓' : ''}</span>
-              <span className="nm">{p}</span>
-              <span className="ch">{on ? 'armed' : ''}</span>
-            </button>
-          );
-        })}
-        {midi?.error && <div className="hint bad">{midi.error}</div>}
-      </section>
-
-      <section className="sidecard" data-testid="midi-learn-settings">
-        <header><h4>HỌC ĐỊA CHỈ OSC</h4></header>
-        <div className="hint">
-          Sau khi bấm phím, app chờ Resolume báo địa chỉ trong khoảng này rồi gán vào
-          cue. Ngắn để phím kế tiếp không “ăn” mất địa chỉ của phím trước.
-        </div>
-        <label className="frow" style={{ alignItems: 'center' }}>
-          <span style={{ font: '700 8px ui-monospace', color: '#8b8a94' }}>CỬA SỔ HỌC</span>
-          <input
-            data-testid="learn-window-ms"
-            type="number" min={80} max={600} step={10}
-            defaultValue={200}
-            style={{ width: 68, height: 22 }}
-            onBlur={(e) => {
-              const v = Number(e.target.value);
-              if (!Number.isFinite(v)) return;
-              void api.setLearnWindowMs(Math.min(600, Math.max(80, v)))
-                .then(() => { e.target.value = String(Math.min(600, Math.max(80, v))); })
-                .catch(() => { /* the core clamps too */ });
-            }}
-            onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
-          />
-          <span style={{ font: '700 8px ui-monospace', color: '#6b7280' }}>ms</span>
+      <div className="frow">
+        <label className="fcol host">
+          <span>HOST / IP</span>
+          <DebouncedInput value={out.host} placeholder="127.0.0.1"
+                          testid={`osc-out-host-${out.id}`}
+                          onCommit={(v) => onField('host', v)} />
         </label>
-      </section>
-    </>
+        <label className="fcol port">
+          <span>PORT</span>
+          <DebouncedInput value={String(out.port)} inputMode="numeric"
+                          testid={`osc-out-port-${out.id}`}
+                          onCommit={(v) => {
+                            const n = Number(v.replace(/\D/g, ''));
+                            if (n > 0 && n <= 65535) onField('port', n);
+                          }} />
+        </label>
+      </div>
+
+      <div className="counters">
+        <span>gửi <b>{out.sent ?? 0}</b></span>
+        <span>nhận <b>{out.received ?? 0}</b></span>
+        {out.ping_ms != null && <span>ping <b>{out.ping_ms.toFixed(0)}ms</b></span>}
+        <span className="spacer" />
+        <button className="mini-btn" data-testid={`osc-out-ping-${out.id}`}
+                disabled={pingBusy}
+                title="Hỏi máy đích xem có đó không"
+                onClick={onPing}>{pingBusy ? '…' : 'Kiểm tra'}</button>
+      </div>
+    </div>
+  );
+}
+
+// ----------------------------------------------------------- audio out card
+
+function AudioCard({
+  audio, device, onDevice, onStart, onStop,
+}: {
+  audio?: { level: number; diag: AudioDiag | null };
+  device: string;
+  onDevice: (name: string) => void;
+  onStart: () => void;
+  onStop: () => void;
+}) {
+  const [devices, setDevices] = useState<string[]>([]);
+  const [scanning, setScanning] = useState(false);
+
+  const scan = useCallback(async () => {
+    if (!api.isTauri) return;
+    setScanning(true);
+    try { setDevices(await api.audioDevices()); } catch { /* empty list is a fact */ }
+    setScanning(false);
+  }, []);
+
+  useEffect(() => { void scan(); }, [scan]);
+
+  const live = audio?.diag?.device ?? '';
+  const running = !!live;
+  // A device the operator picked but that is not currently open still has to be
+  // visible in the list, or the select would silently jump back to "default".
+  const options = useMemo(() => {
+    const all = [...devices];
+    for (const n of [device, live]) if (n && !all.includes(n)) all.push(n);
+    return all;
+  }, [devices, device, live]);
+
+  return (
+    <section className="sidecard" data-testid="audio-pane">
+      <header>
+        <h4>NGÕ RA AUDIO</h4>
+        <span className="spacer" />
+        <span className={`st ${running ? 'ok' : 'off'}`}><i />{running ? 'BẬT' : 'TẮT'}</span>
+        <button className="mini-btn" title="Quét lại thiết bị" disabled={scanning}
+                onClick={() => void scan()}>{scanning ? '…' : '↻'}</button>
+      </header>
+
+      <select className="f" data-testid="audio-device"
+              title="Chọn ngõ ra. Thiết bị Bluetooth được đặt làm ngõ ra hệ thống để mở được."
+              value={device} onChange={(e) => onDevice(e.target.value)}>
+        <option value="">Mặc định hệ thống</option>
+        {options.map((d) => <option key={d} value={d}>{d}</option>)}
+      </select>
+
+      <div className="meter">
+        <div className="fill" style={{ width: `${Math.min(100, (audio?.level ?? 0) * 100)}%` }} />
+      </div>
+
+      <div className="row">
+        <span className="counters" data-testid="audio-diag"
+              title={audio?.diag
+                ? `${audio.diag.device || 'no device'} · blocks ${audio.diag.blocks}`
+                  + ` · active ${audio.diag.active ?? 0}`
+                  + ` · giữ lock ${(audio.diag.sync_ms ?? 0).toFixed(2)}ms`
+                : 'audio not started'}>
+          {running
+            ? `${live} · mất lock ${audio?.diag?.lock_misses ?? 0}`
+            : 'chưa mở thiết bị'}
+        </span>
+        <span className="spacer" />
+        <button className="mini-btn" data-testid="audio-start" onClick={onStart}>Bật</button>
+        <button className="mini-btn" data-testid="audio-stop" onClick={onStop}>Tắt</button>
+      </div>
+    </section>
+  );
+}
+
+// ----------------------------------------------------------- learn card
+
+/** One line, because it is one number. Moved here from the MIDI tab: learning
+ *  an address is part of setting up OSC input, not of choosing a controller. */
+function LearnCard({ windowMs }: { windowMs?: number }) {
+  const current = windowMs ?? 200;
+  return (
+    <section className="sidecard" data-testid="midi-learn-settings">
+      <header><h4>HỌC ĐỊA CHỈ OSC</h4></header>
+      <div className="frow" style={{ alignItems: 'center' }}>
+        <span className="counters" style={{ flex: 1 }}
+              title="Sau khi bấm phím, app chờ Resolume báo địa chỉ trong khoảng này rồi gán vào cue">
+          CỬA SỔ HỌC
+        </span>
+        <DebouncedInput
+          className="learn-ms"
+          inputMode="numeric"
+          value={String(current)}
+          testid="learn-window-ms"
+          onCommit={(v) => {
+            const n = Number(v.replace(/\D/g, ''));
+            if (!Number.isFinite(n)) return;
+            void api.setLearnWindowMs(Math.min(600, Math.max(80, n)))
+              .catch(() => { /* the core clamps too */ });
+          }}
+        />
+        <span className="unit-x">ms</span>
+      </div>
+    </section>
   );
 }

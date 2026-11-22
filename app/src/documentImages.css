@@ -1,0 +1,124 @@
+.docimg {
+  --doc-line:#29313c;
+  --doc-well:#0d1015;
+  --doc-muted:#9ba8b8;
+  --doc-blue:#a4cdff;
+  width:min(1060px,calc(100vw - 34px));
+  max-width:none;
+  max-height:calc(100vh - 32px);
+  padding:0;
+  border:1px solid #303846;
+  border-radius:12px;
+  background:#12151b;
+  color:#e0e7ef;
+  box-shadow:0 26px 70px #0009;
+  overflow:auto;
+}
+.docimg::backdrop {background:#04060999}
+.docimg button,.docimg select,.docimg input {
+  font:inherit;color:inherit;background:#171e28;border:1px solid #344050;border-radius:5px;
+}
+.docimg button {padding:6px 10px;cursor:pointer}
+.docimg button:hover:not(:disabled) {border-color:#6794c6;background:#222e3e}
+.docimg button:disabled,.docimg fieldset:disabled {opacity:.48;cursor:default}
+.docimg :is(button,select,input):focus-visible {outline:2px solid #83bcff;outline-offset:2px}
+.docimg-head {
+  display:flex;align-items:center;gap:11px;padding:12px 16px;background:#171c25;
+  border-bottom:1px solid var(--doc-line);
+}
+.docimg-head span:not(.docimg-mark) {display:block;color:var(--doc-muted);font-size:10px}
+.docimg-head h2 {margin:2px 0 0;font-size:16px}
+.docimg-mark {
+  display:grid;place-items:center;width:31px;height:31px;border-radius:7px;border:1px solid #3b618c;
+  background:#1c324e;color:#b8d8ff;font:20px ui-monospace,monospace;
+}
+.docimg .docimg-close {margin-left:auto;font-size:17px;padding:2px 8px}
+.docimg-workspace {
+  display:grid;grid-template-columns:minmax(146px,1.05fr) minmax(235px,2fr) minmax(164px,.92fr);
+  gap:12px;align-items:start;padding:13px;
+}
+.docimg-box {min-width:0;background:var(--doc-well);border:1px solid var(--doc-line);border-radius:8px;overflow:hidden}
+.docimg-box > header,.docimg-preview > footer {
+  display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px;
+}
+.docimg-box > header {border-bottom:1px solid var(--doc-line)}
+.docimg-box h3 {margin:0;font-size:12px;white-space:nowrap}
+.docimg-box > header span {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--doc-muted);font-size:11px}
+.docimg .docimg-drop {
+  display:block;width:calc(100% - 16px);margin:8px;padding:10px 4px;
+  background:#152031;border:1px dashed #43617f;color:#c0dbff;text-align:center;
+}
+.docimg .docimg-drop.over {background:#244265;border-color:#83bcff}
+.docimg-drop strong,.docimg-drop span {display:block}
+.docimg-drop span {font-size:10px;color:#a9bdd6;margin-top:4px}
+.docimg-files {max-height:min(255px,38vh);overflow:auto;padding:0 5px}
+.docimg .docimg-file {
+  display:grid;grid-template-columns:43px minmax(0,1fr);gap:7px;align-items:center;
+  width:100%;margin-bottom:4px;padding:6px;background:transparent;border-color:transparent;text-align:left;
+}
+.docimg .docimg-file[aria-pressed=true] {background:#1a293b;border-color:#385778}
+.docimg-ext {
+  display:block;text-align:center;padding:5px 2px;border-radius:4px;
+  background:#49302b;color:#f6b09f;font:700 10px ui-monospace,monospace;
+}
+.docimg-ext.pdf {background:#49292f;color:#ffaab5}
+.docimg-ext.doc,.docimg-ext.docx {background:#233757;color:#a6c8ff}
+.docimg-filename {min-width:0}
+.docimg-filename b,.docimg-filename small {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.docimg-filename small {margin-top:3px;font-size:10px;color:var(--doc-muted)}
+.docimg .docimg-remove {margin:2px 8px 7px;padding:4px 5px;color:var(--doc-muted);font-size:10px;background:none;border-color:transparent}
+.docimg-stage {
+  display:grid;place-items:center;height:clamp(145px,38vh,355px);padding:15px;
+  background:linear-gradient(#151d293c 1px,transparent 1px),linear-gradient(90deg,#151d293c 1px,transparent 1px),#0b0f15;
+  background-size:18px 18px;
+}
+.docimg-stage p {max-width:270px;margin:0;text-align:center;line-height:1.45;color:var(--doc-muted);overflow-wrap:anywhere}
+.docimg-stage p[role=alert] {color:#ffa9a9;max-height:100%;overflow:auto}
+.docimg-stage img {
+  display:block;max-width:100%;max-height:calc(clamp(145px,38vh,355px) - 30px);
+  object-fit:contain;border-radius:3px;box-shadow:0 7px 24px #0009;
+}
+.docimg-preview > footer {border-top:1px solid var(--doc-line);flex-wrap:wrap;min-height:43px}
+.docimg-preview footer strong {font:600 12px ui-monospace,monospace;color:#cce5ff}
+.docimg-navigation {display:flex;align-items:center;gap:6px}
+.docimg .docimg-navigation button {padding:2px 7px}
+.docimg-options fieldset {display:grid;gap:9px;min-width:0;margin:0;padding:10px;border:0}
+.docimg-options fieldset > div > span,.docimg-options label {
+  display:block;color:var(--doc-muted);font-size:11px;
+}
+.docimg-segments {display:grid;gap:4px;margin-top:4px}
+.docimg .docimg-segments button {text-align:left}
+.docimg .docimg-segments button[aria-pressed=true] {border-color:#5785b7;background:#223a54;color:#d5eaff}
+.docimg :is(select,input) {padding:5px;min-width:0}
+.docimg label :is(select,input) {display:block;width:100%;margin-top:4px}
+.docimg-dimensions {display:grid;grid-template-columns:1fr 1fr;gap:5px}
+.docimg-options p {margin:0;color:var(--doc-muted);font-size:11px;line-height:1.4}
+.docimg-feedback {
+  border-top:1px solid var(--doc-line);padding:7px 13px;display:flex;align-items:center;gap:10px;
+  flex-wrap:wrap;color:var(--doc-blue);
+}
+.docimg-feedback ul {
+  width:100%;max-height:80px;overflow:auto;margin:0;padding-left:18px;overflow-wrap:anywhere;color:#ffa9a9;
+}
+.docimg-foot {
+  display:flex;align-items:center;gap:10px;padding:10px 13px;background:#141922;
+  border-top:1px solid var(--doc-line);
+}
+.docimg-destination {display:flex;align-items:center;gap:7px;margin-right:auto;min-width:0;color:var(--doc-muted)}
+.docimg-destination span {flex:0 0 auto}
+.docimg-destination button {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.docimg .docimg-primary {background:#2b5686;border-color:#5085b9;font-weight:650;white-space:nowrap}
+.docimg-scope select {margin-top:0}
+.docimg-sr {
+  position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+  clip-path:inset(50%);white-space:nowrap;border:0;
+}
+@media (max-width:720px) {
+  .docimg-workspace {grid-template-columns:minmax(110px,1fr) minmax(135px,2fr)}
+  .docimg-options {grid-column:1/-1}
+  .docimg-options fieldset {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .docimg-foot {flex-wrap:wrap}
+}
+.docimg-media-item {display:grid;gap:8px;text-align:center;max-width:100%;overflow-wrap:anywhere}
+.docimg-media-item span {color:var(--doc-muted)}
+.docimg-media-item strong {color:var(--doc-blue);font-size:14px}

@@ -536,6 +536,15 @@ impl PlaybackEngine {
 
     pub fn has_audio(&self) -> bool { self.backend.is_some() }
 
+    /// Stop and drop the current backend.
+    ///
+    /// Switching output device needs the old stream closed first: `start()`
+    /// returns early while a thread is alive, so attaching a second backend
+    /// without this would leave the first device playing.
+    pub fn detach_audio(&mut self) {
+        if let Some(mut b) = self.backend.take() { b.stop(); }
+    }
+
     pub fn audio_backend_info(&self) -> Option<crate::audio::BackendInfo> {
         self.backend.as_ref().map(|b| b.describe())
     }

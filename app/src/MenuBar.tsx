@@ -12,7 +12,7 @@ import {
 } from './viewScale';
 import type { LeftView } from './LeftColumn';
 
-export type ToolPanel = 'conv' | null;
+export type ToolPanel = 'conv' | 'document-images' | null;
 
 interface Props {
   snap: Snapshot;
@@ -226,12 +226,13 @@ export default function MenuBar(p: Props) {
 
           <div className="mwrap">
             <button className={`mtop tool${open === 'tool' ? ' open' : ''}`} onClick={() => toggle('tool')}>
-              Công cụ<span className="cnt">2</span>
+              Công cụ<span className="cnt">3</span>
             </button>
             <div className={`drop${open === 'tool' ? ' show' : ''}`} data-testid="tool-menu">
               <div className="mhead">Mở</div>
               {rowItem('Cửa sổ giám sát', 'MIDI + OSC — cửa sổ riêng, ghim được sang màn hình 2', () => pick(() => p.onOpenMonitor()), 't-mon')}
               {rowItem('Convert nhạc', 'panel trống — chuyển định dạng audio', () => pick(() => p.onOpenPanel('conv')), 't-conv')}
+              {rowItem('Tài liệu thành ảnh', 'PDF, Word, PowerPoint → ảnh dùng trong Resolume', () => pick(() => p.onOpenPanel('document-images')), 't-document-images')}
             </div>
           </div>
 

@@ -95,37 +95,6 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .dot{width:6px;height:6px;border-radius:50%;background:var(--green)}
 .dot.hold{background:var(--amber)}
 .dot.float{background:var(--blue)}
-.oscin header{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.oscin header h3{margin:0}
-.oscin button{font-size:10px;padding:3px 8px;border:1px solid var(--line);background:#1c2128;
-              color:var(--fg);border-radius:4px;cursor:pointer}
-.oscin button.on{border-color:var(--green);color:var(--green)}
-.oscin .row{display:flex;align-items:center;gap:6px;margin:4px 0}
-.oscin .row input{width:70px;background:#0d1117;border:1px solid var(--line);color:var(--fg);
-                  border-radius:3px;padding:2px 5px;font-size:11px}
-.msg.err{color:var(--red);font-size:10px;margin:4px 0;word-break:break-word}
-.k.dim{color:var(--dim)}
-.osclog{list-style:none;margin:4px 0 0;padding:0;max-height:110px;overflow:auto;font-size:10px;
-        font-family:ui-monospace}
-.osclog li{display:flex;gap:6px;padding:1px 0;border-bottom:1px solid #1c2128}
-.osclog .t{color:var(--dim);min-width:46px;text-align:right}
-.osclog .a{color:var(--green);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.osclog .v{color:var(--blue)}
-.osclog li.none{color:var(--dim);font-family:inherit}
-.oscin .row{width:100%;overflow:visible}
-.oscin .row button{min-width:26px;padding:2px 6px}
-.oscin .bind{margin-top:6px;border-top:1px solid var(--line);padding-top:6px}
-.oscin .bind h4{margin:0 0 4px;font-size:9px;letter-spacing:1px;color:var(--dim);font-weight:600}
-.bindlist{list-style:none;margin:0 0 4px;padding:0;font-size:10px;font-family:ui-monospace}
-.bindlist li{display:flex;gap:5px;align-items:center;padding:1px 0}
-.bindlist .a{color:var(--green);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bindlist .act{color:var(--blue)}
-.bindlist button{padding:0 4px;line-height:1;border:1px solid var(--line);background:#1c2128;
-                 color:var(--dim);border-radius:3px;cursor:pointer}
-.oscin .row select{background:#0d1117;border:1px solid var(--line);color:var(--fg);
-                   font-size:10px;border-radius:3px;padding:1px 3px}
-.oscin .row .addr{flex:1;min-width:0}
-.remotes{font-size:10px;color:var(--amber);margin-top:3px}
 .dim{color:var(--dim)}
 .projbar{display:flex;align-items:center;gap:5px;padding:3px 10px;background:#11161d;
          border-bottom:1px solid var(--line);font-size:10px;white-space:nowrap;overflow:hidden}
@@ -171,6 +140,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   letter-spacing:0;color:var(--fg);font-weight:400}
 .insp .chk input{width:auto}
 .msg.warn{color:var(--amber);font-size:10px;margin-top:8px}
+.msg.err{color:var(--red);font-size:10px;margin:4px 0;word-break:break-word}
 .projbar .sep{width:1px;height:16px;background:var(--line);margin:0 4px}
 .projbar .rate{font-size:9px;letter-spacing:1px;color:var(--dim);font-weight:600}
 .projbar select{font-size:11px;background:#0d1117;border:1px solid var(--line);
@@ -1296,14 +1266,23 @@ body.hs-dragging * {
 .mline.o .v{color:#a8d8f5}
 .mempty{padding:12px 4px;text-align:center;color:#4f4d58;font-size:8px}
 
-/* The OSC RX card hosts the existing panel. The panel already draws a card-shaped
-   background, so inside our card it is flattened: one border, one heading, and
-   nothing that looks like a page inside a page. */
-.oscrx{padding:0;background:none;border:0}
-.oscrx .oscin{background:none;border:0;padding:0}
-.oscrx .oscin header h3{font-size:8px;letter-spacing:1.2px;color:#8b8a94}
-.oscrx .oscin .bind{margin-top:5px;padding-top:5px}
-.oscrx .oscin .osclog{max-height:74px;overflow-y:auto}
+
+/* OSC IN: one port field and one control. The card used to hold a binding table
+   and a packet log; both are gone, so what is left is sized for two controls. */
+.sidecard .row{display:flex;align-items:center;gap:4px;min-width:0}
+.sidecard .counters .spacer{flex:1}
+.sidecard .fcol.port{flex:0 0 62px}
+.sidecard .fcol.port input{text-align:center}
+.sidecard .meter{height:4px;border-radius:2px;background:#1b1a21;overflow:hidden}
+.sidecard .meter .fill{height:100%;background:linear-gradient(90deg,#2f7a52,#46f0b0)}
+.sidecard select.f{height:23px;width:100%;min-width:0;background:#0b0a0f;border:1px solid #2a2930;
+  border-radius:4px;color:#ddd9e6;font:600 8.5px -apple-system,sans-serif;padding:0 4px}
+.sidecard select.f:focus{outline:none;border-color:#3b6ee0}
+.nt2{font:700 7.5px ui-monospace;color:#5f5d68}
+.learn-ms{width:48px;height:20px;min-width:0;background:#0b0a0f;border:1px solid #2a2930;
+  border-radius:4px;color:#ddd9e6;font:600 10px ui-monospace;text-align:center;padding:0 4px}
+.learn-ms:focus{outline:none;border-color:#3b6ee0}
+.unit-x{font:700 7px ui-monospace;color:#6b7280}
 
 /* Hidden: a 32px strip, because hiding the sidebar is about giving the timeline
    its width back, and a strip of tabs would not do that. */

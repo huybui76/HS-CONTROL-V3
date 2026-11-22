@@ -8,14 +8,19 @@ registered -> UI, never defined -> registered, so it passed.
 """
 import re, sys, pathlib
 
-src = pathlib.Path('app/src-tauri/src/lib.rs').read_text()
-defined = re.findall(
-    r'#\[tauri::command[^\]]*\]\s*(?:\n\s*)*?(?:pub )?(?:async )?fn (\w+)', src)
+source_dir = pathlib.Path('app/src-tauri/src')
+src = (source_dir / 'lib.rs').read_text()
+attribute = r'#\[tauri::command[^\]]*\]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn (\w+)'
+defined = [
+    name
+    for file in source_dir.rglob('*.rs')
+    for name in re.findall(attribute, file.read_text())
+]
 m = re.search(r'generate_handler!\[(.*?)\]', src, re.S)
 if not m:
     print("FAIL: no generate_handler! block found")
     sys.exit(1)
-registered = [n.strip() for n in m.group(1).split(',') if n.strip()]
+registered = [path.strip().split('::')[-1] for path in m.group(1).split(',') if path.strip()]
 
 missing = sorted(set(defined) - set(registered))
 unknown = sorted(set(registered) - set(defined))

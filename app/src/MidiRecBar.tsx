@@ -55,7 +55,9 @@ export default function MidiRecBar({
       <button
         className={`mr-btn ${recording ? 'rec on' : 'rec'}`}
         data-testid="rec-toggle"
-        title={recording ? 'dừng ghi' : 'ghi phím MIDI vào làn R'}
+        title={recording
+          ? 'dừng ghi'
+          : 'ghi phím MIDI và click clip/OSC từ Resolume vào làn R (không cần cổng MIDI)'}
         onClick={() => onRecord(!recording)}
       >{recording ? '■ DỪNG' : '● REC BẬT'}</button>
 

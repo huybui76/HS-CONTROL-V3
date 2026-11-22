@@ -27,14 +27,33 @@ reg_match = re.search(r"generate_handler!\[(.*?)\]", lib, re.S)
 if not reg_match:
     print("could not find generate_handler!")
     sys.exit(2)
-registered = set(re.findall(r"\b([a-z_][a-z0-9_]*)\b", reg_match.group(1)))
-registered -= {"tauri", "generate_handler"}
+registered = {
+    path.strip().split("::")[-1]
+    for path in reg_match.group(1).split(",") if path.strip()
+}
 
 # api method -> command
 # Match every method whose body invokes a command, regardless of the generic's
 # shape (call<Record<string, unknown>> broke a naive <[^>]*> pattern).
 methods = dict(re.findall(
     r"(\w+):\s*(?:\([^)]*\))?\s*=>\s*call<.*?>\('([a-z_]+)'", api, re.S))
+
+# Commands deliberately retired from the interface.
+#
+# The sidebar used to expose an OSC binding table and a raw inbound-packet log.
+# Both were removed on purpose (the monitor window owns observation; the OSC tab
+# now only sets the receive port and the send destinations), but the Rust
+# commands stay: they are still the supported way to drive these from scripts.
+# Listing them here keeps the audit honest — a NEW dead link still fails.
+RETIRED_FROM_UI = {
+    "diagnostics",
+    "osc_bind",
+    "osc_bind_defaults",
+    "osc_bindings",
+    "osc_in_log",
+    "osc_unbind",
+    "remote_actions",
+}
 
 problems = []
 
@@ -44,6 +63,8 @@ for cmd in sorted(registered - set(methods.values())):
 
 # link 2 -> 3: api methods no UI file calls
 for meth, cmd in sorted(methods.items(), key=lambda x: x[1]):
+    if cmd in RETIRED_FROM_UI:
+        continue
     if not any(f"api.{meth}(" in t for t in ui.values()):
         problems.append(("NOT CALLED", cmd, f"api.{meth}() is never used by any .tsx"))
 
@@ -54,4 +75,6 @@ if problems:
     for kind, cmd, why in problems:
         print(f"  [{kind:<11}] {cmd:<22} {why}")
     sys.exit(1)
-print("every registered command is exposed and called by the UI")
+if RETIRED_FROM_UI:
+    print(f"retired from UI on purpose   : {len(RETIRED_FROM_UI)}")
+print("every other registered command is exposed and called by the UI")
