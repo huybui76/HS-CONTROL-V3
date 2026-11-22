@@ -3,6 +3,7 @@ import {
   api, type Cue, type CueInstance, type OscArgValue, type OscOutputInfo,
 } from './api';
 import { frameLabel as tc, parseTimeText } from './uiFormat';
+import { formatSmpte, parseSmpte } from './timecode';
 import { PALETTE_70, normaliseHex } from './cuePalette';
 import { describeOscTarget } from './oscTarget';
 import type { AudioClipDto, EnvPointDto } from './api';
@@ -88,6 +89,7 @@ interface Props {
   onAudioField?: (id: string, field: string, value: unknown) => void;
   /** Project frame rate: length and timecode rows must use the real rate. */
   fps?: number;
+  dropFrame?: boolean;
   /** Blocks in the current multi-selection, for the colour row. */
   multi?: { ids: string[]; color: string | null };
   /** Recolour every block in `multi` (null clears the override). */
@@ -121,7 +123,7 @@ function modeSourceText(cue: Cue): string {
 }
 
 export default function Inspector({
-  mode, cue, instance, audio, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp,
+  mode, cue, instance, audio, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp, dropFrame = false,
 }: Props) {
   const [err, setErr] = useState('');
   const [name, setName] = useState('');
@@ -631,12 +633,21 @@ export default function Inspector({
             <div className="cueinsp-field">
               <span className="cueinsp-lbl">SMPTE</span>
               <SyncedInput className="cueinsp-tc cueinsp-smpte" testid="cue-smpte"
-                           value={cue.smpte_frame == null ? '--:--:--:--' : tc(cue.smpte_frame, fps)}
-                           title="Mốc SMPTE riêng của cue. Để trống để chỉ chạy theo timeline."
+                           value={cue.smpte_frame == null ? '--:--:--:--' : formatSmpte(cue.smpte_frame, fps, dropFrame)}
+                           title="Mốc SMPTE lưu trên cue (HH:MM:SS:FF hoặc HH:MM:SS;FF cho drop-frame)."
                            onCommit={(rawText) => {
                              const raw = rawText.trim();
-                             const v = raw === '' || raw.startsWith('--') ? null : parseTc(raw, fps);
-                             void setShared('smpte_frame', v);
+                             if (raw === '' || raw === '--:--:--:--') {
+                               void setShared('smpte_frame', null);
+                               return;
+                             }
+                             const short = !raw.includes(';') && raw.split(':').length < 4;
+                             const frame = short ? parseTc(raw, fps) : parseSmpte(raw, fps);
+                             if (frame === null) {
+                               setErr('Mốc SMPTE không hợp lệ với tốc độ khung hình hiện tại.');
+                               return;
+                             }
+                             void setShared('smpte_frame', frame);
                            }} />
             </div>
             <div className="cueinsp-actions">

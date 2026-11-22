@@ -31,10 +31,12 @@ test('U01 isolates transport and selection while Convert is open', () => withBro
 
 function convertMock(finishBeforeReply, scenario) {
   const audio = scenario === 'audio';
-  const envelope = scenario === 'envelope';
+  const smpte = scenario === 'smpte';
+  const envelope = scenario === 'envelope' || smpte;
   const cues = envelope ? [{id:'float-cue',name:'Fader',mode:'float',osc_address:'/fader',args:[],enabled:true,duration_frames:30,color:'#aa66ee',folder_id:'main'}] : [];
   const instances = envelope ? [{id:'env-block',cue_id:'float-cue',folder_id:'main',track:'v1',start_frame:10,duration_frames:30,mode:'float',enabled:true,envelope:[{at:0,value_milli:100},{at:20,value_milli:600}]}] : [];
   const envelopeCommits = window.envelopeCommits = [];
+  const smpteCommits = window.smpteCommits = [];
   const files = ['one', 'two'].map(id => ({
     id, path: '/fixtures/' + id + '.mp3', relative_path: '', format:'mp3',
     duration_sec: 1, sample_rate: 48000, channels:2, bit_depth:null, size_bytes:6000, error:null,
@@ -84,9 +86,13 @@ function convertMock(finishBeforeReply, scenario) {
           : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:envelope ? [{id:"v1",name:"V1",kind:"video"}] : []}],instances,clips:[],cues};
         case 'transport': return audio
           ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
-          : {frame:0,state:'stopped',rate:'30',revision:0};
-        case 'cues': return {revision:envelopeCommits.length,cues,instances:structuredClone(instances),clips:[]};
+          : {frame:0,state:'stopped',rate:smpte ? '29.97' : '30',timecode:smpte ? '00:00:00;00' : '00:00:00:00',revision:0};
+        case 'cues': return {revision:envelopeCommits.length+smpteCommits.length,cues,instances:structuredClone(instances),clips:[]};
         case 'set_instance_field':
+          if (args.field === 'smpte_frame') {
+            smpteCommits.push(args.value);
+            cues[0].smpte_frame = args.value;
+          }
           if (args.field === 'envelope') {
             envelopeCommits.push(args.value);
             instances[0].envelope = args.value;
@@ -241,3 +247,32 @@ for (const [width,height] of [[900,560],[1280,720],[1440,850]]) {
       }
     },width,height));
 }
+
+
+test('F07 Inspector commits SMPTE using the core drop-frame vectors', () =>
+  withBrowser(async ({js,until,call}) => {
+    const block = await js(`(() => {
+      const canvas = document.querySelector('[data-testid=timeline-canvas]');
+      const rect = canvas.getBoundingClientRect();
+      const zoom = Number(document.querySelector('.tlhud').dataset.zoom);
+      return {x:rect.left+74+22*zoom,y:rect.top+40};
+    })()`);
+    await js(`document.querySelector('[data-testid=timeline-canvas]').dispatchEvent(new PointerEvent('pointerdown',
+      {bubbles:true,clientX:${block.x},clientY:${block.y},button:0,pointerId:1}))`);
+    const selector = '[data-testid=cue-smpte]';
+    await until(`!!document.querySelector('${selector}')`);
+    for (const [label,frame] of [['01:00:00;00',107892],['00:01:00;02',1800]]) {
+      const count = await js('window.smpteCommits.length');
+      await js(`document.querySelector('${selector}').focus()`);
+      await call('Input.insertText',{text:label});
+      await js(`document.querySelector('${selector}').blur()`);
+      await until(`window.smpteCommits.length===${count+1}`);
+      assert.equal(await js('window.smpteCommits.at(-1)'),frame);
+      await until(`document.querySelector('${selector}').value===${JSON.stringify(label)}`);
+    }
+    await js(`document.querySelector('${selector}').focus()`);
+    await call('Input.insertText',{text:'00:01:00;00'});
+    await js(`document.querySelector('${selector}').blur()`);
+    await until('!!document.querySelector("[data-testid=cue-err]")');
+    assert.deepEqual(await js('window.smpteCommits'),[107892,1800]);
+  },1280,720,`(${convertMock})(false,"smpte")`));

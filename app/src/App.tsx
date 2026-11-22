@@ -1004,6 +1004,7 @@ export default function App() {
             }}
             instance={inspected.kind === 'instance' ? inspected.instance : null}
             fps={fps}
+            dropFrame={snap.timecode?.includes(';')}
             mode={inspected.kind}
             multi={inspected.kind === 'multi' ? { ids: inspected.ids, color: inspected.color } : undefined}
             onMultiColor={(c) => {

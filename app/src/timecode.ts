@@ -34,6 +34,46 @@ export function isDropFrameRate(rate: string | number): boolean {
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
+function framesDroppedPerMinute(fps: number): number {
+  const nominal = nominalFps(fps);
+  if ((nominal !== 30 && nominal !== 60) || !isDropFrameRate(fps)) return 0;
+  return nominal === 60 ? 4 : 2;
+}
+
+/** Convert a full SMPTE label using the rules in showcore's time.rs. */
+export function parseSmpte(text: string, fps: number): number | null {
+  const parts = /^(\d{2}):(\d{2}):(\d{2})([:;])(\d{2})$/.exec(text.trim());
+  if (!parts) return null;
+  const hours = Number(parts[1]);
+  const minutes = Number(parts[2]);
+  const seconds = Number(parts[3]);
+  const frames = Number(parts[5]);
+  const nominal = nominalFps(fps);
+  if (minutes >= 60 || seconds >= 60 || frames >= nominal) return null;
+  const totalMinutes = hours * 60 + minutes;
+  const label = (totalMinutes * 60 + seconds) * nominal + frames;
+  if (parts[4] === ':') return label;
+
+  const dropped = framesDroppedPerMinute(fps);
+  if (!dropped || (minutes % 10 !== 0 && seconds === 0 && frames < dropped)) return null;
+  return label - dropped * (totalMinutes - Math.floor(totalMinutes / 10));
+}
+
+/** Render stored frames as drop-frame labels when the project clock uses them. */
+export function formatSmpte(frames: number, fps: number, dropFrame: boolean): string {
+  const dropped = dropFrame ? framesDroppedPerMinute(fps) : 0;
+  if (!dropped) return formatTimecode(frames, fps);
+  const nominal = nominalFps(fps);
+  const perMinute = nominal * 60 - dropped;
+  const perTenMinutes = nominal * 600 - dropped * 9;
+  const blocks = Math.floor(frames / perTenMinutes);
+  const remainder = frames % perTenMinutes;
+  const extra = Math.floor(Math.max(0, remainder - dropped) / perMinute);
+  const label = frames + dropped * (9 * blocks + extra);
+  const labelWithinDay = label % (nominal * 86400);
+  return formatTimecode(labelWithinDay, fps).replace(/:(\d{2})$/, ';$1');
+}
+
 /**
  * Format a frame number as a timecode label.
  *

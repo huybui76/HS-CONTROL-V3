@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   nominalFps, isDropFrameRate, formatTimecode, secondsToFrames, applyNudge,
-  nextCue, previousCue,
+  nextCue, previousCue, parseSmpte, formatSmpte,
 } from './timecode.ts';
 
 test('nominalFps rounds the 1001 family to whole frames', () => {
@@ -88,4 +88,23 @@ test('previousCue picks the latest cue strictly before the frame', () => {
   assert.equal(previousCue(cues, 20)?.id, 'a', 'strictly before, so not b');
   assert.equal(previousCue(cues, 21)?.id, 'b');
   assert.equal(previousCue(cues, 0), null);
+});
+
+test('SMPTE follows core drop-frame and non-drop labels', () => {
+  for (const [fps, label, frame] of [
+    [29.97, '00:01:00;02', 1800],
+    [29.97, '00:10:00;00', 17982],
+    [29.97, '01:00:00;00', 107892],
+    [59.94, '00:01:00;04', 3600],
+    [29.97, '01:00:00:00', 108000],
+    [25, '01:00:00:00', 90000],
+    [30, '01:00:00:00', 108000],
+  ] as const) {
+    assert.equal(parseSmpte(label, fps), frame);
+    assert.equal(formatSmpte(frame, fps, label.includes(';')), label);
+  }
+  for (const label of ['00:01:00;00', '00:01:00;01', '00:00:60;00', '00:00:00;30']) {
+    assert.equal(parseSmpte(label, 29.97), null);
+  }
+  assert.equal(parseSmpte('00:01:00;02', 30), null);
 });
