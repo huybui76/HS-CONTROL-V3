@@ -417,7 +417,17 @@ pub fn load_package(dir: &Path) -> Result<Loaded, ProjectError> {
     let text = std::fs::read_to_string(&path).map_err(|e| ProjectError::Malformed(format!("{path:?}: {e}")))?;
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| ProjectError::Malformed(e.to_string()))?;
-    migrate(value)
+    let loaded = migrate(value)?;
+    check_media_paths(dir, &loaded.project)?;
+    Ok(loaded)
+}
+
+fn check_media_paths(dir: &Path, project: &Project) -> Result<(), ProjectError> {
+    for media in &project.media {
+        crate::media::checked_package_media(dir, &media.relative_path)
+            .map_err(|error| ProjectError::Invalid(error.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Autosave mirror — separate from user saves so a crash never corrupts the document.
@@ -465,14 +475,14 @@ pub fn recover_autosave(dir: &Path) -> Result<Loaded, ProjectError> {
     let p = dir.join(AUTOSAVE_DIR).join("session.json");
     let text = std::fs::read_to_string(&p).map_err(|e| ProjectError::Malformed(e.to_string()))?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| ProjectError::Malformed(e.to_string()))?;
-    migrate(value)
+    let loaded = migrate(value)?;
+    check_media_paths(dir, &loaded.project)?;
+    Ok(loaded)
 }
 
 /// Resolve a media reference to an absolute path, preferring the package copy.
 pub fn resolve_media(dir: &Path, media: &crate::model::project::MediaRef) -> Option<PathBuf> {
-    let in_pkg = dir.join(&media.relative_path);
-    if in_pkg.exists() { return Some(in_pkg); }
-    media.original_path.as_ref().map(PathBuf::from).filter(|p| p.exists())
+    crate::media::resolve(dir, media)
 }
 
 #[cfg(test)]
@@ -486,6 +496,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn b17_manifest_cannot_reference_media_outside_the_package() {
+        let fixture = tmpdir("media-boundary");
+        let package = fixture.join("project.showproj");
+        std::fs::create_dir_all(package.join("media")).unwrap();
+        let outside = fixture.join("fixture.wav");
+        std::fs::write(&outside, b"synthetic fixture").unwrap();
+        let mut paths = vec!["media/../../fixture.wav".to_string(), outside.display().to_string()];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, package.join("media/alias.wav")).unwrap();
+            paths.push("media/alias.wav".into());
+        }
+        let mut results = Vec::new();
+        for relative_path in paths {
+            let mut project = Project::new("Fixture");
+            project.media.push(crate::model::MediaRef {
+                id: "sample".into(), name: "Sample".into(), relative_path: relative_path.clone(),
+                original_path: None, sha256: None, duration_secs: 1.0, sample_rate: 48_000,
+            });
+            std::fs::write(package.join(MANIFEST), to_json(&project).unwrap()).unwrap();
+            results.push((relative_path, load_package(&package).is_err()));
+        }
+        std::fs::remove_dir_all(fixture).unwrap();
+        assert!(results.iter().all(|(_, rejected)| *rejected), "{results:?}");
     }
 
     #[test]

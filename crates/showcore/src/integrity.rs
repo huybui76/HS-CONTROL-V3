@@ -109,8 +109,7 @@ pub fn verify_media(root: &Path, project: &crate::model::project::Project) -> Ve
 
     for m in &project.media {
         let Some(expected) = &m.sha256 else { continue };
-        let path = root.join(&m.relative_path);
-        match file_sha256(&path) {
+        match crate::media::resolve(root, m).and_then(|path| file_sha256(&path)) {
             None => out.push(IntegrityIssue::MediaMissing {
                 media: m.id.clone(),
                 path: m.relative_path.clone(),

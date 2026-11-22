@@ -1336,6 +1336,11 @@ impl Project {
                 "active folder {:?} does not exist", self.active_folder_id
             )));
         }
+        for media in &self.media {
+            if !crate::media::valid_package_media_path(&media.relative_path) {
+                return Err(ProjectError::Invalid(format!("unsafe media path: {:?}", media.relative_path)));
+            }
+        }
         for f in &self.folders {
             for c in &f.children {
                 if !self.cues.contains_key(c) {

@@ -3134,9 +3134,11 @@ struct MediaDto {
 
 #[tauri::command]
 fn library(st: State<AppState>) -> Vec<MediaDto> {
-    let g = st.lock();
-    let pkg = g.package.clone();
-    g.project.media.iter().map(|m| MediaDto {
+    let (pkg, media) = {
+        let g = st.lock();
+        (g.package.clone(), g.project.media.clone())
+    };
+    media.iter().map(|m| MediaDto {
         id: m.id.clone(),
         name: m.name.clone(),
         duration_secs: m.duration_secs,
@@ -3275,13 +3277,17 @@ fn waveform(st: State<AppState>, media_id: String, px: usize) -> Vec<[f32; 2]> {
 /// Place a media clip on the timeline at a frame, and cue the mixer to play it.
 #[tauri::command]
 fn place_audio(st: State<AppState>, media_id: String, track: String, start_frame: u64) -> Result<String, String> {
-    let mut g = st.lock();
-    let media = g.project.media.iter().find(|m| m.id == media_id).cloned()
-        .ok_or_else(|| format!("no media {media_id}"))?;
-    let pkg = g.package.clone().ok_or("no package")?;
+    let (media, pkg, revision) = {
+        let g = st.lock();
+        let media = g.project.media.iter().find(|m| m.id == media_id).cloned()
+            .ok_or_else(|| format!("no media {media_id}"))?;
+        (media, g.package.clone().ok_or("no package")?, g.revision.to_string())
+    };
     if showcore::media::resolve(&pkg, &media).is_none() {
         return Err("media file missing".into());
     }
+    let mut g = st.lock();
+    require_project_revision(&g, Some(&revision))?;
     let fps = g.project.rate.as_f64();
     if !g.project.lane_accepts(&track) {
         return Err("lane is locked or missing".into());

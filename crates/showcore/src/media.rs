@@ -3,7 +3,7 @@
 //!
 //! Layout decisions (from Phase 2 measurement):
 //!   * media bytes are copied into `<package>/media/<sha256>.<ext>` and the
-//!     document stores a **relative** path — absolute paths are a fallback only;
+//!     document stores a relative path; the import source is provenance only;
 //!   * the waveform pyramid is cached in `<package>/cache/peaks/<sha256>.json`
 //!     and is always regenerable, so it is never part of the canonical document;
 //!   * identical content is imported once (content addressing).
@@ -176,15 +176,40 @@ pub fn load_pyramid(package: &Path, sha: &str) -> Option<PeakPyramid> {
     serde_json::from_str(&text).ok()
 }
 
-/// Resolve a media entry to a real file, preferring the package copy.
+/// Serialized package paths use slash separators on every platform.
+pub(crate) fn valid_package_media_path(path: &str) -> bool {
+    let Some(relative) = path.strip_prefix("media/") else { return false };
+    relative.split('/').all(|part| {
+        !matches!(part, "" | "." | "..") && !part.contains(['\\', ':', '\0'])
+    })
+}
+
+/// Missing media can be relinked. A path that resolves outside the media tree
+/// cannot be used, even if it was supplied in a manifest rather than by import.
+pub(crate) fn checked_package_media(package: &Path, path: &str) -> std::io::Result<Option<PathBuf>> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::new(ErrorKind::InvalidData, format!("unsafe media path: {path:?}"));
+    if !valid_package_media_path(path) { return Err(invalid()); }
+    let root = media_dir(package);
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if !meta.is_dir() || meta.is_symlink() => return Err(invalid()),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let root = root.canonicalize()?;
+    match package.join(path).canonicalize() {
+        Ok(file) if file.starts_with(&root) && file.is_file() => Ok(Some(file)),
+        Ok(_) => Err(invalid()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Relink copies an explicitly picked file into the package. A saved
+/// original_path is provenance and never grants access to an external source.
 pub fn resolve(package: &Path, media: &MediaRef) -> Option<PathBuf> {
-    let in_pkg = package.join(&media.relative_path);
-    if in_pkg.exists() { return Some(in_pkg); }
-    media
-        .original_path
-        .as_ref()
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
+    checked_package_media(package, &media.relative_path).ok().flatten()
 }
 
 #[cfg(test)]
@@ -270,7 +295,7 @@ mod tests {
         std::fs::write(&f, b"abc").unwrap();
         let r = import_file(&pkg, &f, fake_analyze).unwrap();
         let got = resolve(&pkg, &r.media).expect("resolve");
-        assert!(got.starts_with(&pkg), "must resolve to the package copy");
+        assert!(got.starts_with(pkg.canonicalize().unwrap()), "must resolve to the package copy");
         std::fs::remove_dir_all(&pkg).ok();
         std::fs::remove_dir_all(&src).ok();
     }
@@ -327,14 +352,13 @@ mod missing_tests {
     }
 
     #[test]
-    fn the_original_path_is_only_a_fallback() {
+    fn b17_import_provenance_does_not_grant_external_access() {
         let d = pkg("fallback");
         let elsewhere = d.join("elsewhere.mp3");
         std::fs::write(&elsewhere, b"x").unwrap();
         let mut m = reference("media/em.mp3");
         m.original_path = Some(elsewhere.display().to_string());
-        assert!(!is_missing(&d, &m),
-                "an original path that still resolves counts as present");
+        assert!(is_missing(&d, &m));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
