@@ -3460,10 +3460,13 @@ dependencies = [
  "midir",
  "quick-xml",
  "rosc",
+ "rustix",
  "serde",
  "serde_json",
  "symphonia",
+ "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

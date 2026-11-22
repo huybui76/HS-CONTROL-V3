@@ -402,14 +402,125 @@ pub fn save_package(dir: &Path, project: &Project) -> Result<PathBuf, ProjectErr
     std::fs::create_dir_all(dir.join("media")).map_err(|e| ProjectError::Malformed(e.to_string()))?;
     let json = to_json(project)?;
     let final_path = dir.join(MANIFEST);
-    let tmp_path = dir.join(format!(".{MANIFEST}.tmp{}", std::process::id()));
-    std::fs::write(&tmp_path, json.as_bytes()).map_err(|e| ProjectError::Malformed(e.to_string()))?;
-    // fsync the file, then atomically replace.
-    if let Ok(f) = std::fs::File::open(&tmp_path) {
-        let _ = f.sync_all();
-    }
-    std::fs::rename(&tmp_path, &final_path).map_err(|e| ProjectError::Malformed(e.to_string()))?;
+    write_atomic(&final_path, json.as_bytes()).map_err(io_error)?;
     Ok(final_path)
+}
+
+fn io_error(error: std::io::Error) -> ProjectError {
+    ProjectError::Malformed(error.to_string())
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub fn save_snapshot(source: Option<&Path>, destination: &Path, project: &Project) -> Result<(), ProjectError> {
+    if source.is_some_and(|path| {
+        path == destination || path.canonicalize().ok().zip(destination.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+    }) {
+        return save_package(destination, project).map(|_| ());
+    }
+    save_snapshot_staged(source, destination, project, |src, dst| {
+        std::fs::copy(src, dst)?;
+        std::fs::File::open(dst)?.sync_all()
+    })
+}
+
+fn save_snapshot_staged(
+    source: Option<&Path>, destination: &Path, project: &Project,
+    mut copy: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), ProjectError> {
+    project.validate()?;
+    let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(io_error)?;
+    let mut files = BTreeMap::new();
+    for media in &project.media {
+        let path = source.and_then(|root| crate::media::resolve(root, media))
+            .ok_or_else(|| ProjectError::Invalid(format!("media chưa có trong package: {}", media.name)))?;
+        files.insert(PathBuf::from(&media.relative_path), path);
+        if let (Some(source), Some(sha)) = (source, media.sha256.as_deref()) {
+            if sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                let relative = PathBuf::from(format!("cache/peaks/{sha}.json"));
+                let cache = source.join(&relative);
+                if let (Ok(root), Ok(cache)) = (source.canonicalize(), cache.canonicalize()) {
+                    if cache.starts_with(root.join("cache/peaks")) && cache.is_file() {
+                        files.insert(relative, cache);
+                    }
+                }
+            }
+        }
+    }
+    let mut required = to_json(project)?.len() as u64;
+    for file in files.values() {
+        required = required.saturating_add(std::fs::metadata(file).map_err(io_error)?.len());
+    }
+    let available = available_space(parent).map_err(io_error)?;
+    if available < required {
+        return Err(ProjectError::Invalid(format!(
+            "Không đủ dung lượng trống (cần {required} byte, còn {available} byte)"
+        )));
+    }
+    let staging = tempfile::Builder::new().prefix(".showproj-staging-").tempdir_in(parent)
+        .map_err(io_error)?;
+    for (relative, input) in files {
+        let target = staging.path().join(relative);
+        let directory = target.parent().ok_or_else(|| ProjectError::Invalid("invalid media destination".into()))?;
+        std::fs::create_dir_all(directory).map_err(io_error)?;
+        copy(&input, &target).map_err(io_error)?;
+    }
+    save_package(staging.path(), project)?;
+    let verified = load_package(staging.path())?;
+    for media in &verified.project.media {
+        if crate::media::resolve(staging.path(), media).is_none() {
+            return Err(ProjectError::Invalid(format!("media chưa được sao chép: {}", media.name)));
+        }
+    }
+    publish_package(staging.path(), destination).map_err(io_error)?;
+    let _ = staging.keep();
+    Ok(())
+}
+
+#[cfg(unix)]
+fn available_space(path: &Path) -> std::io::Result<u64> {
+    let stats = rustix::fs::statvfs(path)?;
+    Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+}
+
+#[cfg(windows)]
+fn available_space(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut bytes = 0;
+    // The terminated path and output cell stay valid throughout the call.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            path.as_ptr(), &mut bytes, std::ptr::null_mut(), std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(bytes) }
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn publish_package(staging: &Path, destination: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, staging, CWD, destination, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn publish_package(staging: &Path, destination: &Path) -> std::io::Result<()> {
+    if destination.symlink_metadata().is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(staging, destination)
 }
 
 pub fn load_package(dir: &Path) -> Result<Loaded, ProjectError> {
@@ -523,6 +634,90 @@ mod tests {
         }
         std::fs::remove_dir_all(fixture).unwrap();
         assert!(results.iter().all(|(_, rejected)| *rejected), "{results:?}");
+    }
+
+    #[test]
+    fn b08_save_as_survives_removing_the_original_and_source_package() {
+        let root = tmpdir("save-as-media");
+        let source = root.join("old.showproj");
+        let destination = root.join("new.showproj");
+        let wav = root.join("fixture.wav");
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend(40u32.to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(1500i16.to_le_bytes());
+        bytes.extend((-1500i16).to_le_bytes());
+        std::fs::write(&wav, &bytes).unwrap();
+
+        let imported = crate::media::import_file(&source, &wav, |_| {
+            let pyramid = crate::audio::peak::PeakPyramid::build(&[0.4, -0.4], 48_000, 16);
+            Ok((pyramid, 48_000, 1, 2.0 / 48_000.0))
+        }).unwrap();
+        let mut project = Project::new("Save As");
+        project.media.push(imported.media);
+        save_package(&source, &project).unwrap();
+        save_snapshot(Some(&source), &destination, &project).unwrap();
+        std::fs::remove_file(wav).unwrap();
+        std::fs::remove_dir_all(source).unwrap();
+        let copy = load_package(&destination).unwrap().project;
+        let media = &copy.media[0];
+        let resolved = resolve_media(&destination, media);
+        let rendered = crate::media::load_pyramid(&destination, &media.id);
+        let copied_bytes = resolved.map(|path| std::fs::read(path).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(copied_bytes, Some(bytes));
+        assert!(rendered.is_some_and(|p| !p.query(0, p.total_frames(), 16).is_empty()));
+    }
+
+    #[test]
+    fn b08_bad_media_does_not_publish_or_modify_the_existing_package() {
+        let root = tmpdir("save-as-failure");
+        let source = root.join("old.showproj");
+        let destination = root.join("new.showproj");
+        let mut project = Project::new("Source project");
+        project.media.push(crate::model::MediaRef {
+            id: "missing".into(), name: "Missing".into(), relative_path: "media/missing.wav".into(),
+            original_path: None, sha256: None, duration_secs: 1.0, sample_rate: 48_000,
+        });
+        save_package(&source, &project).unwrap();
+        let result = save_snapshot(Some(&source), &destination, &project);
+        let names = std::fs::read_dir(&root).unwrap().count();
+        assert_eq!(load_package(&source).unwrap().project, project);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_err());
+        assert_eq!(names, 1);
+    }
+
+    #[test]
+    fn b08_copy_failure_after_writing_to_staging_cleans_it_up() {
+        let root = tmpdir("save-as-stage");
+        let source = root.join("old.showproj");
+        let destination = root.join("new.showproj");
+        std::fs::create_dir_all(source.join("media")).unwrap();
+        std::fs::write(source.join("media/fixture.wav"), b"fixture").unwrap();
+        let mut project = Project::new("Source project");
+        project.media.push(crate::model::MediaRef {
+            id: "sample".into(), name: "Sample".into(), relative_path: "media/fixture.wav".into(),
+            original_path: None, sha256: None, duration_secs: 1.0, sample_rate: 48_000,
+        });
+        save_package(&source, &project).unwrap();
+        let result = save_snapshot_staged(Some(&source), &destination, &project, |_, dst| {
+            std::fs::write(dst, b"partial")?;
+            Err(std::io::Error::other("injected copy failure"))
+        });
+        assert!(result.unwrap_err().to_string().contains("injected copy failure"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(std::fs::read(source.join("media/fixture.wav")).unwrap(), b"fixture");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

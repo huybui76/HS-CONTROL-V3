@@ -8,7 +8,7 @@
 //!     and is always regenerable, so it is never part of the canonical document;
 //!   * identical content is imported once (content addressing).
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::audio::peak::PeakPyramid;
@@ -120,13 +120,25 @@ where
         err: e.to_string(),
     })?;
 
-    let deduplicated = dest.exists();
+    let relative_path = format!("media/{file_name}");
+    let io_error = |error: std::io::Error| MediaError::Io {
+        path: dest.display().to_string(),
+        err: error.to_string(),
+    };
+    let mut deduplicated = checked_package_media(package, &relative_path).map_err(io_error)?.is_some();
     if !deduplicated {
-        std::fs::write(&dest, &bytes).map_err(|e| MediaError::Io {
-            path: dest.display().to_string(),
-            err: e.to_string(),
-        })?;
+        let mut temp = tempfile::NamedTempFile::new_in(media_dir(package)).map_err(io_error)?;
+        temp.write_all(&bytes).and_then(|()| temp.as_file().sync_all()).map_err(io_error)?;
+        match temp.persist_noclobber(&dest) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                deduplicated = true;
+            }
+            Err(error) => return Err(io_error(error.error)),
+        }
     }
+    let dest = checked_package_media(package, &relative_path).map_err(io_error)?
+        .ok_or_else(|| MediaError::NotFound(relative_path.clone()))?;
 
     // Waveform cache (regenerable; never canonical)
     std::fs::create_dir_all(peaks_dir(package)).ok();
@@ -159,7 +171,7 @@ where
         media: MediaRef {
             id: sha.clone(),
             name,
-            relative_path: format!("media/{file_name}"),
+            relative_path,
             original_path: Some(source.display().to_string()),
             sha256: Some(sha),
             duration_secs: duration,

@@ -91,6 +91,7 @@ impl Sink for PendingOsc {
 
 pub struct AppState {
     audio_lifecycle: Mutex<()>,
+    save_operation: Mutex<()>,
     pub inner: Arc<Mutex<Inner>>,
     pub sink_log: Arc<Mutex<Vec<(f64, String)>>>,
     t0: std::time::Instant,
@@ -2283,15 +2284,32 @@ fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::V
 }
 
 #[tauri::command]
-fn save_project(st: State<AppState>, path: String, autosave: State<autosave::AutosaveWorker>) -> Result<(), String> {
+async fn save_project(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_project_at(&app.state::<AppState>(), std::path::PathBuf::from(path),
+            &app.state::<autosave::AutosaveWorker>())
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn save_project_at(
+    st: &AppState, path: std::path::PathBuf, autosave: &autosave::AutosaveWorker,
+) -> Result<(), String> {
+    let _save = st.save_operation.lock().map_err(|error| error.to_string())?;
+    let (source, mut project, revision) = {
+        let g = st.lock();
+        (g.package.clone(), g.project.clone(), g.revision)
+    };
+    project.name = project_name_for(&path);
+    showcore::persist::save_snapshot(source.as_deref(), &path, &project).map_err(|e| e.to_string())?;
     let snapshot = {
         let mut g = st.lock();
-        // The filename is also the document name.
-        let path = std::path::PathBuf::from(path);
-        g.project.name = project_name_for(&path);
-        showcore::save_package(&path, &g.project).map_err(|e| e.to_string())?;
+        if g.revision != revision || g.package != source {
+            return Err("Đã lưu bản chụp ra đĩa. Project hiện tại đã thay đổi và chưa chuyển sang bản lưu.".into());
+        }
+        g.project.name = project.name;
         g.dirty = false;
         g.package = Some(path.clone());
+        g.revision = g.revision.wrapping_add(1);
         autosave.snapshot(path, &g.project)
     };
     let _ = autosave.write_and_wait(snapshot);
@@ -4343,6 +4361,7 @@ pub fn run() {
 
     let st = AppState {
         audio_lifecycle: Mutex::new(()),
+        save_operation: Mutex::new(()),
         inner,
         sink_log,
         t0: std::time::Instant::now(),
