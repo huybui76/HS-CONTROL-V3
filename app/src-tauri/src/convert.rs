@@ -17,7 +17,7 @@
 //! * A source file is never overwritten or deleted. If the destination resolves to
 //!   the source path, the conflict policy is forced to "rename".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -501,69 +501,106 @@ pub fn numbered_name(file_name: &str, ext: &str, n: u32) -> String {
     format!("{base} ({n}).{ext}")
 }
 
-/// Where one file will be written.
-///
-/// Returns `None` when the policy is "skip" and the destination already exists.
-/// The result is always a **different** path from the source: writing to the file
-/// being read would truncate it before FFmpeg opened it.
-pub fn plan_destination(
-    out_dir: &Path,
-    src: &Path,
-    relative_path: &str,
-    keep_structure: bool,
-    ext: &str,
-    on_conflict: Conflict,
-) -> Option<PathBuf> {
-    let mut dir = out_dir.to_path_buf();
-    if keep_structure {
-        if let Some(parent) = Path::new(relative_path).parent() {
-            if !parent.as_os_str().is_empty() {
-                dir.push(parent);
-            }
-        }
-    }
-    let file_name = Path::new(relative_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .or_else(|| src.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "audio".to_string());
+struct Destination {
+    path: PathBuf,
+    overwrite: bool,
+}
 
-    let candidate = dir.join(with_ext(&file_name, ext));
-    let src_canon = std::fs::canonicalize(src).ok();
-    let same_as_source = |p: &Path| {
-        if p == src { return true; }
-        match (std::fs::canonicalize(p).ok(), src_canon.as_ref()) {
-            (Some(a), Some(b)) => a == *b,
-            _ => false,
-        }
-    };
-    // Colliding with the source always means "pick another name", whatever the
-    // operator asked for: the only other option is destroying the input.
-    if same_as_source(&candidate) {
-        for n in 1..10_000 {
-            let next = dir.join(numbered_name(&file_name, ext, n));
-            if !next.exists() && !same_as_source(&next) {
-                return Some(next);
+fn destination_key(path: &Path) -> String {
+    // Use the physical parent while preserving the final directory entry.
+    // Fold names conservatively so a case-insensitive volume never gives two
+    // workers the same destination, even before either file exists.
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let canonical = parent.ancestors().find_map(|ancestor| {
+        let suffix = parent.strip_prefix(ancestor).ok()?;
+        let ancestor = if ancestor.as_os_str().is_empty() { Path::new(".") } else { ancestor };
+        Some(ancestor.canonicalize().ok()?.join(suffix))
+    }).unwrap_or_else(|| parent.to_owned());
+    let path = path.file_name().map_or(canonical.clone(), |name| canonical.join(name));
+    path.to_string_lossy().to_lowercase()
+}
+
+#[derive(Default)]
+struct BatchInputs {
+    paths: HashSet<String>,
+    #[cfg(unix)]
+    files: HashSet<(u64, u64)>,
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path.metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+impl BatchInputs {
+    fn new(inputs: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut protected = Self::default();
+        for input in inputs {
+            protected.paths.insert(destination_key(&input));
+            if let Ok(canonical) = input.canonicalize() {
+                protected.paths.insert(destination_key(&canonical));
+            }
+            #[cfg(unix)]
+            if let Some(file) = file_identity(&input) {
+                protected.files.insert(file);
             }
         }
-        return None;
+        protected
     }
-    if candidate.exists() {
-        match on_conflict {
-            Conflict::Skip => return None,
-            Conflict::Overwrite => return Some(candidate),
-            Conflict::Rename => {
-                for n in 1..10_000 {
-                    let next = dir.join(numbered_name(&file_name, ext, n));
-                    if !next.exists() && !same_as_source(&next) {
-                        return Some(next);
-                    }
-                }
-                return None;
-            }
+
+    fn contains(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        if file_identity(path).is_some_and(|file| self.files.contains(&file)) {
+            return true;
         }
+        self.paths.contains(&destination_key(path))
+            || path.canonicalize().ok().is_some_and(|real| self.paths.contains(&destination_key(&real)))
     }
-    Some(candidate)
+}
+
+fn reserve_destination(
+    run: &Run, out: &Path, source: &Path, relative: &str,
+    keep_structure: bool, ext: &str, conflict: Conflict,
+) -> Option<Destination> {
+    let mut dir = out.to_owned();
+    let relative = Path::new(relative);
+    if keep_structure && relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+        if let Some(parent) = relative.parent() { dir.push(parent); }
+    }
+    let file = relative.file_name().or_else(|| source.file_name())
+        .map(|name| name.to_string_lossy()).unwrap_or("audio".into());
+    let base = dir.join(with_ext(&file, ext));
+    let force_rename = run.inputs.contains(&base);
+    for n in 0..10_000 {
+        let path = if n == 0 { base.clone() } else { dir.join(numbered_name(&file, ext, n)) };
+        if run.inputs.contains(&path) { continue; }
+        let overwrite = n == 0 && conflict == Conflict::Overwrite;
+        let occupied = match path.symlink_metadata() {
+            Ok(_) => true,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        if !overwrite && occupied {
+            if conflict == Conflict::Skip && !force_rename { return None; }
+            continue;
+        }
+        let key = destination_key(&path);
+        if run.destinations.lock().ok()?.insert(key) {
+            return Some(Destination { path, overwrite });
+        }
+        if conflict == Conflict::Skip && !force_rename { return None; }
+    }
+    None
+}
+
+#[cfg(test)]
+fn plan_destination(
+    out: &Path, source: &Path, relative: &str, keep_structure: bool, ext: &str, conflict: Conflict,
+) -> Option<PathBuf> {
+    let run = Run::with_inputs(1, [source.to_owned()]);
+    reserve_destination(&run, out, source, relative, keep_structure, ext, conflict)
+        .map(|destination| destination.path)
 }
 
 // ---- FFmpeg argument mapping ----------------------------------------------
@@ -752,6 +789,8 @@ pub struct Run {
     pub cancelled: AtomicBool,
     pub total: AtomicU64,
     pub done: AtomicU64,
+    inputs: BatchInputs,
+    destinations: Mutex<HashSet<String>>,
     /// ffmpeg child per running file id, so Cancel can kill them.
     pub children: Mutex<HashMap<String, u32>>,
     /// Temp file per running file id. On app exit the workers are killed, so
@@ -760,12 +799,19 @@ pub struct Run {
 }
 
 impl Run {
+    #[cfg(test)]
     fn new(total: usize) -> Self {
+        Self::with_inputs(total, [])
+    }
+
+    fn with_inputs(total: usize, inputs: impl IntoIterator<Item = PathBuf>) -> Self {
         Run {
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             total: AtomicU64::new(total as u64),
             done: AtomicU64::new(0),
+            inputs: BatchInputs::new(inputs),
+            destinations: Mutex::new(HashSet::new()),
             children: Mutex::new(HashMap::new()),
             parts: Mutex::new(HashMap::new()),
         }
@@ -812,21 +858,32 @@ fn lower_priority(cmd: &mut Command) {
     cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
 }
 
+fn publish_part(run: &Run, part: tempfile::TempPath, destination: &Destination) -> Result<(), String> {
+    let path = &destination.path;
+    std::fs::File::open(&part).and_then(|file| file.sync_all())
+        .map_err(|error| format!("không ghi được {}: {error}", path.display()))?;
+    if run.inputs.contains(path) {
+        return Err(format!("đích trùng file nguồn của batch: {}", path.display()));
+    }
+    let result = if destination.overwrite { part.persist(path) } else { part.persist_noclobber(path) };
+    result.map_err(|error| format!("không đổi tên được {}: {}", path.display(), error.error))
+}
+
 /// Transcode one file, reporting progress to `on_progress`.
 ///
 /// Returns Ok(()) only after the temp file was renamed into place. Every failure
 /// path removes the temp file, so a cancelled run leaves no `.part` behind.
 #[allow(clippy::too_many_arguments)]
-pub fn run_one(
+fn run_one(
     run: &Arc<Run>,
     ffmpeg: &Path,
     src: &Path,
-    destination: &Path,
+    destination: &Destination,
     args: &[String],
     duration_secs: f64,
     mut on_progress: impl FnMut(f64),
 ) -> Result<(), String> {
-    let part = create_part(destination)?;
+    let part = create_part(&destination.path)?;
     let mut args = args.to_vec();
     let output = args.last_mut().ok_or("thiếu tham số đích FFmpeg")?;
     *output = part.display().to_string();
@@ -878,11 +935,7 @@ pub fn run_one(
         let msg = last_lines(&tail, 4);
         return Err(if msg.trim().is_empty() { "FFmpeg lỗi".to_string() } else { msg });
     }
-    std::fs::File::open(&part).and_then(|file| file.sync_all())
-        .map_err(|e| format!("không ghi được {}: {e}", destination.display()))?;
-    part.persist(destination)
-        .map_err(|e| format!("không đổi tên được {}: {}", destination.display(), e.error))?;
-    Ok(())
+    publish_part(run, part, destination)
 }
 
 /// Kill a running child by pid.
@@ -1074,7 +1127,7 @@ pub fn start_cmd(
     // One run at a time, so a single tally cell is honest.
     begin_run_tally();
     let total = jobs.len();
-    let run = Arc::new(Run::new(total));
+    let run = Arc::new(Run::with_inputs(total, jobs.iter().map(|job| PathBuf::from(&job.path))));
     {
         let mut g = st.0.lock().unwrap();
         g.run = Some(run.clone());
@@ -1202,15 +1255,16 @@ fn process_one(
         return;
     }
     let src = PathBuf::from(&job.path);
-    let plan = plan_destination(
-        out_dir, &src, &job.relative_path, opts.keep_structure,
+    let plan = reserve_destination(
+        run, out_dir, &src, &job.relative_path, opts.keep_structure,
         opts.format.ext(), opts.on_conflict);
-    let Some(dest) = plan else {
+    let Some(destination) = plan else {
         emit(app, &job.id, FileStatus::Skipped, 0.0, run, Some("đã tồn tại".into()));
         bump(2);
         run.done.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    let dest = &destination.path;
     if let Some(parent) = dest.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             emit(app, &job.id, FileStatus::Error, 0.0, run, Some(e.to_string()));
@@ -1220,7 +1274,7 @@ fn process_one(
         }
     }
     let args = build_args(
-        &src, &dest, opts.format, &opts.quality, job.bit_depth,
+        &src, dest, opts.format, &opts.quality, job.bit_depth,
         job.sample_rate, job.channels, opts.keep_metadata, ffmpeg);
     emit(app, &job.id, FileStatus::Running, 0.0, run, None);
     // Throttle progress events to ~8/s per file. A 500-file run must not flood the
@@ -1230,7 +1284,7 @@ fn process_one(
     let app2 = app.clone();
     let id2 = job.id.clone();
     let run2 = run.clone();
-    let result = run_one(run, ffmpeg, &src, &dest, &args, job.duration_sec, |pct| {
+    let result = run_one(run, ffmpeg, &src, &destination, &args, job.duration_sec, |pct| {
         let now = std::time::Instant::now();
         if (pct - last_pct).abs() >= 1.0 || now.duration_since(last_emit).as_millis() >= 125 {
             last_pct = pct;
@@ -1321,14 +1375,15 @@ mod tests {
 
     #[test]
     fn keep_structure_recreates_the_folder_tree() {
-        let out = Path::new("/out");
-        let src = Path::new("/in/album/track.mp3");
-        let p = plan_destination(out, src, "album/track.mp3", true, "wav", Conflict::Rename)
+        let fixture = tempfile::tempdir().unwrap();
+        let out = fixture.path().join("out");
+        let src = fixture.path().join("in/album/track.mp3");
+        let p = plan_destination(&out, &src, "album/track.mp3", true, "wav", Conflict::Rename)
             .unwrap();
-        assert_eq!(p, Path::new("/out/album/track.wav"));
-        let flat = plan_destination(out, src, "album/track.mp3", false, "wav", Conflict::Rename)
+        assert_eq!(p, out.join("album/track.wav"));
+        let flat = plan_destination(&out, &src, "album/track.mp3", false, "wav", Conflict::Rename)
             .unwrap();
-        assert_eq!(flat, Path::new("/out/track.wav"));
+        assert_eq!(flat, out.join("track.wav"));
     }
 
     #[test]
@@ -1486,11 +1541,12 @@ mod tests {
 
     #[test]
     fn a_vietnamese_path_survives_planning_unchanged() {
-        let out = Path::new("/out");
-        let src = Path::new("/in/Ngày Rời Chuyến Bay.mp3");
-        let p = plan_destination(out, src, "Ngày Rời Chuyến Bay.mp3", true, "flac",
+        let fixture = tempfile::tempdir().unwrap();
+        let out = fixture.path().join("out");
+        let src = fixture.path().join("in/Ngày Rời Chuyến Bay.mp3");
+        let p = plan_destination(&out, &src, "Ngày Rời Chuyến Bay.mp3", true, "flac",
                                  Conflict::Rename).unwrap();
-        assert_eq!(p, Path::new("/out/Ngày Rời Chuyến Bay.flac"));
+        assert_eq!(p, out.join("Ngày Rời Chuyến Bay.flac"));
     }
 
     #[test]
@@ -1533,6 +1589,101 @@ Encoders:
         assert_eq!(f.channels, 0);
     }
 
+    #[test]
+    fn b09_parallel_jobs_reserve_distinct_outputs_under_all_conflict_policies() {
+        let fixture = tempfile::tempdir().unwrap();
+        let sources = ["a", "b"].map(|dir| {
+            let directory = fixture.path().join(dir);
+            std::fs::create_dir(&directory).unwrap();
+            let path = directory.join("Track.mp3");
+            std::fs::write(&path, b"fixture").unwrap();
+            path
+        });
+        let mut counts = Vec::new();
+        for (index, conflict) in [Conflict::Rename, Conflict::Skip, Conflict::Overwrite].into_iter().enumerate() {
+            let out = fixture.path().join(index.to_string());
+            std::fs::create_dir(&out).unwrap();
+            let run = Run::with_inputs(2, sources.clone());
+            let barrier = std::sync::Barrier::new(2);
+            let paths = std::thread::scope(|scope| {
+                let jobs = sources.iter().map(|source| {
+                    let (out, run, barrier) = (&out, &run, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        reserve_destination(run, out, source, "Track.mp3", false, "wav", conflict)
+                            .map(|plan| plan.path)
+                    })
+                }).collect::<Vec<_>>();
+                jobs.into_iter().filter_map(|job| job.join().unwrap()).collect::<Vec<_>>()
+            });
+            let distinct = paths.iter().collect::<std::collections::HashSet<_>>().len();
+            counts.push((paths.len(), distinct));
+        }
+        assert_eq!(counts, [(2, 2), (1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn b09_overwrite_cannot_replace_another_batch_input() {
+        let fixture = tempfile::tempdir().unwrap();
+        let out = fixture.path();
+        let source = out.join("Track.mp3");
+        let protected = out.join("Track.wav");
+        std::fs::write(&source, b"mp3 input").unwrap();
+        std::fs::write(&protected, b"wav input").unwrap();
+        let before = showcore::integrity::file_sha256(&protected).unwrap();
+        let run = Run::with_inputs(2, [source.clone(), protected.clone()]);
+        let plan = reserve_destination(&run, out, &source, "Track.mp3", false, "wav", Conflict::Overwrite).unwrap();
+        std::fs::write(plan.path, b"converted fixture").unwrap();
+        assert_eq!(showcore::integrity::file_sha256(&protected).as_deref(), Some(before.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b09_in_flight_key_survives_creation_below_a_directory_alias() {
+        let fixture = tempfile::tempdir().unwrap();
+        let real = fixture.path().join("real");
+        let alias = fixture.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let candidate = alias.join("album/track.wav");
+        let before = destination_key(&candidate);
+        std::fs::create_dir(real.join("album")).unwrap();
+        assert_eq!(before, destination_key(&candidate));
+    }
+
+    #[test]
+    fn b09_no_clobber_preserves_a_destination_created_during_encode() {
+        let fixture = tempfile::tempdir().unwrap();
+        let run = Run::new(1);
+        let path = fixture.path().join("track.wav");
+        let part = create_part(&path).unwrap();
+        let temporary = part.to_path_buf();
+        std::fs::write(&part, b"converted").unwrap();
+        std::fs::write(&path, b"late writer").unwrap();
+        assert!(publish_part(&run, part, &Destination { path: path.clone(), overwrite: false }).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"late writer");
+        assert!(!temporary.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b09_overwrite_protects_case_variants_and_symlink_aliases() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let input = root.join("Track.wav");
+        let source = root.join("track.mp3");
+        std::fs::write(&input, b"original").unwrap();
+        std::fs::write(&source, b"fixture").unwrap();
+        let alias = root.join("alias.wav");
+        std::os::unix::fs::symlink(&input, &alias).unwrap();
+        let run = Run::with_inputs(2, [source.clone(), input]);
+        for relative in ["track.mp3", "alias.mp3"] {
+            let planned = reserve_destination(&run, root, &source, relative, false, "wav", Conflict::Overwrite).unwrap();
+            assert!(!planned.overwrite);
+            assert!(planned.path.file_name().unwrap().to_string_lossy().contains(" (1)"));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn b10_convert_preserves_preexisting_probe_and_part_files() {
@@ -1551,7 +1702,7 @@ Encoders:
         let dest = root.join("track.wav");
         std::fs::write(&src, b"source fixture").unwrap();
         check_writable(root).unwrap();
-        run_one(&Arc::new(Run::new(1)), &ffmpeg, &src, &dest,
+        run_one(&Arc::new(Run::new(1)), &ffmpeg, &src, &Destination { path: dest.clone(), overwrite: true },
             &[dest.to_string_lossy().into_owned()], 1.0, |_| {}).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"converted");
         assert_eq!(std::fs::read(probe).unwrap(), b"probe sentinel");
