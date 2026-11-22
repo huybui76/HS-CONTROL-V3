@@ -134,13 +134,14 @@ pub fn resize_press_blocks(
 
 /// Apply one gesture. Returns the id of the block it touched, when it touched one.
 pub fn apply(project: &mut Project, song: &str, g: &Gesture) -> Result<Option<String>, ProjectError> {
-    // One key may drive several addresses in Resolume, and each address has its own
-    // cue. A press therefore writes to every cue of that key, not just the first:
-    // otherwise moving CC40 would record layer 1's opacity and silently drop layer
-    // 2's, which is exactly what the operator saw.
-    let existing: Vec<String> = project.cues_of_key_in(song, &g.key)
-        .iter().map(|c| c.id.clone()).collect();
-    if existing.len() > 1 {
+    let cues = project.cues_of_key_in(song, &g.key);
+    // Unnormalised legacy callers can still have separate, explicitly assigned
+    // targets. Once a key shares one address, record one take per physical press.
+    let distinct_targets = cues.first().is_some_and(|first| {
+        cues.iter().skip(1).any(|cue| cue.osc_address != first.osc_address)
+    });
+    let existing: Vec<String> = cues.iter().map(|cue| cue.id.clone()).collect();
+    if distinct_targets && project.midi_osc_address(&g.key).is_none() {
         let mut last = None;
         for cue_id in existing {
             if let Ok(Some(id)) = apply_to_cue(project, &cue_id, g) { last = Some(id); }
@@ -284,9 +285,17 @@ fn ensure_cue(
     cue.midi_key = Some(key.clone());
     cue.midi_track = Some(track);
     cue.color = PALETTE[project.cues.len() % PALETTE.len()].to_string();
-    // An address is learned, never guessed: an unbound cue is silent until
-    // Resolume answers, and the Inspector shows it as "chưa gán".
-    cue.osc_address = String::new();
+    if let Some(address) = project.midi_osc_address(key) {
+        cue.osc_address = address.to_owned();
+        cue.rename_after_clip(address);
+        if let Some(template) = project.cue_for_key_anywhere(key) {
+            cue.default_args = template.default_args.clone();
+            cue.clip_name = template.clip_name.clone();
+            cue.video_length_frames = template.video_length_frames;
+            cue.length_source = template.length_source;
+            cue.bind_confidence = template.bind_confidence.clone();
+        }
+    }
     project.cues.insert(id.clone(), cue);
     if let Some(f) = project.folders.iter_mut().find(|f| f.id == song) {
         f.children.push(id.clone());
@@ -301,9 +310,12 @@ pub fn record_connect_report(
     project: &mut Project, cue_id: &str, frame: u64, captured_id: Option<&str>,
 ) -> Result<String, ProjectError> {
     if let Some(inst) = captured_id.and_then(|id| project.instances.get(id)) {
-        let same_song = project.cues.get(cue_id)
-            .and_then(|cue| cue.folder_id.as_deref()) == Some(inst.folder_id.as_str());
-        if same_song && inst.recorded { return Ok(inst.id.clone()); }
+        let matching_source = project.cues.get(cue_id).is_some_and(|cue| {
+            cue.folder_id.as_deref() == Some(inst.folder_id.as_str())
+                && project.cues.get(&inst.cue_id)
+                    .is_some_and(|captured| captured.osc_address == cue.osc_address)
+        });
+        if matching_source && inst.recorded { return Ok(inst.id.clone()); }
     }
     record_connect_block(project, cue_id, frame)
 }
@@ -405,6 +417,32 @@ mod tests {
     fn gesture(k: &MidiControlKey, phase: GesturePhase, start: u64, dur: u64, v0: u8, v1: u8) -> Gesture {
         Gesture { key: k.clone(), channel: 1, kind: k.kind, phase, start_frame: start,
                   duration_frames: dur, value_start: v0, value_end: v1 }
+    }
+
+    #[test]
+    fn b13_rebind_updates_every_song_and_new_recordings_inherit_it() {
+        let mut project = Project::new("Fixture");
+        let key = key(60);
+        let other_key = MidiControlKey::new("K", 1, MidiControlKind::Note, 62);
+        let first = project.active_folder_id.clone();
+        project.add_folder("second", "Second").unwrap();
+        project.add_folder("third", "Third").unwrap();
+        for song in [&*first, "second"] {
+            apply(&mut project, song, &gesture(&key, GesturePhase::Press, 10, 30, 100, 100)).unwrap();
+        }
+        apply(&mut project, &first, &gesture(&other_key, GesturePhase::Press, 20, 30, 100, 100)).unwrap();
+        let one = project.midi_cue_in(&first, &key).unwrap().id.clone();
+        let two = project.midi_cue_in("second", &key).unwrap().id.clone();
+        let other = project.midi_cue_in(&first, &other_key).unwrap().id.clone();
+        project.set_cue_osc_address(&one, "/shared").unwrap();
+        project.set_cue_osc_address(&other, "/shared").unwrap();
+        assert_ne!(project.cues[&one].midi_track, project.cues[&other].midi_track);
+        project.set_cue_osc_address(&two, "/new").unwrap();
+        apply(&mut project, "third", &gesture(&key, GesturePhase::Press, 30, 30, 100, 100)).unwrap();
+        assert_eq!(project.cues[&one].osc_address, "/new");
+        assert_eq!(project.cues[&two].osc_address, "/new");
+        assert_eq!(project.cues[&other].osc_address, "/shared");
+        assert_eq!(project.midi_cue_in("third", &key).unwrap().osc_address, "/new");
     }
 
     #[test]

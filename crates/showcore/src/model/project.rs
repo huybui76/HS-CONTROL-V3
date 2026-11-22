@@ -7,7 +7,7 @@ use super::timeline::{Clip, Folder, TrackKind};
 use crate::time::Rate;
 
 /// Current schema version. Bump on any breaking model change and add a migration.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// A media reference. Media bytes never live in this document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +101,12 @@ impl Default for LtcConfig {
 }
 
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MidiOscBinding {
+    key: crate::model::MidiControlKey,
+    address: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub schema_version: u32,
@@ -147,6 +153,8 @@ pub struct Project {
     /// its own, and a lane only exists once a control has actually been played.
     #[serde(default)]
     pub midi: crate::model::midi_capture::MidiConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    midi_osc_bindings: Vec<MidiOscBinding>,
     #[serde(default)]
     pub midi_lanes: Vec<crate::model::midi_capture::MidiLane>,
     #[serde(default)]
@@ -182,6 +190,7 @@ impl Project {
             ltc: LtcConfig::default(),
             osc_inputs: vec![OscInput::new("in1", "OSC In 1", 7000)],
             midi: crate::model::midi_capture::MidiConfig::default(),
+            midi_osc_bindings: Vec::new(),
             midi_lanes: Vec::new(),
             midi_captures: Vec::new(),
             unknown: BTreeMap::new(),
@@ -543,6 +552,7 @@ impl Project {
     /// put something there on purpose, and dropping the row would delete it.
     pub fn performance_view(&self) -> Project {
         let mut view = self.clone();
+        view.midi_osc_bindings.clear();
         let perf_cues: Vec<String> = view.cues.values()
             .filter(|c| c.is_performance())
             .map(|c| c.id.clone())
@@ -579,7 +589,8 @@ impl Project {
     /// recorded cue, its row and its blocks have to be carried across from the
     /// live document. Missing pieces are inserted; nothing else is touched.
     pub fn absorb_performance(&mut self, live: &Project) {
-        let mut changed = false;
+        let mut changed = self.midi_osc_bindings != live.midi_osc_bindings;
+        self.midi_osc_bindings.clone_from(&live.midi_osc_bindings);
         for cue in live.cues.values().filter(|c| c.is_performance()) {
             if !self.cues.contains_key(&cue.id) {
                 self.cues.insert(cue.id.clone(), cue.clone());
@@ -611,6 +622,7 @@ impl Project {
                 }
             }
         }
+        self.sync_midi_osc_addresses();
         if changed { self.revision += 1; }
     }
 
@@ -785,6 +797,72 @@ impl Project {
             .collect()
     }
 
+    /// The show-wide target of a control. Lane ownership is keyed separately.
+    pub fn midi_osc_address(&self, key: &crate::model::MidiControlKey) -> Option<&str> {
+        self.midi_osc_bindings.iter().find(|binding| &binding.key == key)
+            .map(|binding| binding.address.as_str())
+    }
+
+    /// Update the binding and the cue addresses consumed by playback and the UI.
+    /// Returns every affected cue so callers can update learned metadata too.
+    pub fn set_cue_osc_address(&mut self, id: &str, address: &str) -> Result<Vec<String>, ProjectError> {
+        let address = address.trim();
+        if !address.is_empty() && !address.starts_with('/') {
+            return Err(ProjectError::Invalid(format!("OSC address must start with '/': {address:?}")));
+        }
+        let key = self.cues.get(id).ok_or_else(|| ProjectError::Invalid(format!("no cue {id}")))?
+            .midi_key.clone();
+        if let Some(key) = &key {
+            self.midi_osc_bindings.retain(|binding| &binding.key != key);
+            if !address.is_empty() {
+                self.midi_osc_bindings.push(MidiOscBinding { key: key.clone(), address: address.to_owned() });
+                self.midi_osc_bindings.sort_by(|a, b| a.key.cmp(&b.key));
+            }
+        }
+        let mut changed = Vec::new();
+        for cue in self.cues.values_mut() {
+            if cue.id == id || key.as_ref().is_some_and(|key| cue.midi_key.as_ref() == Some(key)) {
+                cue.osc_address = address.to_owned();
+                changed.push(cue.id.clone());
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+        Ok(changed)
+    }
+
+    /// Earlier shows stored the address only on each cue. Prefer the first
+    /// song in document order, then the first bound cue ID in that song.
+    pub(crate) fn load_midi_osc_bindings(&mut self, legacy: bool) {
+        if legacy {
+            let mut cues: Vec<_> = self.cues.values()
+                .filter(|cue| cue.midi_key.is_some() && !cue.osc_address.trim().is_empty())
+                .collect();
+            let order = |cue: &crate::model::Cue| self.folders.iter()
+                .position(|song| Some(song.id.as_str()) == cue.folder_id.as_deref())
+                .unwrap_or(usize::MAX);
+            cues.sort_by(|a, b| order(a).cmp(&order(b)).then(a.id.cmp(&b.id)));
+            let mut bindings = BTreeMap::new();
+            for cue in cues {
+                if let Some(key) = &cue.midi_key {
+                    bindings.entry(key.clone()).or_insert_with(|| cue.osc_address.trim().to_owned());
+                }
+            }
+            self.midi_osc_bindings = bindings.into_iter()
+                .map(|(key, address)| MidiOscBinding { key, address }).collect();
+        }
+        self.sync_midi_osc_addresses();
+    }
+
+    fn sync_midi_osc_addresses(&mut self) {
+        for cue in self.cues.values_mut() {
+            if let Some(binding) = self.midi_osc_bindings.iter()
+                .find(|binding| cue.midi_key.as_ref() == Some(&binding.key))
+            {
+                cue.osc_address.clone_from(&binding.address);
+            }
+        }
+    }
+
     /// The cue that owns a control anywhere in the show, if any.
     ///
     /// One key drives one clip for the whole show: a second song reusing the same
@@ -816,12 +894,13 @@ impl Project {
     /// else (which it cannot be, since addresses are unique per cue).
     pub fn drop_auto_cue_for_address(&mut self, keep_cue_id: &str, address: &str) -> Option<String> {
         let address = address.trim();
+        let song = self.cues.get(keep_cue_id)?.folder_id.as_deref();
         // `auto_created` is the discriminator, and it is exact: a cue this app made
         // for an echo is a recording cue, while anything the operator placed on a V
         // lane was made by hand and is never flagged. Their cue may legitimately
         // share the address, so it is left where they put it.
         let doomed = self.cues.values().find(|c| {
-            c.id != keep_cue_id && c.auto_created && c.midi_key.is_none()
+            c.id != keep_cue_id && c.folder_id.as_deref() == song && c.auto_created && c.midi_key.is_none()
                 && c.osc_address.trim() == address
         }).map(|c| c.id.clone())?;
         self.cues.remove(&doomed);

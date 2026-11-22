@@ -107,10 +107,6 @@ pub struct OscLearn {
     settings: MidiRecSettings,
     armed: Option<Armed>,
     collecting: Option<Collecting>,
-    /// Addresses already spoken for by other cues. A press may not take an address
-    /// another cue already answers to, or two keys would fire one clip and the
-    /// second cue could never be triggered on its own.
-    taken: Vec<String>,
     /// Recent clip `connect 1` echoes, so one that arrived a few milliseconds
     /// before the MIDI press was read still counts. The two streams are
     /// independent and measured skew is ~20 ms.
@@ -120,7 +116,7 @@ pub struct OscLearn {
 impl OscLearn {
     pub fn new(settings: MidiRecSettings) -> Self {
         OscLearn {
-            settings, armed: None, collecting: None, recent_echoes: Vec::new(), taken: Vec::new(),
+            settings, armed: None, collecting: None, recent_echoes: Vec::new(),
         }
     }
 
@@ -133,15 +129,6 @@ impl OscLearn {
     /// the new value, so a settings change never re-times a message in flight.
     pub fn set_window_ms(&mut self, ms: u64) {
         self.settings.bind_window_ms = ms.clamp(80, 600);
-    }
-
-    /// Addresses other cues already use. Recomputed by the host before every arm,
-    /// so a cue that was unbound in the meantime frees its address again.
-    pub fn set_taken_addresses(&mut self, addresses: Vec<String>) {
-        self.taken = addresses.into_iter()
-            .map(|a| a.trim().to_string())
-            .filter(|a| !a.is_empty())
-            .collect();
     }
 
     pub fn arm(&mut self, cue_id: &str, key: Option<MidiControlKey>, kind: LearnKind) {
@@ -312,10 +299,6 @@ impl OscLearn {
         let Some(value) = clip_connect_argument(event) else { return };
         if value != 1 { return; }
         let address = event.address.trim().to_string();
-        // An address another cue already owns is not a candidate. Otherwise a
-        // second key pressed near the first would bind to the same clip and the
-        // two cues could not be played apart.
-        if self.taken.iter().any(|t| t == &address) { return; }
         let Some(c) = self.collecting.as_mut() else { return };
         // One address, one candidate: a retrigger echoes the same `connect` twice.
         if c.candidates.iter().any(|x| x.address == address) { return; }
@@ -656,33 +639,33 @@ mod tests {
     }
 
     #[test]
-    fn an_address_another_cue_already_owns_is_not_a_candidate() {
+    fn b13_two_controls_can_learn_the_same_clip() {
         let mut l = OscLearn::new(settings());
-        l.set_taken_addresses(vec![
-            "/composition/layers/1/clips/2/connect".to_string(),
-            "  ".to_string(),
-        ]);
-        let k = key(60);
-        l.arm("c1", Some(k.clone()), LearnKind::Note);
-        press(&mut l, &k, 10.0);
-        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.01);
-        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
-        let states = states_with("/composition/layers/1/clips/2", 3, 10.01);
-        assert_eq!(l.tick(10.21, &states), LearnResult::Idle,
-                   "a taken address must not be bound a second time");
-    }
-
-    #[test]
-    fn an_address_is_free_again_once_no_cue_claims_it() {
-        let mut l = OscLearn::new(settings());
-        l.set_taken_addresses(Vec::new());
-        let k = key(60);
-        l.arm("c1", Some(k.clone()), LearnKind::Note);
-        press(&mut l, &k, 10.0);
-        let ev = osc("/composition/layers/1/clips/2/connect", OscArgValue::Int(1), 10.01);
-        l.feed(LearnInput::Osc { event: &ev, at_secs: 10.01 }, &ClipStateTable::default());
-        let states = states_with("/composition/layers/1/clips/2", 3, 10.01);
-        assert!(matches!(l.tick(10.21, &states), LearnResult::Bound { .. }));
+        let address = "/composition/layers/1/clips/2/connect";
+        let mut project = crate::Project::new("Shared clip");
+        let mut recorder = crate::record::MidiRecorder::new();
+        let mut rows = Vec::new();
+        for (index, note) in [60, 62].into_iter().enumerate() {
+            let key = key(note);
+            let at = 10.0 + index as f64;
+            let event = crate::midi_in::decode(&key.port, &[0x90 | (key.channel - 1), note, 100], at).unwrap();
+            let gesture = recorder.feed(&event, 30 * index as u64).gestures.pop().unwrap();
+            let block = crate::midi_record::apply(&mut project, "main", &gesture).unwrap().unwrap();
+            let cue_id = project.instances[&block].cue_id.clone();
+            l.arm(&cue_id, Some(key.clone()), LearnKind::Note);
+            press(&mut l, &key, at);
+            let ev = osc(address, OscArgValue::Int(1), at + 0.01);
+            l.feed(LearnInput::Osc { event: &ev, at_secs: at + 0.01 }, &ClipStateTable::default());
+            let states = states_with("/composition/layers/1/clips/2", 3, at + 0.01);
+            let LearnResult::Bound { cue_id: resolved, address: target, .. } =
+                l.tick(at + 0.21, &states)
+            else { panic!("control {note} should bind to the clip") };
+            assert_eq!((resolved.as_str(), target.as_str()), (cue_id.as_str(), address));
+            project.set_cue_osc_address(&resolved, &target).unwrap();
+            assert_eq!(project.midi_osc_address(&gesture.key), Some(address));
+            rows.push(project.instances[&block].track.clone());
+        }
+        assert_ne!(rows[0], rows[1]);
     }
 
     #[test]

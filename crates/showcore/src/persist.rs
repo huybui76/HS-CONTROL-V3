@@ -189,6 +189,7 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Loaded, ProjectError> {
     project.ensure_default_lanes();
     project.normalise_record_lane_names();
     project.migrate_midi_captures();
+    project.load_midi_osc_bindings(found < 8);
     project.validate()?;
     Ok(Loaded { project, migrated_from })
 }
@@ -635,6 +636,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn b13_v7_migration_unifies_conflicting_addresses_by_song_order() {
+        use crate::model::{MidiControlKey, MidiControlKind};
+        let mut old = Project::new("Legacy MIDI");
+        old.add_folder("second", "Second").unwrap();
+        let key = MidiControlKey::new("Keys", 1, MidiControlKind::Note, 60);
+        for (song, id, address) in [
+            ("main", "z-first", "/first"), ("second", "a-second", "/second"),
+        ] {
+            let mut cue = Cue::new(id, id);
+            cue.midi_key = Some(key.clone());
+            cue.osc_address = address.into();
+            old.add_cue_to_folder(cue, song).unwrap();
+        }
+        let mut fixture = serde_json::to_value(old).unwrap();
+        fixture["schema_version"] = serde_json::json!(7);
+        let migrated = migrate(fixture).unwrap().project;
+        assert_eq!(migrated.cues["z-first"].osc_address, "/first");
+        assert_eq!(migrated.cues["a-second"].osc_address, "/first");
+        assert_eq!(migrated.cues["a-second"].folder_id.as_deref(), Some("second"));
+        assert_eq!(migrated.midi_osc_address(&key), Some("/first"));
+        let mut current = serde_json::to_value(&migrated).unwrap();
+        current["cues"]["a-second"]["osc_address"] = "/stale-copy".into();
+        let reopened = migrate(current).unwrap();
+        assert_eq!(reopened.migrated_from, None);
+        assert_eq!(reopened.project, migrated);
     }
 
     #[test]

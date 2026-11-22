@@ -405,25 +405,21 @@ fn apply_learn_result(g: &mut Inner, result: showcore::learn::LearnResult) -> bo
     match result {
         showcore::learn::LearnResult::Bound { cue_id, address, args, confidence } => {
             g.last_bind_reject = None;
-            if let Some(cue) = g.project.cues.get_mut(&cue_id) {
-                cue.osc_address = address.clone();
-                cue.default_args = args;
-                cue.bind_confidence = Some(confidence.as_str().to_string());
-                // The cue is about a clip now, so it is named after that clip's
-                // position. A name the operator typed is left alone.
-                cue.rename_after_clip(&address);
-            }
-            // Clip name and length come from Resolume's own composition file, which
-            // is where the reference gets its "6.999 s".
+            let Ok(ids) = g.project.set_cue_osc_address(&cue_id, &address) else { return false };
             let map = g.resolume_map(false);
             let nominal = g.project.rate.nominal().max(1) as f64;
-            let clip = showcore::resolume_map::clip_for_address(&map.clips, &address).cloned();
-            if let (Some(cue), Some(clip)) = (g.project.cues.get_mut(&cue_id), clip) {
-                cue.clip_name = Some(clip.name.clone());
-                if clip.duration_secs > 0.0 {
-                    cue.video_length_frames =
-                        Some((clip.duration_secs * nominal).round() as u64);
-                    cue.length_source = showcore::model::LengthSource::Resolume;
+            let clip = showcore::resolume_map::clip_for_address(&map.clips, &address);
+            for id in ids {
+                let Some(cue) = g.project.cues.get_mut(&id) else { continue };
+                cue.default_args = args.clone();
+                cue.bind_confidence = Some(confidence.as_str().to_string());
+                cue.rename_after_clip(&address);
+                if let Some(clip) = clip {
+                    cue.clip_name = Some(clip.name.clone());
+                    if clip.duration_secs > 0.0 {
+                        cue.video_length_frames = Some((clip.duration_secs * nominal).round() as u64);
+                        cue.length_source = showcore::model::LengthSource::Resolume;
+                    }
                 }
             }
             // The echo that taught this address may already have conjured a
@@ -654,10 +650,13 @@ fn spawn_tick_thread(
                                     let shortcut_key = g.shortcut_map(false)
                                         .unique_key_for(&address).cloned();
                                     if let Some(key) = shortcut_key {
-                                        if let Some(cue) = g.project.cues.get_mut(&id) {
-                                            if cue.midi_key.is_none() {
+                                        let compatible = g.project.midi_osc_address(&key)
+                                            .is_none_or(|bound| bound == address);
+                                        if compatible {
+                                            if let Some(cue) = g.project.cues.get_mut(&id) {
                                                 cue.midi_key = Some(key);
                                             }
+                                            let _ = g.project.set_cue_osc_address(&id, &address);
                                         }
                                     }
                                     if g.engine.midi_recording() {
@@ -722,37 +721,6 @@ fn spawn_tick_thread(
                                 }
                             }
                             if ev.on {
-                                // One key drives one clip for the whole show, so a key
-                                // already bound in another song inherits that binding
-                                // instead of being taught again. Without this the
-                                // second song's cue stayed unbound: its window
-                                // collected an address that `taken` refused because
-                                // the first song's cue already owned it.
-                                let inherited = g.project.cue_for_key_anywhere(&key)
-                                    .filter(|c| c.folder_id.as_deref() != Some(song.as_str()))
-                                    .map(|c| c.osc_address.trim().to_string());
-                                if let Some(address) = inherited {
-                                    let mine = g.project.cue_needing_learn(&song, &key)
-                                        .map(|c| c.id.clone());
-                                    if let Some(id) = mine {
-                                        let source = g.project.cue_for_address(&address).cloned();
-                                        if let Some(cue) = g.project.cues.get_mut(&id) {
-                                            cue.osc_address = address.clone();
-                                            cue.bind_confidence = Some("state".into());
-                                            cue.rename_after_clip(&address);
-                                            if let Some(src) = source {
-                                                cue.default_args = src.default_args.clone();
-                                                if cue.clip_name.is_none() { cue.clip_name = src.clip_name.clone(); }
-                                                if cue.video_length_frames.is_none() {
-                                                    cue.video_length_frames = src.video_length_frames;
-                                                    cue.length_source = src.length_source;
-                                                }
-                                            }
-                                        }
-                                        g.project.revision += 1;
-                                        touched = true;
-                                    }
-                                }
                                 let unbound = g.project.cue_needing_learn(&song, &key)
                                     .map(|c| c.id.clone());
                                 if let Some(id) = unbound {
@@ -761,17 +729,6 @@ fn spawn_tick_thread(
                                     } else {
                                         showcore::learn::LearnKind::Note
                                     };
-                                    // One clip belongs to one key for the whole show,
-                                    // so an address another cue answers to is off
-                                    // limits. A cue in another song that already owns
-                                    // this control is the same key: its binding is
-                                    // reused rather than taught again.
-                                    let taken: Vec<String> = g.project.cues.values()
-                                        .filter(|c| c.id != id)
-                                        .map(|c| c.osc_address.trim().to_string())
-                                        .filter(|a| !a.is_empty())
-                                        .collect();
-                                    g.learn.set_taken_addresses(taken);
                                     g.last_bind_reject = None;
                                     g.learn.arm(&id, Some(key.clone()), kind);
                                 }
@@ -1781,8 +1738,7 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
         match field.as_str() {
             // shared, written through to the cue
             "name" | "osc_address" | "color" | "cue_enabled" | "smpte_frame" | "osc_out_ids" => {
-                let c = p.cues.get_mut(&cue_id).ok_or_else(|| format!("no cue {cue_id}"))?;
-                apply_cue_field(c, &field, value)?;
+                apply_cue_field(p, &cue_id, &field, value)?;
             }
             // private to this appearance
             "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "hidden" | "protocol" | "color" | "envelope" => {
@@ -1845,16 +1801,14 @@ fn parse_protocol(s: &str) -> Protocol {
 }
 
 /// Apply an edit to a cue definition. Shared by every path that edits shared data.
-fn apply_cue_field(c: &mut Cue, field: &str, value: serde_json::Value) -> Result<(), String> {
+fn apply_cue_field(p: &mut Project, id: &str, field: &str, value: serde_json::Value) -> Result<(), String> {
+    if field == "osc_address" {
+        return p.set_cue_osc_address(id, value.as_str().unwrap_or_default())
+            .map(|_| ()).map_err(|error| error.to_string());
+    }
+    let c = p.cues.get_mut(id).ok_or_else(|| format!("no cue {id}"))?;
     match field {
         "name" => c.name = value.as_str().unwrap_or_default().to_string(),
-        "osc_address" => {
-            let a = value.as_str().unwrap_or_default().trim().to_string();
-            if !a.is_empty() && !a.starts_with('/') {
-                return Err(format!("OSC address must start with '/': {a:?}"));
-            }
-            c.osc_address = a;
-        }
         "color" => {
             let col = value.as_str().unwrap_or("");
             let hex = col.trim_start_matches('#');
@@ -2197,8 +2151,7 @@ fn move_folder_to(st: State<AppState>, id: String, index: usize) {
 fn set_cue_field(st: State<AppState>, id: String, field: String, value: serde_json::Value) -> Result<(), String> {
     let mut g = st.lock();
     edit(&mut g, |p| {
-        let c = p.cues.get_mut(&id).ok_or_else(|| format!("no cue {id}"))?;
-        apply_cue_field(c, &field, value)
+        apply_cue_field(p, &id, &field, value)
     })
 }
 
