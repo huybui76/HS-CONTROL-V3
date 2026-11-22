@@ -109,9 +109,12 @@ export default function App() {
   const snapRef = useRef(snap);
   const cueRev = useRef(-1);
   const fpsRef = useRef(fps);
-  /** media id -> reduced peaks, fetched once per file and never re-decoded. */
-  const [peaks, setPeaks] = useState<Record<string, [number, number][]>>({});
-  const peakFetched = useRef<Set<string>>(new Set());
+  const mediaRevision = snap.media_revision ?? 0;
+  const [peakCache, setPeakCache] = useState<{
+    revision: number; values: Record<string, [number, number][]>;
+  }>({ revision: 0, values: {} });
+  const peakRequests = useRef({ revision: 0, pending: new Set<string>() });
+  const peaks = peakCache.revision === mediaRevision ? peakCache.values : undefined;
   snapRef.current = snap;
 
   /**
@@ -147,10 +150,11 @@ export default function App() {
         setSnap((prev) => ({ ...prev, ...t }));
         if (t.revision !== cueRev.current) {
           const c = await api.cues();
-          if (!alive) return;
+          if (!alive || c.revision < cueRev.current) return;
           cueRev.current = c.revision;
           setSnap((prev) => ({
             ...prev, cues: c.cues, instances: c.instances, clips: c.clips,
+            media_revision: c.media_revision,
             folders: c.folders ?? prev.folders,
             active_folder: c.active_folder ?? prev.active_folder,
             playing_song: c.playing_song ?? prev.playing_song,
@@ -191,9 +195,11 @@ export default function App() {
     if (!api.isTauri) return;
     try {
       const c = await api.cues();
+      if (c.revision < cueRev.current) return;
       cueRev.current = c.revision;
       setSnap((prev) => ({
         ...prev, cues: c.cues, instances: c.instances, clips: c.clips,
+        media_revision: c.media_revision,
         folders: c.folders ?? prev.folders,
         active_folder: c.active_folder ?? prev.active_folder,
         playing_song: c.playing_song ?? prev.playing_song,
@@ -311,19 +317,27 @@ export default function App() {
     } catch (e) { setStatus(`place failed: ${e}`); }
   }, [refreshCues]);
 
-  // Waveforms are decoded once per media file and cached; zooming and scrolling
-  // must never trigger another decode.
   useEffect(() => {
     if (!api.isTauri) return;
-    for (const c of songClips) {
-      const mid = c.media_id;
-      if (!mid || peakFetched.current.has(mid)) continue;
-      peakFetched.current.add(mid);
-      api.waveform(mid, 4096)
-        .then((p) => { if (p && p.length) setPeaks((m) => ({ ...m, [mid]: p })); })
-        .catch(() => { peakFetched.current.delete(mid); });
+    if (peakRequests.current.revision !== mediaRevision) {
+      peakRequests.current = { revision: mediaRevision, pending: new Set() };
     }
-  }, [songClips]);
+    const requests = peakRequests.current;
+    for (const clip of songClips) {
+      const id = clip.media_id;
+      if (!id || peaks?.[id] !== undefined || requests.pending.has(id)) continue;
+      requests.pending.add(id);
+      api.waveform(id, 4096).then((data) => {
+        // [] is a completed empty waveform. null is an invalidated request.
+        if (data === null || peakRequests.current !== requests) return;
+        setPeakCache((prior) => ({
+          revision: mediaRevision,
+          values: { ...(prior.revision === mediaRevision ? prior.values : {}), [id]: data },
+        }));
+      }).catch(() => { /* retry when the media or visible clips change */ })
+        .finally(() => requests.pending.delete(id));
+    }
+  }, [songClips, mediaRevision, peaks]);
 
   useEffect(() => {
     const id = setInterval(async () => {

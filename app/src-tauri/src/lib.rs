@@ -104,8 +104,8 @@ pub struct Inner {
     /// Where the project package lives (set by save/load/open).
     pub package: Option<std::path::PathBuf>,
     saved_hash: Option<String>,
-    /// Cached waveform pyramids for the UI, keyed by media id.
-    pub pyramids: std::collections::HashMap<String, PeakPyramid>,
+    /// Changes when the document or its media bindings change.
+    media_revision: u64,
     /// Timeline clipboard. Lives here, not in the UI, so it survives re-renders
     /// and so a paste is an ordinary document edit covered by undo.
     pub clipboard: showcore::edit::Clipboard,
@@ -1495,6 +1495,7 @@ fn cues(st: State<AppState>) -> serde_json::Value {
     let g = st.lock();
     serde_json::json!({
         "revision": g.revision,
+        "media_revision": g.media_revision,
         "cues": cue_dtos(&g),
         "instances": instance_dtos(&g),
         "clips": clip_dtos(&g),
@@ -2323,6 +2324,9 @@ fn save_project_at(
         };
         g.project.name = project.name;
         g.dirty = false;
+        if g.package.as_ref() != Some(&path) {
+            g.media_revision = g.media_revision.wrapping_add(1);
+        }
         g.package = Some(path.clone());
         g.saved_hash = Some(saved_hash);
         g.revision = g.revision.wrapping_add(1);
@@ -3004,7 +3008,7 @@ fn replace_with_new_project(g: &mut Inner, name: String, confirmed: Option<&str>
     g.dirty = false;
     g.history.clear();
     g.revision = g.revision.wrapping_add(1);
-    g.pyramids.clear();
+    g.media_revision = g.media_revision.wrapping_add(1);
     g.next_id = 0;
     g.reset_learn();
     Ok(())
@@ -3059,7 +3063,7 @@ fn recover_from_autosave(st: State<AppState>) -> Result<(), String> {
     g.project = l.project;
     g.package = Some(pkg);
     g.history.clear();
-    g.pyramids.clear();
+    g.media_revision = g.media_revision.wrapping_add(1);
     g.sync_project_rate();
     g.reset_learn();
     let snapshot = g.project.clone();
@@ -3169,9 +3173,8 @@ fn load_project(st: State<AppState>, path: String, revision: String) -> Result<(
     // save as a new project instead of writing back to the file just opened.
     g.package = Some(std::path::PathBuf::from(&path));
     g.project.name = project_name_for(std::path::Path::new(&path));
-    // Waveforms belong to the package: keeping the old cache would draw the previous
-    // project's audio under the newly opened clips.
-    g.pyramids.clear();
+    // The UI must discard waveforms from the previous document.
+    g.media_revision = g.media_revision.wrapping_add(1);
     g.history.clear();
     g.dirty = false;
     g.revision = g.revision.wrapping_add(1);
@@ -3224,29 +3227,8 @@ fn relink_media(st: State<AppState>, media_id: String, path: String) -> Result<M
     let src = std::path::PathBuf::from(&path);
     if !src.exists() { return Err(format!("file not found: {path}")); }
 
-    let imported = showcore::media::import_file(&pkg, &src, |p| {
-        let mut fs = showcore::audio::decode::FileSource::open(p).map_err(|e| e.to_string())?;
-        let info = fs.info().clone();
-        let ch = info.channels.max(1) as usize;
-        let mut mono: Vec<f32> = Vec::with_capacity(info.total_frames as usize);
-        let mut buf = vec![0.0f32; 8192 * ch];
-        loop {
-            let n = fs.read(&mut buf, 8192);
-            if n == 0 { break; }
-            for i in 0..n {
-                let mut acc = 0.0f32;
-                for c in 0..ch { acc += buf[i * ch + c]; }
-                mono.push(acc / ch as f32);
-            }
-            if mono.len() > 60_000_000 { break; }
-        }
-        let pyramid = PeakPyramid::build(&mono, info.sample_rate, 8192);
-        Ok((pyramid, info.sample_rate, info.channels, info.duration_secs))
-    }).map_err(|e| e.to_string())?;
-
-    if let Some(p) = showcore::media::load_pyramid(&pkg, &imported.media.id) {
-        st.lock().pyramids.insert(imported.media.id.clone(), p);
-    }
+    let imported = showcore::media::import_file(&pkg, &src, analyze_audio)
+        .map_err(|e| e.to_string())?;
 
     let mut out = None;
     {
@@ -3268,7 +3250,10 @@ fn relink_media(st: State<AppState>, media_id: String, path: String) -> Result<M
                 duration_secs: m.duration_secs, sample_rate: m.sample_rate, missing: false,
             });
         }
-        if out.is_some() { touch(&mut g); }
+        if out.is_some() {
+            g.media_revision = g.media_revision.wrapping_add(1);
+            touch(&mut g);
+        }
     }
     out.ok_or_else(|| format!("no media {media_id}"))
 }
@@ -3283,37 +3268,16 @@ fn import_media(st: State<AppState>, path: String) -> Result<MediaDto, String> {
     std::fs::create_dir_all(&pkg).map_err(|e| e.to_string())?;
 
     let src = std::path::PathBuf::from(&path);
-    let imported = showcore::media::import_file(&pkg, &src, |p| {
-        let mut fs = showcore::audio::decode::FileSource::open(p).map_err(|e| e.to_string())?;
-        let info = fs.info().clone();
-        // Analyse into mono peaks. Decode once; do not retain PCM.
-        let ch = info.channels.max(1) as usize;
-        let mut mono: Vec<f32> = Vec::with_capacity(info.total_frames as usize);
-        let mut buf = vec![0.0f32; 8192 * ch];
-        loop {
-            let n = fs.read(&mut buf, 8192);
-            if n == 0 { break; }
-            for i in 0..n {
-                let mut acc = 0.0f32;
-                for c in 0..ch { acc += buf[i * ch + c]; }
-                mono.push(acc / ch as f32);
-            }
-            if mono.len() > 60_000_000 { break; }
-        }
-        let pyramid = PeakPyramid::build(&mono, info.sample_rate, 8192);
-        Ok((pyramid, info.sample_rate, info.channels, info.duration_secs))
-    }).map_err(|e| e.to_string())?;
-
-    let m = imported.media.clone();
-    if let Some(p) = showcore::media::load_pyramid(&pkg, &m.id) {
-        st.lock().pyramids.insert(m.id.clone(), p);
-    }
+    let imported = showcore::media::import_file(&pkg, &src, analyze_audio)
+        .map_err(|e| e.to_string())?;
+    let m = imported.media;
     {
         let mut g = st.lock();
         if !g.project.media.iter().any(|x| x.id == m.id) {
             g.project.media.push(m.clone());
         }
         g.package = Some(pkg);
+        g.media_revision = g.media_revision.wrapping_add(1);
         touch(&mut g);
     }
     Ok(MediaDto {
@@ -3322,15 +3286,48 @@ fn import_media(st: State<AppState>, path: String) -> Result<MediaDto, String> {
     })
 }
 
-/// Waveform data for one media item, already reduced for a given pixel width.
-#[tauri::command]
-fn waveform(st: State<AppState>, media_id: String, px: usize) -> Vec<[f32; 2]> {
-    let g = st.lock();
-    if let Some(p) = g.pyramids.get(&media_id) {
-        return p.query(0, p.total_frames(), px.clamp(8, 20_000))
-            .into_iter().map(|(a, b)| [a, b]).collect();
+fn analyze_audio(path: &std::path::Path) -> Result<(PeakPyramid, u32, u16, f64), String> {
+    let mut fs = showcore::audio::decode::FileSource::open(path).map_err(|e| e.to_string())?;
+    let info = fs.info().clone();
+    let ch = info.channels.max(1) as usize;
+    let mut mono: Vec<f32> = Vec::with_capacity(info.total_frames as usize);
+    let mut buf = vec![0.0f32; 8192 * ch];
+    loop {
+        let n = fs.read(&mut buf, 8192);
+        if n == 0 { break; }
+        for i in 0..n {
+            let mut acc = 0.0f32;
+            for c in 0..ch { acc += buf[i * ch + c]; }
+            mono.push(acc / ch as f32);
+        }
+        if mono.len() > 60_000_000 { break; }
     }
-    Vec::new()
+    let pyramid = PeakPyramid::build(&mono, info.sample_rate, 8192);
+    Ok((pyramid, info.sample_rate, info.channels, info.duration_secs))
+}
+
+/// None means the requested project or media changed while loading.
+#[tauri::command]
+async fn waveform(st: State<'_, AppState>, media_id: String, px: usize) -> Result<Option<Vec<[f32; 2]>>, String> {
+    let state = st.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || waveform_data(&state, &media_id, px))
+        .await.map_err(|error| error.to_string())?
+}
+
+fn waveform_data(state: &Mutex<Inner>, media_id: &str, px: usize) -> Result<Option<Vec<[f32; 2]>>, String> {
+    let (package, media, revision) = {
+        let g = state.lock().map_err(|error| error.to_string())?;
+        let Some(media) = g.project.media.iter().find(|media| media.id == media_id) else { return Ok(None) };
+        let Some(package) = g.package.clone() else { return Ok(None) };
+        (package, media.clone(), g.media_revision)
+    };
+    let pyramid = showcore::media::load_or_build_pyramid(&package, &media, analyze_audio)
+        .map_err(|error| error.to_string())?;
+    let current = state.lock().map_err(|error| error.to_string())?.media_revision;
+    if current != revision { return Ok(None); }
+    Ok(Some(pyramid.map_or_else(Vec::new, |p| {
+        p.query(0, p.total_frames(), px.clamp(8, 20_000)).into_iter().map(|(a, b)| [a, b]).collect()
+    })))
 }
 
 /// Place a media clip on the timeline at a frame, and cue the mixer to play it.
@@ -4376,7 +4373,7 @@ fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool
 
 
 fn initial_inner(project: Project, engine: PlaybackEngine) -> Inner {
-    Inner { engine, project, next_id: 0, package: None, saved_hash: None, pyramids: std::collections::HashMap::new(), clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }
+    Inner { engine, project, next_id: 0, package: None, saved_hash: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), recent_takes: std::collections::HashMap::new() }
 }
 
 pub fn run() {
@@ -4698,6 +4695,26 @@ mod project_replacement_tests {
         let destination = recovery_package(None, scratch.path()).expect("scratch recovery destination");
         assert!(showcore::persist::autosave_is_newer(&destination));
         assert_eq!(showcore::persist::recover_autosave(&destination).unwrap().project, project);
+    }
+
+    #[test]
+    fn b15_waveform_is_loaded_after_reopening_with_a_fresh_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("fixture.wav");
+        let package = temp.path().join("test.showproj");
+        std::fs::write(&source, b"synthetic audio").unwrap();
+        let imported = showcore::media::import_file(&package, &source, |_| {
+            Ok((PeakPyramid::build(&[0.2, -0.2], 48_000, 16), 48_000, 1, 2.0 / 48_000.0))
+        }).unwrap();
+        let id = imported.media.id.clone();
+        let mut project = Project::new("Waveform");
+        project.media.push(imported.media);
+        showcore::save_package(&package, &project).unwrap();
+        let project = showcore::load_package(&package).unwrap().project;
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        g.package = Some(package);
+        let data = waveform_data(&Mutex::new(g), &id, 128).unwrap().unwrap();
+        assert!(!data.is_empty(), "the package still contains its waveform cache");
     }
 
     #[test]

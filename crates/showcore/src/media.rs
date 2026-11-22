@@ -140,26 +140,16 @@ where
     let dest = checked_package_media(package, &relative_path).map_err(io_error)?
         .ok_or_else(|| MediaError::NotFound(relative_path.clone()))?;
 
-    // Waveform cache (regenerable; never canonical)
-    std::fs::create_dir_all(peaks_dir(package)).ok();
-    let pp = peaks_path(package, &sha);
-    let mut pyramid_built = false;
-    let mut duration = 0.0;
-    let mut sample_rate = 0u32;
-    if !pp.exists() {
-        let (pyramid, sr, _ch, dur) = analyze(&dest).map_err(MediaError::Decode)?;
-        if let Ok(json) = serde_json::to_string(&pyramid) {
-            std::fs::write(&pp, json).ok();
-            pyramid_built = true;
+    let cached = cached_pyramid(package, &sha, &dest, 0);
+    let pyramid_built = cached.is_none();
+    let (duration, sample_rate) = match cached {
+        Some(pyramid) => (pyramid.duration_secs(), pyramid.sample_rate),
+        None => {
+            let (pyramid, rate, _, duration) = analyze(&dest).map_err(MediaError::Decode)?;
+            store_pyramid(package, &sha, &pyramid);
+            (duration, rate)
         }
-        duration = dur;
-        sample_rate = sr;
-    } else if let Ok(text) = std::fs::read_to_string(&pp) {
-        if let Ok(p) = serde_json::from_str::<PeakPyramid>(&text) {
-            duration = p.duration_secs();
-            sample_rate = p.sample_rate;
-        }
-    }
+    };
 
     let name = source
         .file_name()
@@ -182,10 +172,69 @@ where
     })
 }
 
-/// Load a cached pyramid, if present.
+fn cache_directory(package: &Path, create: bool) -> Option<PathBuf> {
+    let mut directory = package.canonicalize().ok()?;
+    for component in ["cache", "peaks"] {
+        directory.push(component);
+        if create {
+            match std::fs::create_dir(&directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+        }
+        let meta = directory.symlink_metadata().ok()?;
+        if !meta.is_dir() || meta.is_symlink() { return None; }
+    }
+    Some(directory)
+}
+
+fn peak_file(package: &Path, sha: &str) -> Option<PathBuf> {
+    if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    let directory = cache_directory(package, false)?;
+    let path = directory.join(format!("{sha}.json")).canonicalize().ok()?;
+    (path.starts_with(directory) && path.is_file()).then_some(path)
+}
+
+fn read_pyramid(path: &Path) -> Option<PeakPyramid> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
 pub fn load_pyramid(package: &Path, sha: &str) -> Option<PeakPyramid> {
-    let text = std::fs::read_to_string(peaks_path(package, sha)).ok()?;
-    serde_json::from_str(&text).ok()
+    read_pyramid(&peak_file(package, sha)?)
+}
+
+fn cached_pyramid(package: &Path, sha: &str, source: &Path, rate: u32) -> Option<PeakPyramid> {
+    let cache = peak_file(package, sha)?;
+    if cache.metadata().ok()?.modified().ok()? < source.metadata().ok()?.modified().ok()? {
+        return None;
+    }
+    let pyramid = read_pyramid(&cache)?;
+    (rate == 0 || pyramid.sample_rate == rate).then_some(pyramid)
+}
+
+fn store_pyramid(package: &Path, sha: &str, pyramid: &PeakPyramid) {
+    if let (Some(dir), Ok(json)) = (cache_directory(package, true), serde_json::to_vec(pyramid)) {
+        let _ = crate::persist::write_atomic(&dir.join(format!("{sha}.json")), &json);
+    }
+}
+
+pub fn load_or_build_pyramid<F>(
+    package: &Path, media: &MediaRef, analyze: F,
+) -> Result<Option<PeakPyramid>, MediaError>
+where F: Fn(&Path) -> Result<(PeakPyramid, u32, u16, f64), String>,
+{
+    let Some(source) = resolve(package, media) else { return Ok(None) };
+    let sha = media.sha256.as_deref()
+        .filter(|sha| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| sha256_hex(media.relative_path.as_bytes()));
+    if let Some(pyramid) = cached_pyramid(package, &sha, &source, media.sample_rate) {
+        return Ok(Some(pyramid));
+    }
+    let (pyramid, _, _, _) = analyze(&source).map_err(MediaError::Decode)?;
+    store_pyramid(package, &sha, &pyramid);
+    Ok(Some(pyramid))
 }
 
 /// Serialized package paths use slash separators on every platform.
@@ -297,6 +346,34 @@ mod tests {
         assert!(p.duration_secs() > 0.0);
         std::fs::remove_dir_all(&pkg).ok();
         std::fs::remove_dir_all(&src).ok();
+    }
+
+    #[test]
+    fn b15_rebuilds_missing_corrupt_and_older_peaks() {
+        let package = tmp("regen-wave");
+        let src = tmp("regen-source");
+        let file = src.join("track.wav");
+        std::fs::write(&file, b"synthetic").unwrap();
+        let item = import_file(&package, &file, fake_analyze).unwrap().media;
+        let path = peaks_path(&package, &item.id);
+        let rebuilds = std::cell::Cell::new(0);
+        let check = || {
+            let p = load_or_build_pyramid(&package, &item, |path| {
+                rebuilds.set(rebuilds.get() + 1);
+                fake_analyze(path)
+            }).unwrap().unwrap();
+            assert!(p.total_frames() > 0);
+        };
+        check();
+        std::fs::remove_file(&path).unwrap();
+        check();
+        std::fs::write(&path, b"invalid json").unwrap();
+        check();
+        std::fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        check();
+        assert_eq!(rebuilds.get(), 3);
+        std::fs::remove_dir_all(&package).unwrap();
+        std::fs::remove_dir_all(&src).unwrap();
     }
 
     #[test]

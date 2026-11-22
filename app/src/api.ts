@@ -170,6 +170,7 @@ export interface Snapshot {
   forwarded: number; dropped_safe: number; held: number;
   transport_mode: 'safe' | 'live';
   cues: Cue[]; instances: CueInstance[]; clips: AudioClipDto[];
+  media_revision?: number;
   active_folder: string; playing_song?: string | null; playhead?: number;
   folders: FolderInfo[];
   /** Machines a cue may be routed to. */
@@ -397,7 +398,7 @@ export const api = {
   snapshot: () => call<Snapshot>('full_snapshot'),
   transport: () => call<TransportSnap>('transport'),
   cues: () => call<{
-    revision: number; cues: Cue[]; instances: CueInstance[]; clips: AudioClipDto[];
+    revision: number; media_revision: number; cues: Cue[]; instances: CueInstance[]; clips: AudioClipDto[];
     folders?: FolderInfo[]; active_folder?: string;
     playing_song?: string | null; playhead?: number;
     osc_outputs?: OscOutputInfo[];
@@ -517,7 +518,7 @@ export const api = {
   relinkMedia: (mediaId: string, path: string) =>
     call<MediaItem>('relink_media', { mediaId, path }),
   waveform: (mediaId: string, px: number) =>
-    call<[number, number][]>('waveform', { mediaId, px }),
+    call<[number, number][] | null>('waveform', { mediaId, px }),
   placeAudio: (mediaId: string, track: string, startFrame: number) =>
     call<string>('place_audio', { mediaId, track, startFrame }),
   /** Start audio on `device` (by name); omit to keep the current choice. */
