@@ -1,3 +1,4 @@
+import Modal from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
@@ -416,37 +417,11 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
     setPaused(false);
   };
 
-  /**
-   * Closing mid-run is a real loss, so it is always confirmed.
-   *
-   * `window.confirm` is not reliable in WKWebView: Tauri does not install a
-   * JavaScript dialog handler, so the call returns false without ever showing a
-   * dialog — the operator would click ✕ and nothing would happen. The native
-   * `ask()` from the dialog plugin is a real modal; the browser path keeps the
-   * dev server usable.
-   */
-  const requestClose = async () => {
-    if (running) {
-      const message = 'Đang convert. Đóng panel sẽ KHÔNG dừng tiến trình '
-        + '(chạy tiếp ở nền).\nDùng nút Huỷ nếu muốn dừng hẳn.\n\nĐóng panel bây giờ?';
-      let ok = false;
-      if (api.isTauri) {
-        try {
-          const { ask } = await import('@tauri-apps/plugin-dialog');
-          ok = await ask(message, {
-            title: 'Convert đang chạy',
-            kind: 'warning',
-            okLabel: 'Đóng',
-            cancelLabel: 'Ở lại',
-          });
-        } catch { ok = window.confirm(message); }
-      } else {
-        ok = window.confirm(message);
-      }
-      if (!ok) return;
-    }
-    onClose();
-  };
+  const [closeChoice, setCloseChoice] = useState(false);
+  function requestClose() {
+    if (running) setCloseChoice(true);
+    else onClose();
+  }
 
   const totalBytes = files.filter((f) => picked.has(f.id)).reduce((a, f) => a + f.size_bytes, 0);
   const pct = overall.total > 0 ? (overall.done / overall.total) * 100 : 0;
@@ -464,9 +439,10 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
   const noteBad = /không|chưa|Permission|lỗi/i.test(noteText);
 
   return (
-    <div className="cv-modal" data-testid="convert-modal"
-         onMouseDown={(e) => { if (e.target === e.currentTarget) void requestClose(); }}>
-    <section className="cvpanel" data-testid="convert-panel">
+    <Modal className="cv-modal" data-testid="convert-modal" aria-labelledby="cv-title"
+           onDismiss={requestClose}
+           onMouseDown={(event) => { if (event.target === event.currentTarget) requestClose(); }}>
+    <section className="cvpanel" data-testid="convert-panel" tabIndex={-1} data-modal-focus>
 
       <header className="cv-head">
         <span className="cv-mark" aria-hidden="true">
@@ -477,7 +453,7 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
             <circle cx="17.6" cy="15.7" r="2.7" fill="#dbe9ff" />
           </svg>
         </span>
-        <h4>CONVERT NHẠC</h4>
+        <h4 id="cv-title">CONVERT NHẠC</h4>
         <span className="cv-badge" data-testid="cv-count">{files.length}</span>
         <span className="spacer" />
         <span className={`cv-ff ${status?.ok ? 'ok' : 'bad'}`} data-testid="cv-ffmpeg"
@@ -580,6 +556,20 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
                 onClick={() => void start()}>Convert</button>
       </footer>
 
+      {running && closeChoice && (
+        <div className="cv-close-choice" role="alert" data-testid="cv-close-choice">
+          <p>Batch đang chạy. Bạn có thể để batch chạy nền hoặc huỷ batch.</p>
+          <div className="actions">
+            <button className="cv-btn" autoFocus onClick={() => setCloseChoice(false)}>Ở lại</button>
+            <button className="cv-btn" onClick={onClose}>Chạy nền</button>
+            <button className="cv-btn danger" onClick={() => {
+              setCloseChoice(false);
+              void doCancel();
+            }}>Huỷ batch</button>
+          </div>
+        </div>
+      )}
+
       {optsOpen && (
         <>
           <div className="cv-optmask" onClick={() => setOptsOpen(false)} />
@@ -620,6 +610,6 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
         </>
       )}
     </section>
-    </div>
+    </Modal>
   );
 }

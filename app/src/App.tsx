@@ -1,3 +1,4 @@
+import { modalIsOpen } from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, makeMock, type AudioDiag, type Cue, type CueInstance, type Snapshot } from './api';
 import { formatTimecode, applyNudge } from './timecode';
@@ -652,7 +653,7 @@ export default function App() {
   // keyboard: mirrors the reference's verified shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (toolPanel === 'document-images') return;
+      if (modalIsOpen()) return;
       const t = e.target as HTMLElement;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
       if (e.code === 'Space') { e.preventDefault(); snapRef.current.state === 'playing' ? pause() : play(); }
@@ -689,7 +690,7 @@ export default function App() {
     // V / C arm the timeline tool. Ignored while typing, so a cue name containing
   // "v" does not silently switch the pointer to select mode.
   const onToolKey = (e: KeyboardEvent) => {
-    if (toolPanel === 'document-images') return;
+    if (modalIsOpen()) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const el = e.target as HTMLElement | null;
     if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;

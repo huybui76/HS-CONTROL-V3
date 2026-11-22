@@ -1,3 +1,4 @@
+import { modalIsOpen } from './Modal';
 // Canvas timeline. The Phase 2 benchmark proved DOM-per-cue cannot scale; this
 // keeps a single canvas with binary-search culling and draws only what is visible.
 //
@@ -744,7 +745,7 @@ export default function Timeline({
   // Escape must dismiss the menu, and so must a click anywhere else in the app.
   useEffect(() => {
     if (!menu) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenu(null); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !modalIsOpen()) setMenu(null); };
     // A press on the menu itself must reach the item's click handler. Closing on
     // every pointerdown unmounted the menu between pointerdown and click, so
     // right-click → Add Cue never ran.

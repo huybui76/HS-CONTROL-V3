@@ -1,3 +1,4 @@
+import Modal from './Modal';
 import { guardProjectReplacement } from './projectReplacement';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ProjectStatus, type RateOption } from './api';
@@ -232,9 +233,10 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
       {rateErr && <span className="perr" data-testid="rate-err">{rateErr}</span>}
       {msg && <span className="pmsg" data-testid="proj-msg">{msg}</span>}
       {ask && (
-        <div className="modal-backdrop" data-testid="guard-modal">
+        <Modal className="modal-backdrop" data-testid="guard-modal" aria-labelledby="project-confirm-text"
+               onDismiss={() => { ask.resolve(false); setAsk(null); }}>
           <div className="modal">
-            <p>{ask.text}</p>
+            <p id="project-confirm-text">{ask.text}</p>
             <div className="actions">
               <button data-testid="guard-cancel"
                 onClick={() => { ask.resolve(false); setAsk(null); }}>
@@ -246,7 +248,7 @@ export default function ProjectBar({ onChanged }: { onChanged: () => void }) {
               </button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

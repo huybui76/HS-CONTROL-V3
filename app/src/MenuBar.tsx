@@ -1,3 +1,4 @@
+import { modalIsOpen } from './Modal';
 // Two-row chrome: menus + status on top, transport/tools below.
 //
 // The toolbar row is deliberately thin. Anything that is not needed while the
@@ -119,7 +120,7 @@ export default function MenuBar(p: Props) {
     const onDown = (e: PointerEvent) => {
       if (root.current && !root.current.contains(e.target as Node)) setOpen(null);
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(null); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !modalIsOpen()) setOpen(null); };
     document.addEventListener('pointerdown', onDown);
     window.addEventListener('keydown', onKey);
     return () => {

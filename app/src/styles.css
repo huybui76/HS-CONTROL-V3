@@ -111,8 +111,11 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .projbar .pname{color:var(--fg);margin-left:8px;font-variant-numeric:tabular-nums}
 .projbar .dirty{color:var(--amber);font-size:14px;line-height:1}
 .projbar .pmsg{color:var(--dim);margin-left:8px}
-.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;
+.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);
   align-items:center;justify-content:center;z-index:999}
+.modal-backdrop[open],.cv-modal[open]{display:flex}
+.modal-backdrop,.cv-modal{width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;color:inherit}
+.modal-backdrop::backdrop,.cv-modal::backdrop{background:transparent}
 .modal{background:var(--panel);border:1px solid var(--line);border-radius:8px;
   padding:18px 20px;max-width:420px;box-shadow:0 12px 40px rgba(0,0,0,.6)}
 .modal p{margin:0 0 16px;font-size:13px;line-height:1.45;color:var(--fg)}
@@ -1310,7 +1313,7 @@ body.hs-dragging * {
    not cost list rows. Secondary switches live behind the gear. The panel floats
    over the workspace, so opening it never reflows the timeline.
    --------------------------------------------------------------------------- */
-.cv-modal{position:fixed;inset:0;z-index:120;display:flex;align-items:center;
+.cv-modal{position:fixed;inset:0;z-index:120;align-items:center;
   justify-content:center;padding:22px;background:rgba(4,6,9,.48)}
 .cvpanel{position:relative;flex:0 0 auto;display:flex;flex-direction:column;
   background:#0c0e12;width:440px;height:374px;max-width:94vw;max-height:88vh;
@@ -1480,3 +1483,8 @@ body.hs-dragging * {
   font:700 6.5px ui-monospace;letter-spacing:.4px;vertical-align:1px;font-style:normal}
 .lc-tag.midi{border:1px solid #4a3670;color:#dcc2f4;background:#1a1224}
 .lc-tag.osc{border:1px solid #2f6bd8;color:#a8ccff;background:#152036}
+
+.cv-close-choice{position:absolute;inset:auto 10px 46px;z-index:4;padding:12px;
+  background:#171b23;border:1px solid #495364;border-radius:6px;color:#d5dae1}
+.cv-close-choice p{margin:0 0 8px}
+.cv-close-choice .actions{display:flex;justify-content:flex-end;gap:6px}

@@ -1,3 +1,4 @@
+import Modal from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type DocumentInfo, type DocumentImageProgress, type DocumentImageSettings, type DocumentMediaItem, type DocumentSize } from './api';
 import './documentImages.css';
@@ -35,7 +36,6 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
   onClose: () => void;
   onStatus: (message: string) => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const documents = useRef(new Map<string, number>());
   const busy = useRef(false);
   const [activity, setActivity] = useState<'opening' | 'exporting' | null>(null);
@@ -91,12 +91,6 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
   const visibleStatus = progress && activity === 'exporting'
     ? `${exportingName} · ${progress.completed}/${progress.total} ${outputUnit}`
     : status;
-
-  useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => { element?.close(); };
-  }, []);
 
   const addPaths = useCallback(async (paths: string[]) => {
     if (busy.current) return;
@@ -279,8 +273,8 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
   const exportLabel = mode === 'media' ? 'Tách media' : mode === 'images' ? 'Tách ảnh' : `Xuất ${format.toUpperCase()}`;
 
   return (
-    <dialog className="docimg" ref={dialog} aria-labelledby="docimg-title" data-testid="document-images-panel"
-      onCancel={event => { event.preventDefault(); requestClose(); }}>
+    <Modal className="docimg" aria-labelledby="docimg-title" data-testid="document-images-panel"
+      onDismiss={requestClose}>
       <header className="docimg-head">
         <span className="docimg-mark" aria-hidden="true">▧</span>
         <div><span>CÔNG CỤ</span><h2 id="docimg-title">Tài liệu thành ảnh</h2></div>
@@ -403,6 +397,6 @@ export default function DocumentImagesPanel({ onClose, onStatus }: {
           {activity === 'exporting' ? 'Đang xuất…' : exportLabel}
         </button>
       </footer>
-    </dialog>
+    </Modal>
   );
 }
