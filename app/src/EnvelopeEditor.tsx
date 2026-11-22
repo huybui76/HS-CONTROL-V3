@@ -52,11 +52,6 @@ export default function EnvelopeEditor({ points, durationFrames, fps, onChange }
   const draftRef = useRef<EnvPointDto[] | null>(null);
   /** A pointer-up that ended a drag must not also count as a click-to-add. */
   const dragged = useRef(false);
-  /** The last double-click consumed its two clicks; neither may add a point. */
-  const dbl = useRef(false);
-  /** The press started on a point, so its click must not add another one. */
-  const onPoint = useRef(false);
-
   const scale = useMemo(() => makeScale(durationFrames), [durationFrames]);
 
   // A block with no envelope is drawn as an empty grid, not as an error.
@@ -118,11 +113,7 @@ export default function EnvelopeEditor({ points, durationFrames, fps, onChange }
         onPointerCancel={() => { setDrag(null); setBoth(null); }}
         onPointerLeave={() => { if (drag !== null) release(); }}
         onClick={(e) => {
-          // The click that ends a drag, either click of a double-click, and a click
-          // on an existing point are all *not* "add a point" gestures.
           if (dragged.current) { dragged.current = false; return; }
-          if (dbl.current) { dbl.current = false; return; }
-          if (onPoint.current) { onPoint.current = false; return; }
           const { px, py } = pointer(e);
           onChange(editEnvelope(points, null, scale.at(px), scale.milli(py)));
         }}
@@ -149,17 +140,14 @@ export default function EnvelopeEditor({ points, durationFrames, fps, onChange }
             onPointerDown={(e) => {
               e.stopPropagation();
               dragged.current = false;
-              onPoint.current = true;
               setDrag(i);
               setBoth(shown);
             }}
+            onClick={(e) => { e.stopPropagation(); dragged.current = false; }}
             onDoubleClick={(e) => {
               e.stopPropagation();
-              dbl.current = true;
               setDrag(null);
               setBoth(null);
-              // Both clicks of the double-click were swallowed by the guard above;
-              // the removal itself is this commit.
               onChange(normaliseEnvelope(shown.filter((_, j) => j !== i)));
             }}
           />

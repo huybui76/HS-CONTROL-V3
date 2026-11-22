@@ -31,6 +31,10 @@ test('U01 isolates transport and selection while Convert is open', () => withBro
 
 function convertMock(finishBeforeReply, scenario) {
   const audio = scenario === 'audio';
+  const envelope = scenario === 'envelope';
+  const cues = envelope ? [{id:'float-cue',name:'Fader',mode:'float',osc_address:'/fader',args:[],enabled:true,duration_frames:30,color:'#aa66ee',folder_id:'main'}] : [];
+  const instances = envelope ? [{id:'env-block',cue_id:'float-cue',folder_id:'main',track:'v1',start_frame:10,duration_frames:30,mode:'float',enabled:true,envelope:[{at:0,value_milli:100},{at:20,value_milli:600}]}] : [];
+  const envelopeCommits = window.envelopeCommits = [];
   const files = ['one', 'two'].map(id => ({
     id, path: '/fixtures/' + id + '.mp3', relative_path: '', format:'mp3',
     duration_sec: 1, sample_rate: 48000, channels:2, bit_depth:null, size_bytes:6000, error:null,
@@ -77,11 +81,17 @@ function convertMock(finishBeforeReply, scenario) {
         }
         case "full_snapshot": return audio
           ? {active_folder:"b",playing_song:"a",folders:[{id:"a",name:"A",tracks:[]},{id:"b",name:"B",tracks:[]}],instances:[],clips:[],cues:[]}
-          : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:[]}],instances:[],clips:[],cues:[]};
+          : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:envelope ? [{id:"v1",name:"V1",kind:"video"}] : []}],instances,clips:[],cues};
         case 'transport': return audio
           ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
           : {frame:0,state:'stopped',rate:'30',revision:0};
-        case 'cues': return {revision:0,cues:[],instances:[],clips:[]};
+        case 'cues': return {revision:envelopeCommits.length,cues,instances:structuredClone(instances),clips:[]};
+        case 'set_instance_field':
+          if (args.field === 'envelope') {
+            envelopeCommits.push(args.value);
+            instances[0].envelope = args.value;
+          }
+          return;
         case 'project_status': return {package:null,dirty:false,name:'Fixture',revision:'0'};
         case "can_undo": return {undo:false,redo:false,depth:0};
         case 'available_rates': return [];
@@ -156,3 +166,35 @@ test('F04 adds audio at the viewed song playhead while another song plays', () =
     await until('!!window.audioPlacement');
     assert.deepEqual(await js('window.audioPlacement'), {mediaId:'media', track:'a1', startFrame:87, song:'b'});
   },1280,720,`(${convertMock})(false,"audio")`));
+
+
+test('F08 double-click removes a point and the next empty click adds one', () =>
+  withBrowser(async ({js,call,until,wait}) => {
+    const mouse = async (x,y,clickCount=1) => {
+      await call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',x,y,clickCount});
+      await call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',x,y,clickCount});
+    };
+    await until('Number(document.querySelector(".tlhud")?.dataset.zoom)>0');
+    const block = await js(`(() => {
+      const wrap=document.querySelector('.tlhud');
+      const rect=wrap.parentElement.querySelector('canvas').getBoundingClientRect();
+      return {x:rect.left+74+22*Number(wrap.dataset.zoom),y:rect.top+40};
+    })()`);
+    await mouse(block.x,block.y);
+    await until('!!document.querySelector("[data-testid=envelope-editor] circle")');
+    const point = await js(`(() => {
+      const rect=document.querySelector('[data-testid=envelope-editor] circle').getBoundingClientRect();
+      return {x:rect.x+rect.width/2,y:rect.y+rect.height/2};
+    })()`);
+    await mouse(point.x,point.y);
+    await mouse(point.x,point.y,2);
+    await until('window.envelopeCommits.some(points=>points.length===1)');
+    await until('document.querySelectorAll("[data-testid=envelope-editor] circle").length===1');
+    const empty = await js(`(() => {
+      const rect=document.querySelector('[data-testid=envelope-editor]').getBoundingClientRect();
+      return {x:rect.x+rect.width*0.5,y:rect.y+rect.height*0.35};
+    })()`);
+    await mouse(empty.x,empty.y);
+    await wait(200);
+    assert.equal(await js('window.envelopeCommits.at(-1).length'),2);
+  },1280,720,`(${convertMock})(false,"envelope")`));
