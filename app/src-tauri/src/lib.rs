@@ -113,6 +113,7 @@ pub struct Inner {
     pub ltc_capture: Option<showcore::ltc_capture::LtcCapture>,
     /// True when incoming timecode is allowed to drive the transport.
     pub chase_enabled: bool,
+    last_ltc_sequence: Option<u64>,
     /// Monotonic document revision; the UI refetches the cue list when it changes.
     pub revision: u64,
     /// Undo/redo with gesture coalescing.
@@ -494,12 +495,20 @@ fn update_ltc_chase(
     engine: &mut PlaybackEngine,
     capture: Option<&showcore::ltc_input::LtcState>,
     rate: showcore::time::Rate,
-) -> Option<showcore::chase::ChaseAction> {
-    let frame = capture.filter(|state| state.seq() != 0 && state.is_live(500))
-        .and_then(|state| state.latest());
-    match frame {
-        Some(frame) => ltc_position(&frame, rate).map(|position| engine.chase_from_timecode(position, 0)),
-        None => engine.chase_signal_lost(),
+    last_sequence: &mut Option<u64>,
+) -> (bool, Option<showcore::chase::ChaseAction>) {
+    let latest = capture.and_then(|state| state.latest_fresh(500));
+    match latest {
+        Some((sequence, _)) if *last_sequence == Some(sequence) => (true, None),
+        Some((sequence, frame)) => {
+            let Some(position) = ltc_position(&frame, rate) else { return (false, None) };
+            *last_sequence = Some(sequence);
+            (true, Some(engine.chase_from_timecode(position, 0)))
+        }
+        None => {
+            *last_sequence = None;
+            (false, engine.chase_signal_lost())
+        }
     }
 }
 
@@ -859,12 +868,12 @@ fn spawn_tick_thread(
                     // Chase runs BEFORE the playing check: incoming timecode is what
                     // starts the transport in the first place. Nesting this inside
                     // "if playing" made chase dead code from a stopped state.
-                    let chase_action = if g.chase_enabled {
-                        let rate = g.project.rate;
-                        let capture = g.ltc_capture.as_ref().map(|cap| cap.state.clone());
-                        update_ltc_chase(&mut g.engine, capture.as_deref(), rate)
+                    let (can_tick, chase_action) = if g.chase_enabled {
+                        let g = &mut *g;
+                        let capture = g.ltc_capture.as_ref().map(|cap| cap.state.as_ref());
+                        update_ltc_chase(&mut g.engine, capture, g.project.rate, &mut g.last_ltc_sequence)
                     } else {
-                        None
+                        (true, None)
                     };
                     match chase_action {
                         Some(showcore::chase::ChaseAction::Start) => g.publish_transport_start(),
@@ -877,8 +886,7 @@ fn spawn_tick_thread(
                     g.publish_audio_position();
                     if g.audio_worker.is_none() { g.set_audible_now(); }
 
-                    if (!g.chase_enabled || chase_action.is_some())
-                        && g.engine.clock().state() == showcore::TransportState::Playing
+                    if can_tick && g.engine.clock().state() == showcore::TransportState::Playing
                     {
                         let _ = g.engine.tick(&mut pending);
                     }
@@ -2860,6 +2868,7 @@ fn ltc_start(st: State<AppState>, device: String, chase: Option<bool>) -> Result
         "device": cap.device_name, "sample_rate": cap.sample_rate, "channels": cap.channels,
     });
     g.ltc_capture = Some(cap);
+    g.last_ltc_sequence = None;
     g.engine.reset_chase_tracking();
     g.chase_enabled = chase.unwrap_or(false);
     Ok(info)
@@ -2870,13 +2879,17 @@ fn ltc_stop(st: State<AppState>) {
     let mut g = st.lock();
     if let Some(mut c) = g.ltc_capture.take() { c.stop(); }
     g.chase_enabled = false;
+    g.last_ltc_sequence = None;
     g.engine.reset_chase_tracking();
 }
 
 #[tauri::command]
 fn ltc_set_chase(st: State<AppState>, enabled: bool) {
     let mut g = st.lock();
-    if !enabled { g.engine.reset_chase_tracking(); }
+    if !enabled {
+        g.last_ltc_sequence = None;
+        g.engine.reset_chase_tracking();
+    }
     g.chase_enabled = enabled;
     g.project.ltc.chase = enabled;
     g.touch_performance();
@@ -4415,7 +4428,7 @@ fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool
 
 
 fn initial_inner(project: Project, engine: PlaybackEngine) -> Inner {
-    Inner { engine, project, next_id: 0, package: None, saved_hash: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default() }
+    Inner { engine, project, next_id: 0, package: None, saved_hash: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default() }
 }
 
 pub fn run() {
@@ -4536,6 +4549,38 @@ pub fn run() {
 #[cfg(test)]
 mod output_transport_tests {
     use super::*;
+
+    #[test]
+    fn ltc_one_decoded_sequence_does_not_pull_the_transport_back() {
+        use showcore::{chase::ChaseAction, ltc::{encode_sequence, LtcDecoder},
+            ltc_input::LtcState, time::Rate};
+        let rate = Rate::FPS_30;
+        let capture = LtcState::new();
+        capture.feed(&mut LtcDecoder::new(48_000, rate),
+            &encode_sequence(&[(0, 0, 3, 10, false)], 48_000, rate));
+        let input = ltc_position(&capture.latest().unwrap(), rate).unwrap();
+        let mut engine = PlaybackEngine::new(Project::new("LTC timing fixture"), 0);
+        let mut last_sequence = None;
+        assert_eq!(update_ltc_chase(&mut engine, Some(&capture), rate, &mut last_sequence),
+            (true, Some(ChaseAction::Start)));
+        let input_sequence = capture.seq();
+        let mut max_rewind = 0;
+        for elapsed_frames in 1..=13 {
+            let expected = input + elapsed_frames;
+            engine.set_frame_for_test(expected);
+            assert_eq!(update_ltc_chase(&mut engine, Some(&capture), rate, &mut last_sequence),
+                (true, None));
+            max_rewind = max_rewind.max(expected.saturating_sub(engine.clock().frame()));
+        }
+        assert_eq!(capture.seq(), input_sequence);
+        let (observations, jumps, slews) = engine.chase_stats();
+        eprintln!("LTC sequence={input_sequence} polls=14 frames_seen={observations} jumps={jumps} slews={slews} max_rewind={max_rewind}");
+        assert_eq!((observations, jumps, max_rewind), (1, 0, 0));
+        capture.feed(&mut LtcDecoder::new(48_000, rate),
+            &encode_sequence(&[(0, 0, 3, 23, false)], 48_000, rate));
+        assert!(update_ltc_chase(&mut engine, Some(&capture), rate, &mut last_sequence).1.is_some());
+        assert_eq!(engine.chase_stats().0, 2);
+    }
 
     #[test]
     fn midi_delayed_drain_preserves_separate_receive_times() {
@@ -4803,7 +4848,9 @@ mod output_transport_tests {
         let mut engine = PlaybackEngine::new(project, 0);
         engine.enable_osc_destination("127.0.0.1", 7001);
         engine.set_mode(OutputMode::Live);
-        assert_eq!(update_ltc_chase(&mut engine, Some(&capture), rate), Some(ChaseAction::Start));
+        let mut last_sequence = None;
+        assert_eq!(update_ltc_chase(&mut engine, Some(&capture), rate, &mut last_sequence),
+            (true, Some(ChaseAction::Start)));
         let mut sink = PendingOsc::default();
         engine.tick(&mut sink);
         assert_eq!(sink.0.len(), 1);
@@ -4812,9 +4859,10 @@ mod output_transport_tests {
 
         std::thread::sleep(std::time::Duration::from_millis(520));
         assert!(!capture.is_live(500));
-        assert_eq!(update_ltc_chase(&mut engine, Some(&capture), rate), Some(ChaseAction::Stop));
+        assert_eq!(update_ltc_chase(&mut engine, Some(&capture), rate, &mut last_sequence),
+            (false, Some(ChaseAction::Stop)));
         assert_eq!(engine.clock().state(), TransportState::Stopped);
-        assert_eq!(update_ltc_chase(&mut engine, Some(&capture), rate), None);
+        assert_eq!(update_ltc_chase(&mut engine, Some(&capture), rate, &mut last_sequence), (false, None));
         engine.drain_pending_manual(&mut sink);
         assert_eq!(sink.0.len(), 1);
         assert_eq!(sink.0[0].kind, EmissionKind::HoldEnd);

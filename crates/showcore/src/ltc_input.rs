@@ -14,10 +14,16 @@ use std::time::Instant;
 use crate::ltc::{LtcDecoder, LtcFrame};
 use crate::time::Rate;
 
+struct Observation {
+    frame: LtcFrame,
+    sequence: u64,
+    received: Instant,
+}
+
 /// Shared state between the capture callback and the UI/engine.
 pub struct LtcState {
     /// Most recent decoded frame, if any.
-    latest: Mutex<Option<LtcFrame>>,
+    latest: Mutex<Option<Observation>>,
     /// Monotonic sequence number, bumped on every decoded frame.
     seq: AtomicU64,
     /// True when a signal is present (a frame decoded recently).
@@ -26,8 +32,6 @@ pub struct LtcState {
     total: AtomicU64,
     /// Frames rejected by the decoder.
     rejected: AtomicU64,
-    /// Instant of the last decoded frame.
-    last_at: Mutex<Option<Instant>>,
     /// Peak input level, for a "is there a signal at all" indicator.
     peak: Mutex<f32>,
 }
@@ -40,12 +44,21 @@ impl LtcState {
             present: AtomicBool::new(false),
             total: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
-            last_at: Mutex::new(None),
             peak: Mutex::new(0.0),
         })
     }
 
-    pub fn latest(&self) -> Option<LtcFrame> { self.latest.lock().unwrap().clone() }
+    pub fn latest(&self) -> Option<LtcFrame> {
+        self.latest.lock().unwrap().as_ref().map(|observation| observation.frame.clone())
+    }
+
+    /// Read a coherent frame and sequence from the same capture callback.
+    pub fn latest_fresh(&self, stale_ms: u64) -> Option<(u64, LtcFrame)> {
+        let latest = self.latest.lock().ok()?;
+        let observation = latest.as_ref()?;
+        (observation.received.elapsed().as_millis() <= stale_ms as u128)
+            .then(|| (observation.sequence, observation.frame.clone()))
+    }
     pub fn seq(&self) -> u64 { self.seq.load(Ordering::Relaxed) }
     pub fn total(&self) -> u64 { self.total.load(Ordering::Relaxed) }
     pub fn rejected(&self) -> u64 { self.rejected.load(Ordering::Relaxed) }
@@ -53,11 +66,8 @@ impl LtcState {
 
     /// True when a frame was decoded within `stale_ms`.
     pub fn is_live(&self, stale_ms: u64) -> bool {
-        let at = *self.last_at.lock().unwrap();
-        match at {
-            Some(t) => t.elapsed().as_millis() as u64 <= stale_ms,
-            None => false,
-        }
+        self.latest.lock().is_ok_and(|latest| latest.as_ref()
+            .is_some_and(|observation| observation.received.elapsed().as_millis() <= stale_ms as u128))
     }
 
     /// Feed mono samples directly. Used by the capture callback and by tests.
@@ -69,10 +79,10 @@ impl LtcState {
             }
             if let Some(f) = dec.push(*s) {
                 self.total.fetch_add(1, Ordering::Relaxed);
-                self.seq.fetch_add(1, Ordering::Relaxed);
+                let mut latest = self.latest.lock().unwrap();
+                let sequence = self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                *latest = Some(Observation { frame: f, sequence, received: Instant::now() });
                 self.present.store(true, Ordering::Relaxed);
-                *self.latest.lock().unwrap() = Some(f);
-                *self.last_at.lock().unwrap() = Some(Instant::now());
             }
         }
         // decay the peak so the meter falls when the signal stops
@@ -96,7 +106,6 @@ impl Default for LtcState {
             present: AtomicBool::new(false),
             total: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
-            last_at: Mutex::new(None),
             peak: Mutex::new(0.0),
         })
     }
