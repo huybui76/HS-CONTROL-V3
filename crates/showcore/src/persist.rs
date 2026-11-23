@@ -403,8 +403,80 @@ pub fn save_package(dir: &Path, project: &Project) -> Result<PathBuf, ProjectErr
     std::fs::create_dir_all(dir.join("media")).map_err(|e| ProjectError::Malformed(e.to_string()))?;
     let json = to_json(project)?;
     let final_path = dir.join(MANIFEST);
+    backup_v7(dir).map_err(io_error)?;
     write_atomic(&final_path, json.as_bytes()).map_err(io_error)?;
     Ok(final_path)
+}
+
+/// Preserve the unmodified package before publishing its new manifest.
+fn backup_v7(dir: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let manifest = match std::fs::read(dir.join(MANIFEST)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&manifest) else { return Ok(()) };
+    if raw["schema_version"].as_u64() != Some(7) { return Ok(()); }
+
+    let dir = dir.canonicalize()?;
+    let parent = dir.parent().ok_or(ErrorKind::InvalidInput)?;
+    let base = dir.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let staging = tempfile::Builder::new().prefix(".showproj-v7-backup-").tempdir_in(parent)?;
+    copy_package_contents(&dir, staging.path())?;
+    if std::fs::read(staging.path().join(MANIFEST))? != manifest {
+        return Err(std::io::Error::other("Manifest v7 đã thay đổi trong lúc sao lưu"));
+    }
+    let mut number: u64 = 1;
+    loop {
+        let mut name = base.to_os_string();
+        name.push(".v7.bak");
+        if number > 1 { name.push(format!(".{number}")); }
+        match publish_package(staging.path(), &parent.join(name)) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                number = number.checked_add(1).ok_or_else(|| std::io::Error::other("Hết tên bản sao v7"))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn copy_package_contents(source: &Path, destination: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            std::fs::create_dir(&target)?;
+            copy_package_contents(&entry.path(), &target)?;
+            std::fs::set_permissions(&target, entry.metadata()?.permissions())?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+            std::fs::File::open(&target)?.sync_all()?;
+        } else {
+            copy_package_link(&entry, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_package_link(entry: &std::fs::DirEntry, destination: &Path) -> std::io::Result<()> {
+    if !entry.file_type()?.is_symlink() {
+        return Err(std::io::Error::other(format!("Không hỗ trợ sao lưu {:?}", entry.path())));
+    }
+    let target = std::fs::read_link(entry.path())?;
+    #[cfg(unix)]
+    { std::os::unix::fs::symlink(target, destination) }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if entry.file_type()?.is_symlink_dir() {
+            std::os::windows::fs::symlink_dir(target, destination)
+        } else {
+            std::os::windows::fs::symlink_file(target, destination)
+        }
+    }
 }
 
 fn io_error(error: std::io::Error) -> ProjectError {
@@ -809,6 +881,34 @@ mod tests {
         save_package(&dir, &Project::new("Replacement manifest")).unwrap();
         assert!(!autosave_is_newer(&dir));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave6_first_in_place_save_preserves_the_v7_package() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Show.showproj");
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        let mut v7 = serde_json::to_value(Project::new("original")).unwrap();
+        v7["schema_version"] = 7.into();
+        let original = serde_json::to_vec(&v7).unwrap();
+        std::fs::write(dir.join(MANIFEST), &original).unwrap();
+        std::fs::write(dir.join("media/intro.wav"), b"fixture media").unwrap();
+        std::fs::write(dir.join("extra.txt"), b"fixture extra").unwrap();
+
+        let preexisting = root.path().join("Show.showproj.v7.bak");
+        std::fs::create_dir(&preexisting).unwrap();
+        std::fs::write(preexisting.join("sentinel"), b"keep").unwrap();
+        let loaded = load_package(&dir).unwrap();
+        assert_eq!(loaded.migrated_from, Some(7));
+        save_package(&dir, &loaded.project).unwrap();
+        assert_eq!(load_package(&dir).unwrap().migrated_from, None);
+        assert_eq!(std::fs::read(preexisting.join("sentinel")).unwrap(), b"keep");
+        let backup = root.path().join("Show.showproj.v7.bak.2");
+        assert_eq!(std::fs::read(backup.join(MANIFEST)).unwrap(), original);
+        assert_eq!(std::fs::read(backup.join("media/intro.wav")).unwrap(), b"fixture media");
+        assert_eq!(std::fs::read(backup.join("extra.txt")).unwrap(), b"fixture extra");
+        save_package(&dir, &loaded.project).unwrap();
+        assert!(!root.path().join("Show.showproj.v7.bak.3").exists());
     }
 
     #[test]
