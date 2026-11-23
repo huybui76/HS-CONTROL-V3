@@ -84,6 +84,7 @@ interface Settings {
   out_dir: string;
   keep_structure: boolean;
   keep_metadata: boolean;
+  keep_cover: boolean;
   on_conflict: ConvertOptions['on_conflict'];
   reveal_when_done: boolean;
 }
@@ -212,6 +213,8 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
   const [outDir, setOutDir] = useState(saved.out_dir ?? '');
   const [keepStructure, setKeepStructure] = useState(saved.keep_structure ?? true);
   const [keepMetadata, setKeepMetadata] = useState(saved.keep_metadata ?? false);
+  const [keepCover, setKeepCover] = useState(saved.keep_cover ?? true);
+  const supportsCover = format === 'mp3' || format === 'flac' || format === 'm4a';
   const [onConflict, setOnConflict] =
     useState<ConvertOptions['on_conflict']>(saved.on_conflict ?? 'rename');
   const [reveal, setReveal] = useState(saved.reveal_when_done ?? true);
@@ -240,11 +243,11 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
   useEffect(() => {
     const s: Settings = {
       format, quality: qualityByFormat, out_dir: outDir,
-      keep_structure: keepStructure, keep_metadata: keepMetadata,
+      keep_structure: keepStructure, keep_metadata: keepMetadata, keep_cover: keepCover,
       on_conflict: onConflict, reveal_when_done: reveal,
     };
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(s)); } catch { /* quota */ }
-  }, [format, qualityByFormat, outDir, keepStructure, keepMetadata, onConflict, reveal]);
+  }, [format, qualityByFormat, outDir, keepStructure, keepMetadata, keepCover, onConflict, reveal]);
 
   const refreshBatch = useCallback(async () => {
     const sequence = ++request.current;
@@ -395,7 +398,7 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
     try {
       await api.convertStart({
         format, quality, out_dir: outDir, keep_structure: keepStructure,
-        keep_metadata: keepMetadata, on_conflict: onConflict,
+        keep_metadata: keepMetadata, keep_cover: supportsCover && keepCover, on_conflict: onConflict,
         reveal_when_done: reveal,
       }, ids);
       await refreshBatch();
@@ -585,6 +588,12 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
                      checked={keepMetadata} disabled={running}
                      onChange={(e) => setKeepMetadata(e.target.checked)} />
               Giữ metadata
+            </label>
+            <label className="cv-chk">
+              <input type="checkbox" data-testid="cv-keep-cover"
+                     checked={supportsCover && keepCover} disabled={running || !supportsCover}
+                     onChange={(e) => setKeepCover(e.target.checked)} />
+              Giữ ảnh bìa
             </label>
             <div className="cv-prow">
               <span>TRÙNG TÊN</span>

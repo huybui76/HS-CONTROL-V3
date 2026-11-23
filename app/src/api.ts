@@ -306,6 +306,7 @@ export interface ConvertOptions {
   out_dir: string;
   keep_structure: boolean;
   keep_metadata: boolean;
+  keep_cover: boolean;
   on_conflict: ConvertConflict;
   reveal_when_done: boolean;
 }

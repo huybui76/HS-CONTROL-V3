@@ -60,6 +60,10 @@ impl OutFormat {
         }
     }
 
+    fn supports_cover(self) -> bool {
+        matches!(self, OutFormat::Mp3 | OutFormat::Flac | OutFormat::M4a)
+    }
+
     /// True when the format stores samples losslessly.
     #[allow(dead_code)]
     pub fn is_lossless(self) -> bool {
@@ -136,9 +140,13 @@ pub struct ConvertOptions {
     pub out_dir: String,
     pub keep_structure: bool,
     pub keep_metadata: bool,
+    #[serde(default = "default_keep_cover")]
+    pub keep_cover: bool,
     pub on_conflict: Conflict,
     pub reveal_when_done: bool,
 }
+
+fn default_keep_cover() -> bool { true }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbedFile {
@@ -153,6 +161,8 @@ pub struct ProbedFile {
     pub bit_depth: Option<u32>,
     #[serde(default)]
     pub pcm_float: bool,
+    #[serde(default)]
+    pub cover_stream: Option<u32>,
     pub size_bytes: u64,
     /// Set when the file could not be probed; the dialog shows it as an error row.
     pub error: Option<String>,
@@ -388,6 +398,7 @@ pub struct ProbeFacts {
     channels: u32,
     bit_depth: Option<u32>,
     pcm_float: bool,
+    cover_stream: Option<u32>,
 }
 
 /// Read the facts FFmpeg already reports, from `ffprobe -of json`.
@@ -405,9 +416,11 @@ pub fn parse_probe_json(json: &str) -> ProbeFacts {
             .filter(|d| d.is_finite() && *d >= 0.0)
             .unwrap_or(0.0);
     }
-    let stream = v.get("streams").and_then(|s| s.as_array()).and_then(|a| {
-        a.iter().find(|s| s.get("codec_type").and_then(|c| c.as_str()) == Some("audio"))
-    });
+    let streams = v["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
+    f.cover_stream = streams.iter()
+        .filter(|stream| stream["codec_type"] == "video" && stream["disposition"]["attached_pic"] == 1)
+        .find_map(|stream| u32::try_from(stream["index"].as_u64()?).ok());
+    let stream = streams.iter().find(|s| s["codec_type"] == "audio");
     if let Some(s) = stream {
         if f.format.is_empty() {
             f.format = s.get("codec_name").and_then(|c| c.as_str()).unwrap_or("").to_string();
@@ -450,6 +463,7 @@ fn probe_one(ffprobe: &Path, path: &Path, id: &str, rel: &str) -> ProbedFile {
         channels: 0,
         bit_depth: None,
         pcm_float: false,
+        cover_stream: None,
         size_bytes: size,
         error: None,
     };
@@ -473,6 +487,7 @@ fn probe_one(ffprobe: &Path, path: &Path, id: &str, rel: &str) -> ProbedFile {
             out.channels = facts.channels;
             out.bit_depth = facts.bit_depth;
             out.pcm_float = facts.pcm_float;
+            out.cover_stream = facts.cover_stream;
         }
         Err(e) => out.error = Some(e.to_string()),
     }
@@ -747,7 +762,7 @@ fn preset_kbps(q: &str, allowed: &[&str], fallback: &str) -> String {
 pub fn build_args(
     src: &Path, destination: &Path, format: OutFormat, quality: &str,
     src_bit_depth: Option<u32>, src_float: bool, sample_rate: u32, channels: u32, keep_metadata: bool,
-    ffmpeg_path: &Path,
+    ffmpeg_path: &Path, cover_stream: Option<u32>,
 ) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "-hide_banner".into(),
@@ -757,10 +772,13 @@ pub fn build_args(
         "-nostats".into(),
         "-y".into(),
         "-i".into(), src.display().to_string(),
-        // Video and subtitles are irrelevant to an audio conversion; an embedded
-        // cover is only carried when metadata is kept.
-        "-vn".into(),
     ];
+    if let Some(cover) = cover_stream.filter(|_| format.supports_cover()) {
+        a.extend(["-map".into(), "0:a:0".into(), "-map".into(), format!("0:{cover}"),
+            "-c:v".into(), "png".into(), "-disposition:v:0".into(), "attached_pic".into()]);
+    } else {
+        a.push("-vn".into());
+    }
     a.extend(codec_args(format, quality, src_bit_depth, src_float, sample_rate, channels));
     if keep_metadata {
         a.extend(["-map_metadata".into(), "0".into()]);
@@ -1399,7 +1417,8 @@ fn process_one(
     }
     let args = build_args(
         &src, dest, opts.format, &opts.quality, job.bit_depth, job.pcm_float,
-        job.sample_rate, job.channels, opts.keep_metadata, ffmpeg);
+        job.sample_rate, job.channels, opts.keep_metadata, ffmpeg,
+        if opts.keep_cover { job.cover_stream } else { None });
     emit(app, &job.id, FileStatus::Running, 0.0, run, None);
     // Throttle progress events to ~8/s per file. A 500-file run must not flood the
     // webview, and the dialog only shows whole percents anyway.
@@ -1567,6 +1586,51 @@ mod tests {
         assert_eq!(percent_of(5.0, 0.0), 0.0, "unknown duration is not a divide by zero");
     }
 
+    #[test]
+    #[ignore = "requires FFmpeg and FFprobe with MP3, FLAC and AAC encoders"]
+    fn b25_convert_preserves_synthetic_cover_and_tags_in_supported_containers() {
+        let tools = status_cmd();
+        assert!(tools.ok, "{tools:?}");
+        let ffmpeg = Path::new(&tools.ffmpeg);
+        let ffprobe = Path::new(&tools.ffprobe);
+        let root = tempfile::tempdir().unwrap();
+        let image = root.path().join("cover.png");
+        image::RgbImage::from_pixel(24, 24, image::Rgb([128, 16, 32])).save(&image).unwrap();
+        let source = root.path().join("source.flac");
+        let source_text = source.to_str().unwrap();
+        let create = run_capture(ffmpeg, &[
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.2",
+            "-i", image.to_str().unwrap(), "-map", "0:a:0", "-map", "1:v:0",
+            "-c:a", "flac", "-c:v", "png", "-disposition:v", "attached_pic",
+            "-metadata", "title=Wave 6 fixture", source_text,
+        ]).unwrap();
+        assert!(create.0, "{}", create.1);
+
+        let source_probe = probe_one(ffprobe, &source, "source", "source.flac");
+        assert_eq!(source_probe.cover_stream, Some(1));
+        for (format, keep_cover) in [
+            (OutFormat::Mp3, true), (OutFormat::Flac, true), (OutFormat::M4a, true),
+            (OutFormat::Wav, true), (OutFormat::Mp3, false),
+        ] {
+            let path = root.path().join(format!("test.{}", format.ext()));
+            let args = build_args(&source, &path, format, "original", Some(16), false, 44100, 1, true, ffmpeg,
+                source_probe.cover_stream.filter(|_| keep_cover));
+            let result = run_capture(ffmpeg, &args.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            assert!(result.0, "{}: {}", format.ext(), result.1);
+            let (ok, json) = run_capture(ffprobe, &[
+                "-v", "error", "-of", "json", "-show_streams", "-show_format", path.to_str().unwrap(),
+            ]).unwrap();
+            assert!(ok, "{json}");
+            let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let streams = data["streams"].as_array().unwrap();
+            assert_eq!(streams.iter().filter(|s| s["disposition"]["attached_pic"] == 1).count(),
+                usize::from(format.supports_cover() && keep_cover), "{}", format.ext());
+            assert!(data["format"]["tags"].as_object().is_some_and(|tags| tags.iter().any(
+                |(key, value)| key.eq_ignore_ascii_case("title") && value == "Wave 6 fixture"
+            )), "{}: {json}", format.ext());
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires FFmpeg installed in a standard macOS location"]
@@ -1680,12 +1744,12 @@ mod tests {
     fn metadata_flags_follow_the_checkbox() {
         let args = build_args(Path::new("/in/a.mp3"), Path::new("/out/a.wav"),
                               OutFormat::Wav, "original", None, false, 44100, 2, true,
-                              Path::new("/ffmpeg"));
+                              Path::new("/ffmpeg"), None);
         let i = args.iter().position(|a| a == "-map_metadata").unwrap();
         assert_eq!(args[i + 1], "0");
         let args = build_args(Path::new("/in/a.mp3"), Path::new("/out/a.wav"),
                               OutFormat::Wav, "original", None, false, 44100, 2, false,
-                              Path::new("/ffmpeg"));
+                              Path::new("/ffmpeg"), None);
         let i = args.iter().position(|a| a == "-map_metadata").unwrap();
         assert_eq!(args[i + 1], "-1");
     }
@@ -1694,7 +1758,7 @@ mod tests {
     fn ffmpeg_args_are_an_argument_vector_with_nostdin_and_progress() {
         let args = build_args(Path::new("/in/-dash name.mp3"), Path::new("/out/a.wav"),
                               OutFormat::Wav, "original", None, false, 44100, 2, false,
-                              Path::new("/ffmpeg"));
+                              Path::new("/ffmpeg"), None);
         assert!(args.contains(&"-nostdin".to_string()));
         assert!(args.iter().any(|a| a == "-progress"));
         assert!(args.contains(&"pipe:1".to_string()));
