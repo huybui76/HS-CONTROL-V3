@@ -218,8 +218,6 @@ fn sidecar_dirs() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             out.push(dir.to_path_buf());
-            // A macOS .app keeps helpers beside the executable in MacOS/.
-            out.push(dir.to_path_buf());
         }
     }
     if let Ok(res) = std::env::var("RESOURCE_DIR") {
@@ -228,34 +226,25 @@ fn sidecar_dirs() -> Vec<PathBuf> {
     out
 }
 
-/// Pick a program: sidecar first, then PATH.
-///
-/// A sidecar is preferred because an app bundle must not depend on whatever
-/// Homebrew happens to have installed on the operator's machine.
-pub fn locate(base: &str, triple: &str) -> Option<(PathBuf, &'static str)> {
-    let names = [
-        sidecar_name(base, triple, cfg!(windows)),
-        // A sidecar that was copied without the triple suffix (bundled resource).
-        if cfg!(windows) { format!("{base}.exe") } else { base.to_string() },
-    ];
+/// Enumerate candidates so a broken sidecar cannot hide a working install.
+fn candidates(base: &str, triple: &str) -> Vec<(PathBuf, &'static str)> {
+    let binary = if cfg!(windows) { format!("{base}.exe") } else { base.to_owned() };
+    let names = [sidecar_name(base, triple, cfg!(windows)), binary.clone()];
+    let mut paths = Vec::new();
     for dir in sidecar_dirs() {
-        for n in &names {
-            let p = dir.join(n);
-            if p.is_file() {
-                return Some((p, "sidecar"));
-            }
-        }
+        for name in &names { paths.push((dir.join(name), "sidecar")); }
     }
-    // Fall back to PATH: developers usually have Homebrew FFmpeg.
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let p = dir.join(if cfg!(windows) { format!("{base}.exe") } else { base.to_string() });
-            if p.is_file() {
-                return Some((p, "system"));
-            }
-        }
+    if let Some(path) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&path).filter(|directory| directory.is_absolute())
+            .map(|directory| (directory.join(&binary), "system")));
     }
-    None
+    #[cfg(target_os = "macos")]
+    for directory in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        paths.push((Path::new(directory).join(&binary), "system"));
+    }
+    let mut seen = HashSet::new();
+    paths.retain(|(path, _)| path.is_file() && seen.insert(path.clone()));
+    paths
 }
 
 /// Run a program capturing stdout, with a timeout-free blocking wait.
@@ -299,32 +288,68 @@ pub fn parse_encoders(listing: &str) -> Vec<String> {
 }
 
 pub fn status(triple: &str) -> FfmpegStatus {
-    let ff = locate("ffmpeg", triple);
-    let fp = locate("ffprobe", triple);
-    let (Some((ffmpeg, fsrc)), Some((ffprobe, _))) = (ff, fp) else {
-        return FfmpegStatus {
-            ok: false,
-            version: String::new(),
-            source: "none".into(),
-            formats: Vec::new(),
-            ffmpeg: String::new(),
-            ffprobe: String::new(),
-        };
+    status_with_candidates(candidates("ffmpeg", triple), candidates("ffprobe", triple))
+}
+
+fn check_output(program: &Path, args: &[&str]) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    use std::time::{Duration, Instant};
+
+    let mut output = tempfile::tempfile().ok()?;
+    let mut child = Command::new(program).args(args).stdin(Stdio::null())
+        .stdout(output.try_clone().ok()?).stderr(Stdio::null()).spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    output.seek(SeekFrom::Start(0)).ok()?;
+    let mut text = String::new();
+    output.take(1024 * 1024).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+fn status_with_candidates(
+    ff: impl IntoIterator<Item = (PathBuf, &'static str)>,
+    fp: impl IntoIterator<Item = (PathBuf, &'static str)>,
+) -> FfmpegStatus {
+    use std::io::Write;
+    let unavailable = || FfmpegStatus {
+        ok: false, version: String::new(), source: "none".into(), formats: Vec::new(),
+        ffmpeg: String::new(), ffprobe: String::new(),
     };
-    let version = run_capture(&ffmpeg, &["-hide_banner", "-version"])
-        .map(|(_, t)| t.lines().next().unwrap_or("").trim().to_string())
-        .unwrap_or_default();
-    let formats = run_capture(&ffmpeg, &["-hide_banner", "-encoders"])
-        .map(|(_, t)| parse_encoders(&t))
-        .unwrap_or_default();
-    let ok = !version.is_empty();
+    let Ok(mut sample) = tempfile::NamedTempFile::new() else { return unavailable() };
+    // Mono 8 kHz PCM with one silent 16-bit sample.
+    let pcm = b"RIFF&\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    if sample.write_all(pcm).is_err() { return unavailable(); }
+    let input = sample.path().to_string_lossy();
+    let ffmpeg = ff.into_iter().find_map(|(path, source)| {
+        let version = check_output(&path, &["-hide_banner", "-version"])?;
+        let version = version.lines().next()?.trim();
+        if !version.starts_with("ffmpeg version ") { return None; }
+        let formats = parse_encoders(&check_output(&path, &["-hide_banner", "-encoders"])?);
+        if formats.is_empty() { return None; }
+        check_output(&path, &["-nostdin", "-v", "error", "-i", &input, "-f", "null", "-"])?;
+        Some((path, source, version.to_owned(), formats))
+    });
+    let Some((ffmpeg, source, version, formats)) = ffmpeg else { return unavailable() };
+    let ffprobe = fp.into_iter().find_map(|(path, _)| {
+        let version = check_output(&path, &["-version"])?;
+        if !version.lines().next()?.starts_with("ffprobe version ") { return None; }
+        let json = check_output(&path, &["-v", "error", "-of", "json", "-show_streams", &input])?;
+        (parse_probe_json(&json).sample_rate == 8_000).then_some(path)
+    });
+    let Some(ffprobe) = ffprobe else { return unavailable() };
     FfmpegStatus {
-        ok,
-        version,
-        source: fsrc.to_string(),
-        formats,
-        ffmpeg: ffmpeg.display().to_string(),
-        ffprobe: ffprobe.display().to_string(),
+        ok: true, source: source.to_owned(), version, formats,
+        ffmpeg: ffmpeg.display().to_string(), ffprobe: ffprobe.display().to_string(),
     }
 }
 
@@ -1540,6 +1565,42 @@ mod tests {
         assert_eq!(percent_of(5.0, 10.0), 50.0);
         assert_eq!(percent_of(20.0, 10.0), 100.0, "an overshoot is clamped");
         assert_eq!(percent_of(5.0, 0.0), 0.0, "unknown duration is not a divide by zero");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires FFmpeg installed in a standard macOS location"]
+    fn b20_finds_installed_ffmpeg_with_finder_path() {
+        assert_eq!(std::env::var("PATH").as_deref(), Ok("/usr/bin:/bin"));
+        let found = status_cmd();
+        assert!(found.ok, "{found:?}");
+        assert!(found.formats.contains(&"wav".into()));
+        eprintln!("Minimal PATH discovered {} + {}", found.ffmpeg, found.ffprobe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b20_broken_binaries_cannot_mask_a_working_pair() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let executable = |name: &str, body: &str| {
+            let path = root.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let broken = executable("broken", "echo 'fake version on failure'; exit 1");
+        let broken_probe = executable("broken-probe", "if [ \"$1\" = '-version' ]; then echo 'ffprobe version fixture'; exit 0; fi; exit 1");
+        let ffmpeg = executable("good-ffmpeg", "case \"$*\" in *-version*) echo 'ffmpeg version fixture';; *-encoders*) echo ' A....D pcm_s16le';; esac");
+        let ffprobe = executable("good-ffprobe", r#"if [ "$1" = '-version' ]; then echo 'ffprobe version fixture'; else echo '{"streams":[{"codec_type":"audio","sample_rate":"8000","channels":1}]}'; fi"#);
+        let result = status_with_candidates(
+            [(broken.clone(), "sidecar"), (ffmpeg.clone(), "system")],
+            [(broken, "sidecar"), (broken_probe, "sidecar"), (ffprobe.clone(), "system")],
+        );
+        assert!(result.ok);
+        assert_eq!(result.ffmpeg, ffmpeg.display().to_string());
+        assert_eq!(result.ffprobe, ffprobe.display().to_string());
+        assert_eq!(result.formats, ["wav"]);
     }
 
     #[test]

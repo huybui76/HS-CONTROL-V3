@@ -466,7 +466,7 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
 
       {!status?.ok && status !== null && (
         <div className="cv-warn" data-testid="cv-no-ffmpeg">
-          Không thấy FFmpeg — đặt binary vào <code>binaries/</code> hoặc <code>brew install ffmpeg</code>
+          Cần FFmpeg và FFprobe dùng được. Trên macOS, chạy <code>brew install ffmpeg</code> hoặc đặt cả hai trong <code>Contents/MacOS</code> của app.
         </div>
       )}
 
