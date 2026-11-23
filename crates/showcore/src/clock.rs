@@ -140,10 +140,14 @@ impl ShowClock {
     }
 
     fn position_units(&self) -> u128 {
+        self.position_units_at(Instant::now())
+    }
+
+    fn position_units_at(&self, at: Instant) -> u128 {
         if self.state != TransportState::Playing {
             return self.anchor_units;
         }
-        let elapsed_ns = self.anchor_at.elapsed().as_nanos();
+        let elapsed_ns = at.saturating_duration_since(self.anchor_at).as_nanos();
         // units = elapsed_ns * (num/den) * (1 + trim) / 1e9 * RES
         //
         // The trim is folded into the numerator as (1_000_000 + ppm) to keep the
@@ -164,6 +168,12 @@ impl ShowClock {
 
     pub fn frame(&self) -> u64 {
         (self.position_units() / RES) as u64
+    }
+
+    /// Map input arrival time onto the current transport segment. Events older
+    /// than its most recent anchor are clamped to avoid recording before a seek.
+    pub fn frame_at(&self, at: Instant) -> u64 {
+        (self.position_units_at(at) / RES) as u64
     }
 
     /// Continuous position including sub-frame phase, for smooth UI and audio.

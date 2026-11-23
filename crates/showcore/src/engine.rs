@@ -1033,6 +1033,9 @@ impl PlaybackEngine {
     pub fn midi_ignored(&self) -> u64 {
         self.midi_listener.as_ref().map(|l| l.ignored()).unwrap_or(0)
     }
+    pub fn midi_received_at(&self, event: &crate::midi_in::MidiInEvent) -> Option<std::time::Instant> {
+        self.midi_listener.as_ref()?.received_at(event)
+    }
     pub fn midi_in_log(&self) -> &[crate::midi_in::MidiInEvent] { &self.midi_in_log }
 
     pub fn set_midi_recording(&mut self, on: bool) { self.midi_recording = on; }

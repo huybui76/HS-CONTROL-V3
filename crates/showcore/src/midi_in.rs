@@ -217,6 +217,9 @@ impl MidiListener {
     pub fn ignored(&self) -> u64 { self.shared.ignored.load(Ordering::Relaxed) }
     pub fn connected_ports(&self) -> Vec<String> { self.shared.connected.lock().unwrap().clone() }
     pub fn last_error(&self) -> Option<String> { self.shared.last_error.lock().unwrap().clone() }
+    pub fn received_at(&self, event: &MidiInEvent) -> Option<Instant> {
+        self.started.checked_add(std::time::Duration::try_from_secs_f64(event.at_secs).ok()?)
+    }
     pub fn uptime_secs(&self) -> f64 { self.started.elapsed().as_secs_f64() }
     pub fn port_names(&self) -> Vec<String> { self.conns.iter().map(|_| String::new()).collect() }
 }

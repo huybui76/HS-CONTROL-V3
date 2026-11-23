@@ -503,6 +503,13 @@ fn update_ltc_chase(
     }
 }
 
+fn midi_capture_frame(engine: &PlaybackEngine, song: &str, received: Option<std::time::Instant>) -> u64 {
+    match received {
+        Some(at) if engine.playing_song() == Some(song) => engine.clock().frame_at(at),
+        _ => engine.playhead(song),
+    }
+}
+
 fn with_autosave_snapshot<T, Job>(
     state: &Mutex<T>,
     snapshot: impl FnOnce(&T) -> Option<Job>,
@@ -703,7 +710,8 @@ fn spawn_tick_thread(
                             // nothing to arm and quietly learned nothing.
                             let mut created: Vec<String> = Vec::new();
                             if g.engine.midi_recording() {
-                                for gs in g.engine.record_midi_event(ev, frame) {
+                                let press_frame = midi_capture_frame(&g.engine, &song, g.engine.midi_received_at(ev));
+                                for gs in g.engine.record_midi_event(ev, press_frame) {
                                     if let Ok(id) = showcore::midi_record::apply(&mut g.project, &song, &gs) {
                                         touched = true;
                                         if let Some(id) = id {
@@ -4528,6 +4536,37 @@ pub fn run() {
 #[cfg(test)]
 mod output_transport_tests {
     use super::*;
+
+    #[test]
+    fn midi_delayed_drain_preserves_separate_receive_times() {
+        use std::time::{Duration, Instant};
+
+        let project = Project::new("MIDI timing fixture");
+        let mut engine = PlaybackEngine::new(project, 0);
+        engine.play_song_now("main");
+        engine.set_frame_for_test(0);
+        let started = Instant::now();
+        let received = [started + Duration::from_millis(5), started + Duration::from_millis(75)];
+        std::thread::sleep(Duration::from_millis(210));
+
+        engine.set_midi_recording(true);
+        let frames = received.map(|at| midi_capture_frame(&engine, "main", Some(at)));
+        let first = showcore::midi_in::decode("fixture", &[0x90, 60, 100], 0.005).unwrap();
+        let second = showcore::midi_in::decode("fixture", &[0x90, 61, 100], 0.075).unwrap();
+        let recorded = engine.record_midi_event(&first, frames[0]).into_iter().chain(
+            engine.record_midi_event(&second, frames[1])
+        ).map(|gesture| gesture.start_frame).collect::<Vec<_>>();
+        let expected = [0u64, 2];
+        let max_error = frames.into_iter().zip(expected).map(|(got, want)| got.abs_diff(want)).max().unwrap();
+        eprintln!("MIDI expected={expected:?} recorded={recorded:?} max_error={max_error}");
+        assert_eq!(recorded, frames);
+        assert!(max_error <= 1 && frames[0] < frames[1]);
+
+        engine.set_playhead("other", 42);
+        assert_eq!(midi_capture_frame(&engine, "other", Some(received[0])), 42);
+        engine.seek(90);
+        assert_eq!(midi_capture_frame(&engine, "main", Some(received[0])), 90);
+    }
 
     #[test]
     #[ignore = "large synthetic WAV for the B21 RSS and IPC measurement"]
