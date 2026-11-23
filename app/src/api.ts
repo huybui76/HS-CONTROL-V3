@@ -272,7 +272,7 @@ export interface MonitorLine {
 
 // ---- Convert nhạc ---------------------------------------------------------
 
-export type ConvertFormat = 'wav' | 'aiff' | 'flac' | 'mp3' | 'm4a' | 'ogg' | 'opus';
+export type ConvertFormat = 'wav' | 'aiff' | 'flac' | 'mp3' | 'm4a' | 'opus';
 export type ConvertConflict = 'rename' | 'overwrite' | 'skip';
 export type ConvertStatus =
   | 'waiting' | 'running' | 'done' | 'error' | 'skipped' | 'cancelled';

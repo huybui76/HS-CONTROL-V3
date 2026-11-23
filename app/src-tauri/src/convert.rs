@@ -29,7 +29,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 /// Audio extensions the dialog accepts. Lowercase; matching is case-insensitive.
 pub const AUDIO_EXTS: &[&str] = &[
-    "mp3", "wav", "flac", "m4a", "aac", "ogg", "oga", "aif", "aiff", "opus",
+    "mp3", "wav", "flac", "m4a", "aac", "aif", "aiff", "opus",
 ];
 
 /// How many FFmpeg processes may run at once. Two keeps a modern machine busy
@@ -45,7 +45,6 @@ pub enum OutFormat {
     Flac,
     Mp3,
     M4a,
-    Ogg,
     Opus,
 }
 
@@ -57,7 +56,6 @@ impl OutFormat {
             OutFormat::Flac => "flac",
             OutFormat::Mp3 => "mp3",
             OutFormat::M4a => "m4a",
-            OutFormat::Ogg => "ogg",
             OutFormat::Opus => "opus",
         }
     }
@@ -80,7 +78,6 @@ impl OutFormat {
             OutFormat::Flac => "flac",
             OutFormat::Mp3 => "mp3",
             OutFormat::M4a => "ipod",
-            OutFormat::Ogg => "ogg",
             OutFormat::Opus => "opus",
         }
     }
@@ -93,7 +90,6 @@ impl OutFormat {
             OutFormat::Flac => "flac",
             OutFormat::Mp3 => "libmp3lame",
             OutFormat::M4a => "aac",
-            OutFormat::Ogg => "libvorbis",
             OutFormat::Opus => "libopus",
         }
     }
@@ -155,6 +151,8 @@ pub struct ProbedFile {
     pub sample_rate: u32,
     pub channels: u32,
     pub bit_depth: Option<u32>,
+    #[serde(default)]
+    pub pcm_float: bool,
     pub size_bytes: u64,
     /// Set when the file could not be probed; the dialog shows it as an error row.
     pub error: Option<String>,
@@ -292,7 +290,7 @@ pub fn parse_encoders(listing: &str) -> Vec<String> {
     };
     let mut out = Vec::new();
     for f in [OutFormat::Wav, OutFormat::Aiff, OutFormat::Flac, OutFormat::Mp3,
-              OutFormat::M4a, OutFormat::Ogg, OutFormat::Opus] {
+              OutFormat::M4a, OutFormat::Opus] {
         if has(f.encoder_name()) {
             out.push(f.ext().to_string());
         }
@@ -364,6 +362,7 @@ pub struct ProbeFacts {
     sample_rate: u32,
     channels: u32,
     bit_depth: Option<u32>,
+    pcm_float: bool,
 }
 
 /// Read the facts FFmpeg already reports, from `ffprobe -of json`.
@@ -394,12 +393,21 @@ pub fn parse_probe_json(json: &str) -> ProbeFacts {
             .and_then(|x| x.parse::<u32>().ok())
             .unwrap_or(0);
         f.channels = s.get("channels").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-        f.bit_depth = s
-            .get("bits_per_raw_sample")
-            .or_else(|| s.get("bits_per_sample"))
-            .and_then(|x| x.as_str())
-            .and_then(|x| x.parse::<u32>().ok())
-            .filter(|b| *b > 0);
+        f.bit_depth = ["bits_per_raw_sample", "bits_per_sample"].iter().find_map(|field| {
+            let value = s.get(*field)?;
+            value.as_u64().and_then(|bits| u32::try_from(bits).ok())
+                .or_else(|| value.as_str()?.parse().ok()).filter(|bits| *bits > 0)
+        });
+        let codec = s["codec_name"].as_str().unwrap_or("");
+        let sample = s["sample_fmt"].as_str().unwrap_or("");
+        f.pcm_float = codec.starts_with("pcm_f")
+            || (!codec.starts_with("pcm_") && f.bit_depth.is_some() && matches!(sample, "flt" | "dbl"));
+        if f.bit_depth.is_none() && codec.starts_with("pcm_") {
+            f.bit_depth = match sample {
+                "u8" => Some(8), "s16" => Some(16), "s32" => Some(32),
+                "flt" => Some(32), "dbl" => Some(64), _ => None,
+            };
+        }
     }
     f
 }
@@ -416,6 +424,7 @@ fn probe_one(ffprobe: &Path, path: &Path, id: &str, rel: &str) -> ProbedFile {
         sample_rate: 0,
         channels: 0,
         bit_depth: None,
+        pcm_float: false,
         size_bytes: size,
         error: None,
     };
@@ -438,6 +447,7 @@ fn probe_one(ffprobe: &Path, path: &Path, id: &str, rel: &str) -> ProbedFile {
             out.sample_rate = facts.sample_rate;
             out.channels = facts.channels;
             out.bit_depth = facts.bit_depth;
+            out.pcm_float = facts.pcm_float;
         }
         Err(e) => out.error = Some(e.to_string()),
     }
@@ -481,7 +491,7 @@ pub fn probe_paths(
                 seen.push(key.clone());
                 out.push(probe_one(ffprobe, &file, &key, &rel));
             }
-        } else if p.is_file() {
+        } else if p.is_file() && !matches!(ext_of(&p).as_str(), "ogg" | "oga") {
             let key = p.display().to_string();
             if seen.contains(&key) { continue; }
             seen.push(key.clone());
@@ -622,11 +632,10 @@ fn plan_destination(
 /// Codec + bit-depth arguments for one output format.
 ///
 /// "original" is the default the operator sees. For a lossless container it keeps
-/// the source's bit depth (24-bit and float are preserved; anything else becomes
-/// 16-bit) and for a lossy one it picks a high-quality default bitrate, because a
+/// the source's integer/float PCM representation where WAV supports it and for a lossy one it picks a high-quality default bitrate, because a
 /// lossy format has no "original" to preserve.
 pub fn codec_args(
-    format: OutFormat, quality: &str, src_bit_depth: Option<u32>, sample_rate: u32, channels: u32,
+    format: OutFormat, quality: &str, src_bit_depth: Option<u32>, src_float: bool, sample_rate: u32, channels: u32,
 ) -> Vec<String> {
     let q = quality.trim().to_ascii_lowercase();
     let original = q.is_empty() || q == "original" || q == "keep";
@@ -634,10 +643,14 @@ pub fn codec_args(
     match format {
         OutFormat::Wav => {
             let codec = if original {
-                match src_bit_depth.unwrap_or(16) {
-                    0..=16 => "pcm_s16le",
-                    17..=24 => "pcm_s24le",
-                    _ => "pcm_f32le",
+                match (src_bit_depth.unwrap_or(if src_float { 32 } else { 16 }), src_float) {
+                    (0..=32, true) => "pcm_f32le",
+                    (_, true) => "pcm_f64le",
+                    (0..=8, false) => "pcm_u8",
+                    (9..=16, false) => "pcm_s16le",
+                    (17..=24, false) => "pcm_s24le",
+                    (25..=32, false) => "pcm_s32le",
+                    (_, false) => "pcm_s64le",
                 }
             } else if q.starts_with("24") {
                 "pcm_s24le"
@@ -678,10 +691,6 @@ pub fn codec_args(
             let br = if original { "256k".to_string() } else { preset_kbps(&q, &["128", "192", "256"], "256k") };
             a.extend(["-c:a".into(), "aac".into(), "-b:a".into(), br]);
         }
-        OutFormat::Ogg => {
-            let qv = if original { "q7".to_string() } else { vorbis_q(&q) };
-            a.extend(["-c:a".into(), "libvorbis".into(), "-q:a".into(), qv]);
-        }
         OutFormat::Opus => {
             let br = if original { "160k".to_string() } else { preset_kbps(&q, &["96", "128", "160", "192"], "160k") };
             a.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), br.clone()]);
@@ -706,24 +715,13 @@ fn preset_kbps(q: &str, allowed: &[&str], fallback: &str) -> String {
     fallback.to_string()
 }
 
-fn vorbis_q(q: &str) -> String {
-    let digits: String = q.chars().filter(|c| c.is_ascii_digit()).collect();
-    match digits.as_str() {
-        "3" => "q3".into(),
-        "5" => "q5".into(),
-        "7" => "q7".into(),
-        "9" => "q9".into(),
-        _ => "q7".into(),
-    }
-}
-
 /// The complete FFmpeg argument vector for one file.
 ///
 /// `destination` is the `.part` path: FFmpeg never writes the final name directly.
 #[allow(clippy::too_many_arguments)]
 pub fn build_args(
     src: &Path, destination: &Path, format: OutFormat, quality: &str,
-    src_bit_depth: Option<u32>, sample_rate: u32, channels: u32, keep_metadata: bool,
+    src_bit_depth: Option<u32>, src_float: bool, sample_rate: u32, channels: u32, keep_metadata: bool,
     ffmpeg_path: &Path,
 ) -> Vec<String> {
     let mut a: Vec<String> = vec![
@@ -738,7 +736,7 @@ pub fn build_args(
         // cover is only carried when metadata is kept.
         "-vn".into(),
     ];
-    a.extend(codec_args(format, quality, src_bit_depth, sample_rate, channels));
+    a.extend(codec_args(format, quality, src_bit_depth, src_float, sample_rate, channels));
     if keep_metadata {
         a.extend(["-map_metadata".into(), "0".into()]);
     } else {
@@ -1375,7 +1373,7 @@ fn process_one(
         }
     }
     let args = build_args(
-        &src, dest, opts.format, &opts.quality, job.bit_depth,
+        &src, dest, opts.format, &opts.quality, job.bit_depth, job.pcm_float,
         job.sample_rate, job.channels, opts.keep_metadata, ffmpeg);
     emit(app, &job.id, FileStatus::Running, 0.0, run, None);
     // Throttle progress events to ~8/s per file. A 500-file run must not flood the
@@ -1545,28 +1543,57 @@ mod tests {
     }
 
     #[test]
+    fn b18_ogg_is_excluded_even_when_a_file_is_passed_directly() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("clip.ogg");
+        std::fs::write(&file, []).unwrap();
+        let inputs = [file.display().to_string(), root.path().display().to_string()];
+        assert!(probe_paths(Path::new("unused"), &inputs, &HashMap::new(), true).is_empty());
+    }
+
+    #[test]
+    fn b18_original_wav_keeps_integer_and_float_pcm() {
+        use serde_json::json;
+        for (depth, raw, sample, source_codec, output_codec) in [
+            (json!(16), json!(null), "s16", "pcm_s16le", "pcm_s16le"),
+            (json!("24"), json!("0"), "s32", "pcm_s24le", "pcm_s24le"),
+            (json!(32), json!("32"), "s32", "pcm_s32le", "pcm_s32le"),
+            (json!(32), json!(null), "flt", "pcm_f32le", "pcm_f32le"),
+        ] {
+            let expected_depth = if source_codec == "pcm_s24le" { 24 } else if source_codec == "pcm_s16le" { 16 } else { 32 };
+            let probe = json!({"format":{"format_name":"wav"},"streams":[{
+                "codec_type":"audio","codec_name":source_codec,"sample_fmt":sample,
+                "bits_per_sample":depth,"bits_per_raw_sample":raw
+            }]});
+            let facts = parse_probe_json(&probe.to_string());
+            assert_eq!(facts.bit_depth, Some(expected_depth));
+            assert_eq!(codec_args(OutFormat::Wav, "original", facts.bit_depth, facts.pcm_float, 48000, 2)[1], output_codec);
+        }
+    }
+
+    #[test]
     fn wav_bit_depth_follows_the_source_when_keeping_original() {
-        let a = codec_args(OutFormat::Wav, "original", Some(24), 48000, 2);
+        let a = codec_args(OutFormat::Wav, "original", Some(24), false, 48000, 2);
         assert!(a.contains(&"pcm_s24le".to_string()));
-        let a = codec_args(OutFormat::Wav, "original", Some(16), 44100, 2);
+        let a = codec_args(OutFormat::Wav, "original", Some(16), false, 44100, 2);
         assert!(a.contains(&"pcm_s16le".to_string()));
-        let a = codec_args(OutFormat::Wav, "original", Some(32), 96000, 2);
+        let a = codec_args(OutFormat::Wav, "original", Some(32), true, 96000, 2);
         assert!(a.contains(&"pcm_f32le".to_string()));
-        let a = codec_args(OutFormat::Wav, "16", Some(24), 48000, 2);
+        let a = codec_args(OutFormat::Wav, "16", Some(24), false, 48000, 2);
         assert!(a.contains(&"pcm_s16le".to_string()));
     }
 
     #[test]
     fn aiff_uses_big_endian_pcm() {
-        assert!(codec_args(OutFormat::Aiff, "original", Some(16), 48000, 2)
+        assert!(codec_args(OutFormat::Aiff, "original", Some(16), false, 48000, 2)
                 .contains(&"pcm_s16be".to_string()));
-        assert!(codec_args(OutFormat::Aiff, "original", Some(24), 48000, 2)
+        assert!(codec_args(OutFormat::Aiff, "original", Some(24), false, 48000, 2)
                 .contains(&"pcm_s24be".to_string()));
     }
 
     #[test]
     fn flac_keeps_compression_and_caps_the_depth_at_24() {
-        let a = codec_args(OutFormat::Flac, "original", Some(32), 96000, 2);
+        let a = codec_args(OutFormat::Flac, "original", Some(32), false, 96000, 2);
         assert!(a.contains(&"flac".to_string()));
         assert!(a.contains(&"5".to_string()));
         assert!(a.contains(&"s32".to_string()), "24-bit uses s32 in FFmpeg");
@@ -1574,21 +1601,16 @@ mod tests {
 
     #[test]
     fn lossy_defaults_are_high_quality_and_presets_are_honoured() {
-        let mp3 = codec_args(OutFormat::Mp3, "original", None, 44100, 2);
+        let mp3 = codec_args(OutFormat::Mp3, "original", None, false, 44100, 2);
         assert!(mp3.contains(&"libmp3lame".to_string()));
         assert!(mp3.contains(&"320k".to_string()), "original means 320k for MP3");
-        let mp3 = codec_args(OutFormat::Mp3, "192", None, 44100, 2);
+        let mp3 = codec_args(OutFormat::Mp3, "192", None, false, 44100, 2);
         assert!(mp3.contains(&"192k".to_string()));
 
-        let m4a = codec_args(OutFormat::M4a, "original", None, 44100, 2);
+        let m4a = codec_args(OutFormat::M4a, "original", None, false, 44100, 2);
         assert!(m4a.contains(&"256k".to_string()));
 
-        let ogg = codec_args(OutFormat::Ogg, "original", None, 44100, 2);
-        assert!(ogg.contains(&"q7".to_string()));
-        let ogg = codec_args(OutFormat::Ogg, "5", None, 44100, 2);
-        assert!(ogg.contains(&"q5".to_string()));
-
-        let opus = codec_args(OutFormat::Opus, "original", None, 44100, 2);
+        let opus = codec_args(OutFormat::Opus, "original", None, false, 44100, 2);
         assert!(opus.contains(&"160k".to_string()));
         assert!(opus.contains(&"48000".to_string()), "Opus output is 48 kHz");
     }
@@ -1596,12 +1618,12 @@ mod tests {
     #[test]
     fn metadata_flags_follow_the_checkbox() {
         let args = build_args(Path::new("/in/a.mp3"), Path::new("/out/a.wav"),
-                              OutFormat::Wav, "original", None, 44100, 2, true,
+                              OutFormat::Wav, "original", None, false, 44100, 2, true,
                               Path::new("/ffmpeg"));
         let i = args.iter().position(|a| a == "-map_metadata").unwrap();
         assert_eq!(args[i + 1], "0");
         let args = build_args(Path::new("/in/a.mp3"), Path::new("/out/a.wav"),
-                              OutFormat::Wav, "original", None, 44100, 2, false,
+                              OutFormat::Wav, "original", None, false, 44100, 2, false,
                               Path::new("/ffmpeg"));
         let i = args.iter().position(|a| a == "-map_metadata").unwrap();
         assert_eq!(args[i + 1], "-1");
@@ -1610,7 +1632,7 @@ mod tests {
     #[test]
     fn ffmpeg_args_are_an_argument_vector_with_nostdin_and_progress() {
         let args = build_args(Path::new("/in/-dash name.mp3"), Path::new("/out/a.wav"),
-                              OutFormat::Wav, "original", None, 44100, 2, false,
+                              OutFormat::Wav, "original", None, false, 44100, 2, false,
                               Path::new("/ffmpeg"));
         assert!(args.contains(&"-nostdin".to_string()));
         assert!(args.iter().any(|a| a == "-progress"));
@@ -1634,7 +1656,7 @@ mod tests {
         assert_eq!(OutFormat::Flac.muxer(), "flac");
         assert_eq!(OutFormat::Mp3.muxer(), "mp3");
         assert_eq!(OutFormat::M4a.muxer(), "ipod");
-        assert_eq!(OutFormat::Ogg.muxer(), "ogg");
+        assert!(serde_json::from_str::<OutFormat>(r#""ogg""#).is_err());
         assert_eq!(OutFormat::Opus.muxer(), "opus");
     }
 

@@ -33,6 +33,7 @@ function convertMock(finishBeforeReply, scenario) {
   const audio = scenario === 'audio';
   const pasteSingle = scenario === 'paste-single';
   const documentExport = scenario === 'document';
+  const staleOgg = scenario === 'stale-ogg';
   const anchorAudit = scenario === 'anchor-audit';
   const quitOrder = window.quitOrder = [];
   let finishDocument;
@@ -66,7 +67,7 @@ function convertMock(finishBeforeReply, scenario) {
     }
   };
   window.requestNativeQuit = () => send('document-batch-quit-requested', null);
-  localStorage.setItem('hs.convert.settings',JSON.stringify({out_dir:'/fixtures/output'}));
+  localStorage.setItem('hs.convert.settings',JSON.stringify({out_dir:'/fixtures/output',format:staleOgg?'ogg':'wav'}));
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(_, id) { listeners.delete(id); } };
   window.__TAURI_INTERNALS__ = {
     metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},
@@ -97,7 +98,7 @@ function convertMock(finishBeforeReply, scenario) {
         case 'save_and_quit':
           quitOrder.push('quit');
           return;
-        case 'ffmpeg_status': return { ok:true, formats:['wav'] };
+        case 'ffmpeg_status': return { ok:true, formats:staleOgg?['ogg','wav']:['wav'] };
         case 'convert_files': return files;
         case 'convert_snapshot': return batch ? structuredClone(batch) : null;
         case 'convert_start': {
@@ -384,3 +385,12 @@ test('Wave 6 retains two physical presses one frame apart', () =>
     assert.deepEqual(await js('window.pressFrames'),[10,11]);
     assert.equal(await js('!!document.querySelector("[data-testid=dedupe-cues]")'),false);
   },1280,720,`(${convertMock})(false,"rapid-presses")`));
+
+
+test('B18 Convert drops an OGG preference saved by an older app', () =>
+  withBrowser(async browser => {
+    await openConvert(browser);
+    await browser.until(enabled('cv-convert'));
+    assert.equal(await browser.js('document.querySelector("[data-testid=cv-format]").value'), 'wav');
+    assert.equal(await browser.js('!!document.querySelector("[data-testid=cv-format] option[value=ogg]")'),false);
+  },1280,720,`(${convertMock})(false,"stale-ogg")`));

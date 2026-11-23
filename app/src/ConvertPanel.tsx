@@ -33,7 +33,6 @@ const FORMATS: { id: ConvertFormat; label: string }[] = [
   { id: 'flac', label: 'FLAC' },
   { id: 'mp3', label: 'MP3' },
   { id: 'm4a', label: 'M4A' },
-  { id: 'ogg', label: 'OGG' },
   { id: 'opus', label: 'Opus' },
 ];
 
@@ -67,13 +66,6 @@ const QUALITIES: Record<ConvertFormat, { id: string; label: string }[]> = {
     { id: '128', label: '128k' },
     { id: '192', label: '192k' },
     { id: '256', label: '256k' },
-  ],
-  ogg: [
-    { id: 'original', label: 'Gốc (q7)' },
-    { id: '3', label: 'q3' },
-    { id: '5', label: 'q5' },
-    { id: '7', label: 'q7' },
-    { id: '9', label: 'q9' },
   ],
   opus: [
     { id: 'original', label: 'Gốc (160k)' },
@@ -214,7 +206,7 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
   const [optsOpen, setOptsOpen] = useState(false);
 
   const [format, setFormat] = useState<ConvertFormat>(
-    (saved.format as ConvertFormat) ?? 'wav');
+    FORMATS.find(candidate => candidate.id === saved.format)?.id ?? 'wav');
   const [qualityByFormat, setQualityByFormat] = useState<Record<string, string>>(
     saved.quality ?? {});
   const [outDir, setOutDir] = useState(saved.out_dir ?? '');
@@ -326,7 +318,7 @@ export default function ConvertPanel({ onClose, onStatus }: Props) {
     const { open } = await import('@tauri-apps/plugin-dialog');
     const pickedPaths = await open({
       multiple: true, directory: false, title: 'Chọn file audio',
-      filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg', 'oga', 'aif', 'aiff', 'opus'] }],
+      filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'flac', 'm4a', 'aac', 'aif', 'aiff', 'opus'] }],
     });
     if (!pickedPaths) return;
     await addPaths(Array.isArray(pickedPaths) ? pickedPaths : [pickedPaths]);
