@@ -22,7 +22,7 @@ Nhánh `fix/wave5-ui` tạo từ `fix/wave4-midi-rec` tại `f3e5c12`. Commit n�
 
 Mỗi mục đã sửa có test thất bại trên mã cũ trước khi áp dụng bản sửa. Sau từng mục đã chạy `bash tools/check.sh`, `cargo test` cho `crates/showcore` và `app/src-tauri`, `npx tsc --noEmit` trong `app`, và bộ test frontend Node.
 
-Lần chạy cuối có 726 test showcore, 50 test Tauri, 192 test frontend Node và 15 test browser đạt, gồm test hiệu năng U04. Bộ Tauri mặc định bỏ qua ba test cần công cụ hoặc fixture ngoài. Hai test PDF dùng Poppler đã được chạy riêng và đạt. Test LibreOffice cần `HS_DOCUMENT_FIXTURES`.
+Lần chạy cuối có 726 test showcore, 50 test Tauri, 192 test frontend Node và 15 test browser đạt, gồm test hiệu năng U04. Bộ Tauri mặc định bỏ qua ba test cần công cụ hoặc fixture ngoài. Hai test PDF dùng Poppler đã được chạy riêng và đạt. Test LibreOffice cần `HS_DOCUMENT_FIXTURES`. Browser runner giới hạn thời gian kết nối DevTools và thử khởi động lại một lần nếu bước kết nối lỗi. Lượt chạy xác minh cuối qua 14 test browser thường và một test benchmark chạy riêng.
 
 ### Số đo U04
 

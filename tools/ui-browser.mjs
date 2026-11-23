@@ -3,7 +3,35 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
+class DevToolsStartupError extends Error {}
+
+function connectDebugger(socket) {
+  return new Promise((resolve, reject) => {
+    const fail = () => {
+      clearTimeout(timer);
+      reject(new DevToolsStartupError('Could not connect to browser DevTools'));
+    };
+    const timer = setTimeout(fail, 5000);
+    socket.onopen = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    socket.onerror = fail;
+  });
+}
+
 export async function withBrowser(test, width=1280, height=720, bootstrap) {
+  try {
+    await runBrowser(test, width, height, bootstrap);
+  } catch (error) {
+    // A fresh browser can stall its DevTools handshake. Only retry launch;
+    // failures after the connection, including application assertions, surface.
+    if (!(error instanceof DevToolsStartupError)) throw error;
+    await runBrowser(test, width, height, bootstrap);
+  }
+}
+
+async function runBrowser(test, width, height, bootstrap) {
   const profile=await mkdtemp(join(tmpdir(),'hs-ui-'));
   const browser=globalThis.process.env.HS_UI_BROWSER ?? '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
   const process=spawn(browser,
@@ -18,7 +46,7 @@ export async function withBrowser(test, width=1280, height=720, bootstrap) {
     if(!port) throw Error('Edge DevTools did not start');
     const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(5000)})).json();
     socket=new WebSocket(pages.find(page=>page.type==='page').webSocketDebuggerUrl);
-    await new Promise((ok,err)=>{socket.onopen=ok;socket.onerror=err;});
+    await connectDebugger(socket);
     let id=0;
     const pending=new Map();
     socket.onmessage=({data})=>{
