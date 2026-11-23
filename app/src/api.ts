@@ -529,7 +529,6 @@ export const api = {
   resolumeApplyClip: (cueId: string) =>
     call<void>('resolume_apply_clip', { cueId }),
   /** Merge true duplicate cues. Never touches a recorded cue. */
-  dedupeCues: () => call<number>('dedupe_cues'),
 
   // ---- monitor -----------------------------------------------------------
   monitorLog: (midi: boolean, osc: boolean, limit = 200) => call<{ lines: MonitorLine[]; midi_total: number; osc_total: number }>('monitor_log', { midi, osc, limit }),

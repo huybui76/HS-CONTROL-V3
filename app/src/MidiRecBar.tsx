@@ -23,14 +23,13 @@ interface Props {
   onRecord: (on: boolean) => void;
   onLearn: (cueId: string | null) => void;
   onScanResolume: () => void;
-  onDedupe: () => void;
   onAddRecordLane: () => void;
   onStatus: (s: string) => void;
 }
 
 export default function MidiRecBar({
   snap, armedPorts, recording, learning, selectedCueId,
-  onRecord, onLearn, onScanResolume, onDedupe, onAddRecordLane, onStatus,
+  onRecord, onLearn, onScanResolume, onAddRecordLane, onStatus,
 }: Props) {
   const [map, setMap] = useState<ResolumeMapDto | null>(null);
   const [busy, setBusy] = useState(false);
@@ -103,17 +102,6 @@ export default function MidiRecBar({
             .catch((e) => onStatus(`không học được: ${e}`));
         }}
       >Bấm = bản OSC</button>
-
-      <button
-        className="mr-btn"
-        data-testid="dedupe-cues"
-        title="gộp block trùng của cùng một cue trong vài frame (một lần bấm bị báo 2 lần); không đụng cue khác"
-        onClick={() => {
-          void api.dedupeCues()
-            .then((n) => onStatus(n > 0 ? `đã gộp ${n} block trùng` : 'không có gì trùng'))
-            .catch((e) => onStatus(`không dọn được: ${e}`));
-        }}
-      >Dọn trùng</button>
 
       <button className="mr-btn plus" data-testid="add-record-lane"
               title="thêm làn record" onClick={onAddRecordLane}>+R</button>

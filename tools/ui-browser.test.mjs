@@ -38,9 +38,17 @@ function convertMock(finishBeforeReply, scenario) {
   let finishDocument;
   window.finishDocument = () => finishDocument?.();
   const smpte = scenario === 'smpte';
-  const envelope = scenario === 'envelope' || smpte;
+  const rapidPresses = scenario === 'rapid-presses';
+  const envelope = scenario === 'envelope' || smpte || rapidPresses;
   const cues = envelope ? [{id:'float-cue',name:'Fader',mode:'float',osc_address:'/fader',args:[],enabled:true,duration_frames:30,color:'#aa66ee',folder_id:'main'}] : [];
   const instances = envelope ? [{id:'env-block',cue_id:'float-cue',folder_id:'main',track:'v1',start_frame:10,duration_frames:30,mode:'float',enabled:true,envelope:[{at:0,value_milli:100},{at:20,value_milli:600}]}] : [];
+  if (rapidPresses) {
+    instances[0].mode = 'trigger';
+    instances[0].duration_frames = 1;
+    instances[0].recorded = true;
+    instances.push({...instances[0], id:'second-press', start_frame:11, duration_frames:30});
+    window.pressFrames = instances.map(instance => instance.start_frame);
+  }
   const envelopeCommits = window.envelopeCommits = [];
   const smpteCommits = window.smpteCommits = [];
   const files = ['one', 'two'].map(id => ({
@@ -113,6 +121,7 @@ function convertMock(finishBeforeReply, scenario) {
         case "full_snapshot": return audio
           ? {active_folder:"b",playing_song:"a",folders:[{id:"a",name:"A",tracks:[]},{id:"b",name:"B",tracks:[]}],instances:[],clips:[],cues:[]}
           : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:envelope ? [{id:"v1",name:"V1",kind:"video"}] : []}],instances,clips:[],cues};
+        case 'dedupe_cues': window.pressFrames.pop(); return 1;
         case 'clips_paste': window.pasteFrame = args.frame; return [];
         case 'transport': return audio
           ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
@@ -366,3 +375,12 @@ for (const [scenario,frame] of [['audio',87],['paste-single',135]]) {
       assert.equal(await js('window.pasteFrame'),frame);
     },1280,720,`(${convertMock})(false,${JSON.stringify(scenario)})`));
 }
+
+
+test('Wave 6 retains two physical presses one frame apart', () =>
+  withBrowser(async ({js,until}) => {
+    await until('document.querySelector(".tlhud").textContent.includes("2 lần")');
+    await js('document.querySelector("[data-testid=dedupe-cues]")?.click()');
+    assert.deepEqual(await js('window.pressFrames'),[10,11]);
+    assert.equal(await js('!!document.querySelector("[data-testid=dedupe-cues]")'),false);
+  },1280,720,`(${convertMock})(false,"rapid-presses")`));

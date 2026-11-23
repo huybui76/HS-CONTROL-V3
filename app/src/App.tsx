@@ -913,7 +913,6 @@ export default function App() {
                 .catch((e) => setStatus(`không học được: ${e}`));
             }}
             onScanResolume={() => { /* the bar re-reads the map itself */ }}
-            onDedupe={() => { void refreshCues(); }}
             onAddRecordLane={() => addLane('record')}
             onStatus={setStatus}
           />

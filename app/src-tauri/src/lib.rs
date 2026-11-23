@@ -4167,44 +4167,6 @@ fn set_learn_window_ms(st: State<AppState>, ms: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Merge duplicate cues: same address, same start.
-///
-/// Two keys may legitimately share one Resolume address, each on its own row, so
-/// only blocks of the *same* cue are compared. A repeated report of one press —
-/// the key plus the `connect` Resolume echoes for it — leaves two blocks of one
-/// cue at one frame, and that is what this collapses. Distinct cues are never
-/// touched, so a MIDI row keeps its own blocks and a second key its own cue.
-#[tauri::command]
-fn dedupe_cues(st: State<AppState>) -> Result<usize, String> {
-    let mut g = st.lock();
-    let mut removed = 0usize;
-    edit(&mut g, |p| {
-        // Blocks within a few frames of each other on the *same* cue are one take
-        // reported twice (the key, then Resolume's `connect`). Grouping by exact
-        // frame missed the pairs that arrived a frame apart, which is the shape a
-        // take has when the transport is running.
-        let tol = (p.rate.nominal().max(1) as u64 / 16).max(2);
-        let mut keys: Vec<_> = p.instances.values().cloned().collect();
-        keys.sort_by(|a, b| a.start_frame.cmp(&b.start_frame).then(a.id.cmp(&b.id)));
-        let mut kept: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-        let mut doomed: Vec<String> = Vec::new();
-        for inst in &keys {
-            if !p.cues.contains_key(&inst.cue_id) { continue; }
-            match kept.get(&inst.cue_id) {
-                Some(at) if inst.start_frame.abs_diff(*at) <= tol => {
-                    doomed.push(inst.id.clone());
-                }
-                _ => { kept.insert(inst.cue_id.clone(), inst.start_frame); }
-            }
-        }
-        removed = doomed.len();
-        for id in doomed { p.remove_instance(&id); }
-        if removed > 0 { p.revision += 1; }
-        Ok(())
-    })?;
-    Ok(removed)
-}
-
 /// Turn capture on or off ("● Ghi" / "■ Dừng").
 #[tauri::command]
 fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
@@ -4436,7 +4398,7 @@ pub fn run() {
             add_osc_output, set_osc_output_field, remove_osc_output, ping_osc_output,
             midi_ports, midi_arm, midi_disarm, midi_record, midi_status,
             resolume_map, resolume_apply_clip, midi_learn_arm, midi_learn_status,
-            set_learn_window_ms, dedupe_cues,
+            set_learn_window_ms,
             monitor_log, clear_monitor,
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
             save_project, load_project, delete_project_file, save_and_quit,
