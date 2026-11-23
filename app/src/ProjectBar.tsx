@@ -3,7 +3,7 @@ import Modal from './Modal';
 import { ipcListeners } from './ipcListeners';
 import { guardProjectReplacement } from './projectReplacement';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type ProjectStatus, type RateOption } from './api';
+import { api, type ProjectStatus, type RateOption, type SmpteAnchor } from './api';
 
 // Project lifecycle: New / Open / Save / Save As, plus a visible dirty marker and
 // an explicit unsaved-changes guard. The reference app blocks on a modal at quit;
@@ -15,6 +15,7 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
 }) {
   const [st, setSt] = useState<ProjectStatus | null>(null);
   const [msg, setMsg] = useState('');
+  const [anchors, setAnchors] = useState<{ rows: SmpteAnchor[]; listing: boolean } | null>(null);
   const [recover, setRecover] = useState(false);
   const [rates, setRates] = useState<RateOption[]>([]);
   const [rateErr, setRateErr] = useState('');
@@ -103,7 +104,8 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
       if (!p) { setMsg('cancelled'); return; }
       const revision = await guardUnsaved();
       if (revision === null) return;
-      await api.load(String(p), revision);
+      const rows = await api.load(String(p), revision);
+      setAnchors(rows?.some(row => row.active) ? { rows, listing: false } : null);
       setMsg(`đã mở ${String(p).split('/').pop()}`);
       onChanged(); await refresh();
     } catch (e) { setMsg(`open failed: ${e}`); }
@@ -261,6 +263,28 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
       {st?.drop_frame && <span className="df" data-testid="df-on" title="drop-frame">DF</span>}
       {rateErr && <span className="perr" data-testid="rate-err">{rateErr}</span>}
       {msg && <span className="pmsg" data-testid="proj-msg">{msg}</span>}
+      {anchors && createPortal(
+        <Modal className="modal-backdrop" aria-labelledby="project-anchor-title" onDismiss={() => setAnchors(null)}>
+          <div className="modal smpte-anchor-modal">
+            <p id="project-anchor-title">Project có {anchors.rows.filter(row => row.active).length} mốc SMPTE đang hoạt động.</p>
+            {anchors.listing && <ul data-testid="smpte-anchor-list">
+              {anchors.rows.map(row => <li key={row.cue_id}>
+                {row.song || '—'} · {row.lanes.join(', ') || 'không có block'} · {row.name}
+                {' · '}{row.smpte} · {row.mode} · {row.address || '—'}
+                {' · '}{row.outputs.join(', ') || 'không có đích'}{!row.active && ' · không hoạt động'}
+              </li>)}
+            </ul>}
+            {!anchors.listing && <p data-testid="smpte-anchor-notice">
+              {anchors.rows.filter(row => row.active).length} mốc SMPTE có thể kích hoạt cue khi chạy bài.
+            </p>}
+            <div className="actions">
+              <button type="button" onClick={() => setAnchors(null)}>Đóng</button>
+              {!anchors.listing && <button type="button" data-testid="smpte-anchor-open"
+                onClick={() => setAnchors({ ...anchors, listing: true })}>Xem danh sách</button>}
+            </div>
+          </div>
+        </Modal>, document.body,
+      )}
       {ask && (
         <Modal className="modal-backdrop" data-testid="guard-modal" aria-labelledby="project-confirm-text"
                onDismiss={() => { ask.resolve(false); setAsk(null); }}>

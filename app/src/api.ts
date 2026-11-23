@@ -153,6 +153,19 @@ export interface LtcStatus {
   live: boolean; peak: number; chase_state: string;
 }
 
+export interface SmpteAnchor {
+  cue_id: string;
+  song: string;
+  lanes: string[];
+  name: string;
+  frame: number;
+  smpte: string;
+  mode: string;
+  address: string;
+  outputs: string[];
+  active: boolean;
+}
+
 export interface ProjectStatus {
   package: string | null;
   dirty: boolean;
@@ -609,5 +622,5 @@ export const api = {
   convertPause: () => call<void>('convert_pause'),
   convertResume: () => call<void>('convert_resume'),
   convertCancel: () => call<void>('convert_cancel'),
-  load: (path: string, revision: string) => call<void>('load_project', { path, revision }),
+  load: (path: string, revision: string) => call<SmpteAnchor[]>('load_project', { path, revision }),
 };

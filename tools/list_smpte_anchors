@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+exec cargo run --quiet --locked --manifest-path "$root/crates/showcore/Cargo.toml" --bin list_smpte_anchors -- "$@"

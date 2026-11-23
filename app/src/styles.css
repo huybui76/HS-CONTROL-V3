@@ -1499,3 +1499,5 @@ body.hs-dragging * {
   background:#171b23;border:1px solid #495364;border-radius:6px;color:#d5dae1}
 .cv-close-choice p{margin:0 0 8px}
 .cv-close-choice .actions{display:flex;justify-content:flex-end;gap:6px}
+
+.smpte-anchor-modal ul{max-height:50vh;overflow:auto;overflow-wrap:anywhere;padding-left:20px}

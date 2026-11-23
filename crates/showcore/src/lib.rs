@@ -7,6 +7,7 @@
 //!   * all external output passes through [`router`] so SAFE/LIVE is enforced
 //!     in exactly one place.
 
+pub mod anchor_audit;
 pub mod audio;
 pub mod clock;
 pub mod cue_list;

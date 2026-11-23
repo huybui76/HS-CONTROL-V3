@@ -3090,9 +3090,10 @@ fn save_and_quit(
 }
 
 #[tauri::command]
-fn load_project(st: State<AppState>, path: String, revision: String) -> Result<(), String> {
+fn load_project(st: State<AppState>, path: String, revision: String) -> Result<Vec<showcore::anchor_audit::AnchorRow>, String> {
     require_project_revision(&st.lock(), Some(&revision))?;
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+    let anchors = showcore::anchor_audit::list(&l.project);
     let saved_hash = showcore::persist::project_content_hash(&l.project).map_err(|e| e.to_string())?;
     let mut g = st.lock();
     require_project_revision(&g, Some(&revision))?;
@@ -3115,7 +3116,7 @@ fn load_project(st: State<AppState>, path: String, revision: String) -> Result<(
     g.reset_learn();
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
-    Ok(())
+    Ok(anchors)
 }
 
 #[derive(serde::Serialize)]

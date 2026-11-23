@@ -32,6 +32,7 @@ test('U01 isolates transport and selection while Convert is open', () => withBro
 function convertMock(finishBeforeReply, scenario) {
   const audio = scenario === 'audio';
   const documentExport = scenario === 'document';
+  const anchorAudit = scenario === 'anchor-audit';
   const quitOrder = window.quitOrder = [];
   let finishDocument;
   window.finishDocument = () => finishDocument?.();
@@ -65,7 +66,12 @@ function convertMock(finishBeforeReply, scenario) {
       if (command.startsWith('convert_')) calls.push(command);
       switch(command){
         case 'plugin:event|listen': { const id=next++; listeners.set(id,args); return id; }
-        case 'plugin:dialog|open': return args.options.directory ? '/fixtures/result' : ['/fixtures/one.pdf'];
+        case 'plugin:dialog|open': if (anchorAudit) return '/fixtures/anchored.showproj';
+          return args.options.directory ? '/fixtures/result' : ['/fixtures/one.pdf'];
+        case 'load_project': return [{
+          cue_id:'cue', song:'Bài thử', lanes:['V1'], name:'Cue thử', smpte:'00:00:12;04',
+          mode:'trigger', address:'/clip', outputs:['A (127.0.0.1:7000)'], active:true,
+        }];
         case 'document_open': return {id:1,pages:[{width:1280,height:720}]};
         case 'document_preview': return {size:{width:1280,height:720},url:''};
         case 'document_export':
@@ -330,3 +336,16 @@ for (const choice of ['wait', 'cancel', 'native']) {
         ? ['stage','cancel','cleanup','quit'] : ['stage','cleanup','quit']);
     },1280,720,`(${convertMock})(false,"document")`));
 }
+
+
+test('Wave 6 opening a project warns once and can show its SMPTE anchors', () =>
+  withBrowser(async ({js,until}) => {
+    await js('Array.from(document.querySelectorAll(".mtop")).find(e=>e.textContent==="File").click()');
+    await js('document.querySelector("[data-testid=proj-open]").click()');
+    await until('document.querySelector("[data-testid=proj-msg]").textContent.includes("anchored.showproj")');
+    assert.match(await js('document.querySelector("[data-testid=smpte-anchor-notice]")?.textContent ?? ""'), /1.*SMPTE/);
+    await js('document.querySelector("[data-testid=smpte-anchor-open]").click()');
+    assert.match(await js('document.querySelector("[data-testid=smpte-anchor-list]")?.textContent ?? ""'),
+      /Bài thử.*V1.*Cue thử.*00:00:12;04.*\/clip/s);
+    assert.equal(await js('!!document.querySelector("[data-testid=smpte-anchor-notice]")'),false);
+  },1280,720,`(${convertMock})(false,"anchor-audit")`));
