@@ -27,6 +27,57 @@ pub struct PeakPyramid {
     pub levels: Vec<Vec<(f32, f32)>>,
 }
 
+/// Incrementally collect min/max pairs, merging adjacent bins when the estimate
+/// was too short or absent. The number of stored pairs stays bounded.
+pub struct PeakBuilder {
+    bins: Vec<(f32, f32)>,
+    limit: usize,
+    width: u64,
+    partial: (f32, f32),
+    partial_frames: u64,
+    frames: u64,
+}
+
+impl PeakBuilder {
+    pub fn new(estimated_frames: u64, limit: usize) -> Self {
+        let limit = limit.max(2) & !1;
+        Self {
+            bins: Vec::with_capacity(limit), limit,
+            width: estimated_frames.div_ceil(limit as u64).max(1),
+            partial: (f32::MAX, f32::MIN), partial_frames: 0, frames: 0,
+        }
+    }
+
+    pub fn push(&mut self, sample: f32) {
+        if self.bins.len() == self.limit {
+            for i in 0..self.limit / 2 {
+                let a = self.bins[i * 2];
+                let b = self.bins[i * 2 + 1];
+                self.bins[i] = (a.0.min(b.0), a.1.max(b.1));
+            }
+            self.bins.truncate(self.limit / 2);
+            self.width = self.width.saturating_mul(2);
+        }
+        self.partial.0 = self.partial.0.min(sample);
+        self.partial.1 = self.partial.1.max(sample);
+        self.frames += 1;
+        self.partial_frames += 1;
+        if self.partial_frames == self.width { self.flush(); }
+    }
+
+    fn flush(&mut self) {
+        self.bins.push(self.partial);
+        self.partial = (f32::MAX, f32::MIN);
+        self.partial_frames = 0;
+    }
+
+    pub fn finish(mut self, sample_rate: u32) -> PeakPyramid {
+        if self.partial_frames != 0 { self.flush(); }
+        if self.bins.is_empty() { self.bins.push((0.0, 0.0)); }
+        PeakPyramid::from_bins(self.bins, self.frames, sample_rate)
+    }
+}
+
 impl PeakPyramid {
     /// Build from interleaved or mono f32 samples.
     ///
@@ -35,7 +86,6 @@ impl PeakPyramid {
         let total = mono.len() as u64;
         let base_bins = base_bins.max(1).min(mono.len().max(1));
 
-        let mut levels: Vec<Vec<(f32, f32)>> = Vec::new();
         let mut cur: Vec<(f32, f32)> = Vec::with_capacity(base_bins);
         if mono.is_empty() {
             return PeakPyramid { sample_rate, total_samples: 0, levels: vec![vec![(0.0, 0.0)]] };
@@ -51,6 +101,11 @@ impl PeakPyramid {
             }
             cur.push((mn, mx));
         }
+        Self::from_bins(cur, total, sample_rate)
+    }
+
+    fn from_bins(mut cur: Vec<(f32, f32)>, total: u64, sample_rate: u32) -> Self {
+        let mut levels = Vec::new();
         levels.push(cur.clone());
         while cur.len() > 16 {
             let next: Vec<(f32, f32)> = cur
@@ -134,6 +189,17 @@ mod tests {
 
     fn ramp(n: usize) -> Vec<f32> {
         (0..n).map(|i| ((i as f32 / n as f32) * std::f32::consts::TAU).sin()).collect()
+    }
+
+    #[test]
+    fn incremental_peaks_keep_the_tail_with_an_unknown_length() {
+        let mut builder = PeakBuilder::new(0, 8);
+        for _ in 0..1_000 { builder.push(-0.25); }
+        builder.push(0.75);
+        let result = builder.finish(48_000);
+        assert_eq!(result.total_frames(), 1_001);
+        assert!(result.levels[0].len() <= 8);
+        assert_eq!(result.levels[0].last().unwrap().1, 0.75);
     }
 
     #[test]

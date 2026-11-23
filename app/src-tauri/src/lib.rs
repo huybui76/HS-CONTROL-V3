@@ -3177,10 +3177,13 @@ fn library(st: State<AppState>) -> Vec<MediaDto> {
 /// it: no instance is created, deleted, moved or retrimmed. Only the file the id
 /// resolves to changes, which is exactly what "relink" should mean.
 #[tauri::command]
-fn relink_media(st: State<AppState>, media_id: String, path: String) -> Result<MediaDto, String> {
-    relink_media_with(&st.inner, media_id, path, |package, source| {
-        showcore::media::import_file(package, source, analyze_audio).map_err(|error| error.to_string())
-    })
+async fn relink_media(st: State<'_, AppState>, media_id: String, path: String) -> Result<MediaDto, String> {
+    let state = st.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        relink_media_with(&state, media_id, path, |package, source| {
+            showcore::media::import_file(package, source, analyze_audio).map_err(|error| error.to_string())
+        })
+    }).await.map_err(|error| error.to_string())?
 }
 
 fn relink_media_with(
@@ -3231,10 +3234,13 @@ fn relink_media_with(
 
 /// Import audio into the current package. Returns the media entry.
 #[tauri::command]
-fn import_media(st: State<AppState>, path: String) -> Result<MediaDto, String> {
-    import_media_with(&st.inner, path, |package, source| {
-        showcore::media::import_file(package, source, analyze_audio).map_err(|error| error.to_string())
-    })
+async fn import_media(st: State<'_, AppState>, path: String) -> Result<MediaDto, String> {
+    let state = st.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        import_media_with(&state, path, |package, source| {
+            showcore::media::import_file(package, source, analyze_audio).map_err(|error| error.to_string())
+        })
+    }).await.map_err(|error| error.to_string())?
 }
 
 fn import_media_with(
@@ -3287,20 +3293,18 @@ fn analyze_audio(path: &std::path::Path) -> Result<(PeakPyramid, u32, u16, f64),
     let mut fs = showcore::audio::decode::FileSource::open(path).map_err(|e| e.to_string())?;
     let info = fs.info().clone();
     let ch = info.channels.max(1) as usize;
-    let mut mono: Vec<f32> = Vec::with_capacity(info.total_frames as usize);
+    let mut peaks = showcore::audio::peak::PeakBuilder::new(info.total_frames, 8192);
     let mut buf = vec![0.0f32; 8192 * ch];
     loop {
         let n = fs.read(&mut buf, 8192);
         if n == 0 { break; }
-        for i in 0..n {
-            let mut acc = 0.0f32;
-            for c in 0..ch { acc += buf[i * ch + c]; }
-            mono.push(acc / ch as f32);
+        for frame in buf[..n * ch].chunks_exact(ch) {
+            peaks.push(frame.iter().sum::<f32>() / ch as f32);
         }
-        if mono.len() > 60_000_000 { break; }
     }
-    let pyramid = PeakPyramid::build(&mono, info.sample_rate, 8192);
-    Ok((pyramid, info.sample_rate, info.channels, info.duration_secs))
+    let pyramid = peaks.finish(info.sample_rate);
+    let duration = pyramid.duration_secs();
+    Ok((pyramid, info.sample_rate, info.channels, duration))
 }
 
 /// None means the requested project or media changed while loading.
@@ -4467,6 +4471,59 @@ pub fn run() {
 #[cfg(test)]
 mod output_transport_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "large synthetic WAV for the B21 RSS and IPC measurement"]
+    fn b21_large_import_ipc_covers_the_entire_waveform() {
+        use std::io::{Seek, SeekFrom, Write};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("two-hours.wav");
+        let rate = 16_000u32;
+        let frames = rate * 2 * 3600;
+        let bytes = frames * 2;
+        let mut wav = std::fs::File::create(&source).unwrap();
+        wav.write_all(b"RIFF").unwrap();
+        wav.write_all(&(36 + bytes).to_le_bytes()).unwrap();
+        wav.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x01\0").unwrap();
+        wav.write_all(&rate.to_le_bytes()).unwrap();
+        wav.write_all(&(rate * 2).to_le_bytes()).unwrap();
+        wav.write_all(b"\x02\0\x10\0data").unwrap();
+        wav.write_all(&bytes.to_le_bytes()).unwrap();
+        wav.seek(SeekFrom::Start(44 + bytes as u64 - 2)).unwrap();
+        wav.write_all(&24_576i16.to_le_bytes()).unwrap();
+        drop(wav);
+
+        let project = Project::new("B21 fixture");
+        let mut state = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        let package = root.path().join("fixture.showproj");
+        state.package = Some(package.clone());
+        let app = mock_builder()
+            .manage(AppState {
+                audio_lifecycle: Mutex::new(()), save_operation: Mutex::new(()),
+                inner: Arc::new(Mutex::new(state)), sink_log: Arc::new(Mutex::new(Vec::new())),
+                t0: std::time::Instant::now(),
+            })
+            .invoke_handler(tauri::generate_handler![import_media])
+            .build(mock_context(noop_assets())).unwrap();
+        let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let before = std::time::Instant::now();
+        let result = get_ipc_response(&view, tauri::webview::InvokeRequest {
+            cmd: "import_media".into(), callback: tauri::ipc::CallbackFn(0), error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(), headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+            body: tauri::ipc::InvokeBody::Json(serde_json::json!({"path": source})),
+        }).unwrap().deserialize::<serde_json::Value>().unwrap();
+        eprintln!("B21 IPC_ms={:.1} input_bytes={bytes}", before.elapsed().as_secs_f64() * 1000.0);
+        let id = result["id"].as_str().unwrap();
+        let cache: PeakPyramid = serde_json::from_slice(
+            &std::fs::read(showcore::media::peaks_path(&package, id)).unwrap()
+        ).unwrap();
+        eprintln!("B21 analyzed_frames={} expected={frames}", cache.total_frames());
+        assert_eq!(cache.total_frames(), frames as u64);
+        assert!(cache.levels[0].last().unwrap().1 > 0.7, "marker near the end must be visible");
+    }
 
     #[test]
     fn wave6_import_and_relink_reject_a_project_switch_during_io() {

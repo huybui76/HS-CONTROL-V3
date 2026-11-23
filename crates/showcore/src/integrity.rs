@@ -42,6 +42,54 @@ impl IntegrityIssue {
 /// A tiny local implementation keeps this module dependency-free; correctness is
 /// pinned by the NIST test vectors in the tests below.
 pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hash = SHA256_INITIAL;
+    let mut blocks = data.chunks_exact(64);
+    for block in &mut blocks { sha256_block(&mut hash, block); }
+    sha256_finish(&mut hash, blocks.remainder(), data.len() as u64)
+}
+
+const SHA256_INITIAL: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+/// Read, hash and copy the same bytes without holding a complete media file.
+pub(crate) fn copy_and_sha256(
+    mut input: impl std::io::Read, mut output: impl std::io::Write,
+) -> std::io::Result<String> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hash = SHA256_INITIAL;
+    let mut total = 0u64;
+    let mut tail = 0;
+    loop {
+        let count = match input.read(&mut buffer[tail..]) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let end = tail + count;
+        total += count as u64;
+        output.write_all(&buffer[tail..end])?;
+        let mut blocks = buffer[..end].chunks_exact(64);
+        for block in &mut blocks { sha256_block(&mut hash, block); }
+        tail = blocks.remainder().len();
+        buffer.copy_within(end - tail..end, 0);
+    }
+    Ok(sha256_finish(&mut hash, &buffer[..tail], total))
+}
+
+fn sha256_finish(hash: &mut [u32; 8], tail: &[u8], bytes: u64) -> String {
+    let mut padding = [0u8; 128];
+    padding[..tail.len()].copy_from_slice(tail);
+    padding[tail.len()] = 0x80;
+    let end = if tail.len() < 56 { 64 } else { 128 };
+    padding[end - 8..end].copy_from_slice(&bytes.wrapping_mul(8).to_be_bytes());
+    for block in padding[..end].chunks_exact(64) { sha256_block(hash, block); }
+    hash.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+fn sha256_block(h: &mut [u32; 8], chunk: &[u8]) {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -54,51 +102,38 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64) * 8;
-    msg.push(0x80);
-    while msg.len() % 64 != 56 { msg.push(0); }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g; g = f; f = e; e = d.wrapping_add(t1);
-            d = c; c = b; b = a; a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3],
+        ]);
     }
-    h.iter().map(|x| format!("{x:08x}")).collect()
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+        (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g; g = f; f = e; e = d.wrapping_add(t1);
+        d = c; c = b; b = a; a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
 }
 
 /// SHA-256 of a file, or None when it cannot be read.
 pub fn file_sha256(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|b| sha256_hex(&b))
+    copy_and_sha256(std::fs::File::open(path).ok()?, std::io::sink()).ok()
 }
 
 /// Verify every media file a project references.
@@ -191,6 +226,15 @@ mod tests {
     use crate::model::project::{MediaRef, Project};
     use crate::model::timeline::Clip;
     use crate::time::Rate;
+
+    #[test]
+    fn streaming_hash_copies_full_content_and_matches_slice_hash() {
+        let source = (0..140_000).map(|index| (index % 251) as u8).collect::<Vec<_>>();
+        let mut copy = Vec::new();
+        let streamed = copy_and_sha256(source.as_slice(), &mut copy).unwrap();
+        assert_eq!(copy, source);
+        assert_eq!(streamed, sha256_hex(&source));
+    }
 
     #[test]
     fn sha256_matches_the_nist_empty_vector() {
