@@ -582,14 +582,14 @@ fn available_space(path: &Path) -> std::io::Result<u64> {
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn publish_package(staging: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn publish_package(staging: &Path, destination: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
     renameat_with(CWD, staging, CWD, destination, RenameFlags::NOREPLACE)?;
     Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-fn publish_package(staging: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn publish_package(staging: &Path, destination: &Path) -> std::io::Result<()> {
     if destination.symlink_metadata().is_ok() {
         return Err(std::io::ErrorKind::AlreadyExists.into());
     }

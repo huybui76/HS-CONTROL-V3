@@ -172,6 +172,33 @@ where
     })
 }
 
+/// Publish a validated import from staging on the destination volume. Only
+/// metadata operations are needed once the caller has revalidated its document.
+pub fn publish_prepared(staging: &Path, package: &Path, media: &MediaRef) -> Result<(), MediaError> {
+    use std::io::ErrorKind;
+    let path = package.join(&media.relative_path);
+    let error = |err: std::io::Error| MediaError::Io {
+        path: path.display().to_string(), err: err.to_string(),
+    };
+    let source = resolve(staging, media).ok_or_else(|| MediaError::NotFound(media.relative_path.clone()))?;
+    std::fs::create_dir_all(media_dir(package)).map_err(error)?;
+    if checked_package_media(package, &media.relative_path).map_err(error)?.is_none() {
+        match crate::persist::publish_package(&source, &path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                checked_package_media(package, &media.relative_path).map_err(error)?
+                    .ok_or_else(|| MediaError::NotFound(media.relative_path.clone()))?;
+            }
+            Err(err) => return Err(error(err)),
+        }
+    }
+    if let (Some(sha), Some(cache)) = (media.sha256.as_deref(), cache_directory(package, true)) {
+        let temporary = peaks_path(staging, sha);
+        let _ = crate::persist::publish_package(&temporary, &cache.join(format!("{sha}.json")));
+    }
+    Ok(())
+}
+
 fn cache_directory(package: &Path, create: bool) -> Option<PathBuf> {
     let mut directory = package.canonicalize().ok()?;
     for component in ["cache", "peaks"] {

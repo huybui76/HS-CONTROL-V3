@@ -3178,24 +3178,37 @@ fn library(st: State<AppState>) -> Vec<MediaDto> {
 /// resolves to changes, which is exactly what "relink" should mean.
 #[tauri::command]
 fn relink_media(st: State<AppState>, media_id: String, path: String) -> Result<MediaDto, String> {
-    let pkg = {
-        let g = st.lock();
-        g.package.clone().ok_or("no project package open")?
+    relink_media_with(&st.inner, media_id, path, |package, source| {
+        showcore::media::import_file(package, source, analyze_audio).map_err(|error| error.to_string())
+    })
+}
+
+fn relink_media_with(
+    state: &Mutex<Inner>, media_id: String, path: String,
+    prepare: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<showcore::media::Imported, String>,
+) -> Result<MediaDto, String> {
+    let (pkg, revision) = {
+        let g = state.lock().map_err(|error| error.to_string())?;
+        (g.package.clone().ok_or("no project package open")?, g.revision)
     };
     let src = std::path::PathBuf::from(&path);
     if !src.exists() { return Err(format!("file not found: {path}")); }
 
-    let imported = showcore::media::import_file(&pkg, &src, analyze_audio)
-        .map_err(|e| e.to_string())?;
+    let (staging, imported) = prepare_media(&pkg, &src, prepare)?;
 
     let mut out = None;
     {
-        let mut g = st.lock();
+        let mut g = state.lock().map_err(|error| error.to_string())?;
+        if g.revision != revision || g.package.as_ref() != Some(&pkg) {
+            return Err("Project đã thay đổi trong lúc chọn lại media.".into());
+        }
         let new_dur = imported.media.duration_secs;
         let new_rel = imported.media.relative_path.clone();
         let new_sha = imported.media.sha256.clone();
         let new_orig = imported.media.original_path.clone();
         if let Some(m) = g.project.media.iter_mut().find(|m| m.id == media_id) {
+            showcore::media::publish_prepared(staging.path(), &pkg, &imported.media)
+                .map_err(|error| error.to_string())?;
             // Keep id and display name: the operator relinked "Em.mp3", they did
             // not rename it. Duration/sample rate follow the new file.
             m.relative_path = new_rel;
@@ -3219,18 +3232,30 @@ fn relink_media(st: State<AppState>, media_id: String, path: String) -> Result<M
 /// Import audio into the current package. Returns the media entry.
 #[tauri::command]
 fn import_media(st: State<AppState>, path: String) -> Result<MediaDto, String> {
-    let pkg = {
-        let g = st.lock();
-        g.package.clone().unwrap_or_else(unsaved_autosave_dir)
-    };
-    std::fs::create_dir_all(&pkg).map_err(|e| e.to_string())?;
+    import_media_with(&st.inner, path, |package, source| {
+        showcore::media::import_file(package, source, analyze_audio).map_err(|error| error.to_string())
+    })
+}
 
+fn import_media_with(
+    state: &Mutex<Inner>, path: String,
+    prepare: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<showcore::media::Imported, String>,
+) -> Result<MediaDto, String> {
+    let (original, revision) = {
+        let g = state.lock().map_err(|error| error.to_string())?;
+        (g.package.clone(), g.revision)
+    };
+    let pkg = original.clone().unwrap_or_else(unsaved_autosave_dir);
     let src = std::path::PathBuf::from(&path);
-    let imported = showcore::media::import_file(&pkg, &src, analyze_audio)
-        .map_err(|e| e.to_string())?;
+    let (staging, imported) = prepare_media(&pkg, &src, prepare)?;
     let m = imported.media;
     {
-        let mut g = st.lock();
+        let mut g = state.lock().map_err(|error| error.to_string())?;
+        if g.revision != revision || g.package != original {
+            return Err("Project đã thay đổi trong lúc nhập media.".into());
+        }
+        showcore::media::publish_prepared(staging.path(), &pkg, &m)
+            .map_err(|error| error.to_string())?;
         if !g.project.media.iter().any(|x| x.id == m.id) {
             g.project.media.push(m.clone());
         }
@@ -3242,6 +3267,20 @@ fn import_media(st: State<AppState>, path: String) -> Result<MediaDto, String> {
         id: m.id, name: m.name, duration_secs: m.duration_secs, sample_rate: m.sample_rate,
         missing: false,
     })
+}
+
+fn prepare_media(
+    package: &std::path::Path, source: &std::path::Path,
+    prepare: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<showcore::media::Imported, String>,
+) -> Result<(tempfile::TempDir, showcore::media::Imported), String> {
+    let directory = package.canonicalize().unwrap_or_else(|_| package.to_owned());
+    let parent = directory.parent().filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let staging = tempfile::Builder::new().prefix(".showproj-media-").tempdir_in(parent)
+        .map_err(|error| error.to_string())?;
+    let media = prepare(staging.path(), source)?;
+    Ok((staging, media))
 }
 
 fn analyze_audio(path: &std::path::Path) -> Result<(PeakPyramid, u32, u16, f64), String> {
@@ -4466,6 +4505,48 @@ pub fn run() {
 #[cfg(test)]
 mod output_transport_tests {
     use super::*;
+
+    #[test]
+    fn wave6_import_and_relink_reject_a_project_switch_during_io() {
+        use std::fs;
+        for relink in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let package = root.path().join("original.showproj");
+            let source = root.path().join("new.wav");
+            fs::write(&source, b"fixture").unwrap();
+            let mut project = Project::new("original");
+            let original = MediaRef {
+                id: "same-id".into(), name: "old".into(), relative_path: "media/old.wav".into(),
+                original_path: None, sha256: None, duration_secs: 1.0, sample_rate: 48_000,
+            };
+            project.media.push(original.clone());
+            let engine = PlaybackEngine::new(project.clone(), 0);
+            let mut inner = initial_inner(project, engine);
+            inner.package = Some(package.clone());
+            let state = Mutex::new(inner);
+            let prepare = |destination: &std::path::Path, source: &std::path::Path| {
+                let result = showcore::media::import_file(destination, source, |_| {
+                    Ok((PeakPyramid::build(&[0.0; 64], 48_000, 32), 48_000, 1, 1.0))
+                }).map_err(|error| error.to_string())?;
+                // New/Open wins after the file is copied and before the old IPC resumes.
+                let mut guard = state.lock().unwrap();
+                guard.project = Project::new("replacement");
+                guard.project.media.push(original.clone());
+                guard.package = Some(root.path().join("replacement.showproj"));
+                guard.revision += 1;
+                Ok(result)
+            };
+            let path = source.display().to_string();
+            let result = if relink { relink_media_with(&state, original.id.clone(), path, prepare) }
+                else { import_media_with(&state, path, prepare) };
+            assert!(result.is_err(), "stale operation must fail (relink={relink})");
+            let replacement = state.lock().unwrap();
+            assert_eq!(replacement.project.name, "replacement");
+            assert_eq!(replacement.project.media, [original]);
+            assert!(!package.join("media").exists());
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1, "staging cleaned");
+        }
+    }
 
     #[test]
     fn wave6_paste_targets_viewed_song_for_audio_and_cue() {
