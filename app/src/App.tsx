@@ -371,7 +371,9 @@ export default function App() {
   const doPaste = async () => {
     if (!api.isTauri) return;
     try {
-      const ids = await api.clipsPaste(snapRef.current.frame);
+      const snap = snapRef.current;
+      const at = viewedFrame(snap.frame, snap.active_folder, snap.playing_song, snap.playhead);
+      const ids = await api.clipsPaste(at);
       setStatus(`pasted ${ids.length}`);
       setSelected(new Set(ids));
       await refreshCues();

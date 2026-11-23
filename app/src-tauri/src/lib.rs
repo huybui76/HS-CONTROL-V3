@@ -2593,30 +2593,54 @@ fn clips_copy(st: State<AppState>, ids: Vec<String>) -> Result<usize, String> {
 #[tauri::command]
 fn clips_paste(st: State<AppState>, frame: u64) -> Result<Vec<String>, String> {
     let mut g = st.lock();
-    let cb = g.clipboard.clone();
-    let r = showcore::edit::paste_clips(&g.project, &cb, frame).map_err(|e| e.to_string())?;
-    let ids = r.ids.clone();
-    let mut new_cues: Vec<Cue> = Vec::new();
-    for c in &r.clips {
-        if let Some(src_cue_id) = &c.cue_id {
-            // recreate the cue behind the pasted object with a fresh id
-            if let Some(src) = g.project.cues.get(src_cue_id).cloned() {
-                let cid = format!("{}-cue", c.id);
-                let mut nc = src.clone();
-                nc.id = cid.clone();
-                new_cues.push(nc);
-            }
-        }
-    }
-    edit(&mut g, |p| {
-        for nc in &new_cues { p.add_cue(nc.clone()).map_err(|e| e.to_string())?; }
-        for c in &r.clips {
-            let mut cc = c.clone();
-            if cc.cue_id.is_some() { cc.cue_id = Some(format!("{}-cue", c.id)); }
-            p.clips.insert(cc.id.clone(), cc);
-        }
+    let mut staged = g.project.clone();
+    let ids = paste_into_active_song(&mut staged, &g.clipboard, frame)?;
+    edit(&mut g, move |project| {
+        *project = staged;
         Ok(())
     })?;
+    Ok(ids)
+}
+
+fn paste_into_active_song(
+    project: &mut Project, clipboard: &showcore::edit::Clipboard, frame: u64,
+) -> Result<Vec<String>, String> {
+    let song = project.active_folder_id.clone();
+    let paste = showcore::edit::paste_clips(project, clipboard, frame).map_err(|e| e.to_string())?;
+    let mut ids = Vec::with_capacity(paste.clips.len());
+    for (mut clip, source) in paste.clips.into_iter().zip(&clipboard.clips) {
+        if !project.lane_accepts_in(&song, &clip.track) {
+            return Err(format!("Làn {} đã khóa hoặc không có trong bài đích.", clip.track));
+        }
+        while project.instances.contains_key(&clip.id)
+            || project.cues.contains_key(&format!("{}-cue", clip.id)) {
+            clip.id.push('-');
+        }
+        ids.push(clip.id.clone());
+        if let Some(cue_id) = &clip.cue_id {
+            let new_cue_id = format!("{}-cue", clip.id);
+            project.copy_cue_to_folder(cue_id, &song, &new_cue_id).map_err(|e| e.to_string())?;
+            let new_cue = project.cues.get_mut(&new_cue_id).ok_or("Thiếu cue vừa sao chép.")?;
+            // A pasted appearance has a new timeline position. The independent
+            // SMPTE output belongs to the original cue definition.
+            new_cue.smpte_frame = None;
+            let mut instance = project.instances.get(&source.id).cloned().unwrap_or_else(|| {
+                showcore::model::instance::CueInstance::from_cue(
+                    &clip.id, new_cue, clip.start_frame, &clip.track,
+                )
+            });
+            instance.id = clip.id;
+            instance.cue_id = new_cue_id;
+            instance.folder_id = song.clone();
+            instance.start_frame = clip.start_frame;
+            instance.duration_frames = clip.duration_frames;
+            instance.recorded = false;
+            project.add_instance(instance).map_err(|e| e.to_string())?;
+        } else {
+            clip.folder_id = Some(song.clone());
+            project.clips.insert(clip.id.clone(), clip);
+        }
+    }
     Ok(ids)
 }
 
@@ -4442,6 +4466,38 @@ pub fn run() {
 #[cfg(test)]
 mod output_transport_tests {
     use super::*;
+
+    #[test]
+    fn wave6_paste_targets_viewed_song_for_audio_and_cue() {
+        use showcore::model::{instance::CueInstance, timeline::Clip};
+
+        let mut project = Project::new("paste");
+        project.add_folder("b", "B").unwrap();
+        let mut audio = Clip::new("audio", "a1", 12, 30);
+        audio.folder_id = Some("main".into());
+        project.clips.insert(audio.id.clone(), audio);
+        let mut cue = Cue::new("cue", "Cue");
+        cue.smpte_frame = Some(1800);
+        project.add_cue_to_folder(cue, "main").unwrap();
+        let mut block = CueInstance::from_cue("block", &project.cues["cue"], 18, "v1");
+        block.hidden = true;
+        project.add_instance(block).unwrap();
+        let clipboard = showcore::edit::Clipboard::capture(&project, &["audio".into(), "block".into()]).unwrap();
+
+        for (song, frame) in [("main", 135), ("b", 87)] {
+            project.active_folder_id = song.into();
+            let ids = paste_into_active_song(&mut project, &clipboard, frame).unwrap();
+            let pasted_audio = &project.clips[&ids[0]];
+            assert_eq!(pasted_audio.folder_id.as_deref(), Some(song));
+            assert_eq!(pasted_audio.start_frame, frame);
+            let pasted_cue = &project.instances[&ids[1]];
+            assert_eq!(pasted_cue.folder_id, song);
+            assert_eq!(pasted_cue.start_frame, frame + 6);
+            assert!(pasted_cue.hidden);
+            assert_eq!(project.cues[&pasted_cue.cue_id].smpte_frame, None);
+        }
+        assert_eq!(project.cues["cue"].smpte_frame, Some(1800));
+    }
 
     #[test]
     fn b01_routes_each_datagram_to_its_selected_receiver() {

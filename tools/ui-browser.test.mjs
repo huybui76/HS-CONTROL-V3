@@ -31,6 +31,7 @@ test('U01 isolates transport and selection while Convert is open', () => withBro
 
 function convertMock(finishBeforeReply, scenario) {
   const audio = scenario === 'audio';
+  const pasteSingle = scenario === 'paste-single';
   const documentExport = scenario === 'document';
   const anchorAudit = scenario === 'anchor-audit';
   const quitOrder = window.quitOrder = [];
@@ -112,8 +113,10 @@ function convertMock(finishBeforeReply, scenario) {
         case "full_snapshot": return audio
           ? {active_folder:"b",playing_song:"a",folders:[{id:"a",name:"A",tracks:[]},{id:"b",name:"B",tracks:[]}],instances:[],clips:[],cues:[]}
           : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:envelope ? [{id:"v1",name:"V1",kind:"video"}] : []}],instances,clips:[],cues};
+        case 'clips_paste': window.pasteFrame = args.frame; return [];
         case 'transport': return audio
           ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
+          : pasteSingle ? {frame:135,state:'playing',rate:'30',revision:0,active_folder:'main',playing_song:'main',playhead:41}
           : {frame:0,state:'stopped',rate:smpte ? '29.97' : '30',timecode:smpte ? '00:00:00;00' : '00:00:00:00',revision:0};
         case 'cues': return {revision:envelopeCommits.length+smpteCommits.length,cues,instances:structuredClone(instances),clips:[]};
         case 'set_instance_field':
@@ -349,3 +352,17 @@ test('Wave 6 opening a project warns once and can show its SMPTE anchors', () =>
       /Bài thử.*V1.*Cue thử.*00:00:12;04.*\/clip/s);
     assert.equal(await js('!!document.querySelector("[data-testid=smpte-anchor-notice]")'),false);
   },1280,720,`(${convertMock})(false,"anchor-audit")`));
+
+
+for (const [scenario,frame] of [['audio',87],['paste-single',135]]) {
+  test(`Wave 6 paste uses the destination playhead (${scenario})`, () =>
+    withBrowser(async ({js,call,until}) => {
+      await until(scenario === 'audio'
+        ? 'document.querySelector("[data-testid=who]").textContent.includes("Đang phát: A")'
+        : 'document.querySelector(".tb2.play").classList.contains("on")');
+      await call('Input.dispatchKeyEvent',{type:'keyDown',key:'v',code:'KeyV',modifiers:4,windowsVirtualKeyCode:86});
+      await call('Input.dispatchKeyEvent',{type:'keyUp',key:'v',code:'KeyV',modifiers:4,windowsVirtualKeyCode:86});
+      await until('typeof window.pasteFrame==="number"');
+      assert.equal(await js('window.pasteFrame'),frame);
+    },1280,720,`(${convertMock})(false,${JSON.stringify(scenario)})`));
+}
