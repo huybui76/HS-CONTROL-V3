@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "cpal-backend")]
 use crate::ltc::LtcDecoder;
 use crate::ltc_input::{list_input_devices, LtcState};
 use crate::time::Rate;
@@ -26,6 +27,7 @@ pub struct LtcCapture {
 impl LtcCapture {
     /// Start capturing from the first device whose name contains `want`
     /// (case-insensitive), or the system default input when empty.
+    #[cfg(feature = "cpal-backend")]
     pub fn start(want: &str, rate: Rate) -> Result<LtcCapture, String> {
         let state = LtcState::new();
         let stop = Arc::new(AtomicBool::new(false));
@@ -101,6 +103,11 @@ impl LtcCapture {
             Ok(Err(e)) => { *error.lock().unwrap() = Some(e.clone()); Err(e) }
             Err(_) => Err("input device did not open within 5 s".into()),
         }
+    }
+
+    #[cfg(not(feature = "cpal-backend"))]
+    pub fn start(_want: &str, _rate: Rate) -> Result<LtcCapture, String> {
+        Err("LTC device capture requires the cpal-backend feature".into())
     }
 
     pub fn stop(&mut self) {

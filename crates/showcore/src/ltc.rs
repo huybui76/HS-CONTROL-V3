@@ -373,9 +373,6 @@ pub fn encode_sequence(
         for bit in bits {
             let mid = pos + cell / 2.0;
             let end = pos + cell;
-            for i in pos.round() as usize..mid.round() as usize {
-                if i >= 0 { let idx = out.len().saturating_sub(1); let _ = idx; }
-            }
             // append rather than index: the buffer grows across frames
             let start_i = out.len();
             let mid_i = (mid.round() as usize).saturating_sub(start_i);

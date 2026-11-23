@@ -37,6 +37,22 @@ else
   bad "core tests produced no summary (build error?)"
 fi
 
+step "core Clippy (all targets)"
+if clippy_out=$(cargo clippy --manifest-path crates/showcore/Cargo.toml --all-targets 2>&1); then
+  ok "core Clippy completed"
+else
+  printf '%s\n' "$clippy_out" | tail -60
+  bad "core Clippy"
+fi
+
+step "core build with decode only"
+if decode_out=$(cargo build --manifest-path crates/showcore/Cargo.toml --no-default-features --features decode 2>&1); then
+  ok "core builds with decode and without CPAL"
+else
+  printf '%s\n' "$decode_out" | tail -60
+  bad "core decode-only build"
+fi
+
 step "revision + engine sync audit"
 if python3 tools/audit_revision.py; then ok "all mutating commands notify the UI and refresh the engine"; else bad "revision audit"; fi
 

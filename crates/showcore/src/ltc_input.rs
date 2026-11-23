@@ -114,6 +114,7 @@ pub struct InputDeviceInfo {
 ///
 /// Device enumeration has hung on this host before when a Bluetooth device was the
 /// default output, so callers must never do this on the show thread.
+#[cfg(feature = "cpal-backend")]
 pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();
@@ -132,6 +133,11 @@ pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(not(feature = "cpal-backend"))]
+pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>, String> {
+    Ok(Vec::new())
 }
 
 #[cfg(test)]

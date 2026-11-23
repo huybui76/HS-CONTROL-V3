@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "audio_device"
 path = "src/bin/audio_device.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "src_readchk"
@@ -35,6 +36,7 @@ path = "src/bin/src_trace.rs"
 [[bin]]
 name = "ltc_play"
 path = "src/bin/ltc_play.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "devcheck"
@@ -43,6 +45,7 @@ path = "src/bin/devcheck.rs"
 [[bin]]
 name = "list_outputs"
 path = "src/bin/list_outputs.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "list_inputs"
@@ -55,10 +58,12 @@ path = "src/bin/profiling.rs"
 [[bin]]
 name = "hw_validate"
 path = "src/bin/hw_validate.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "devlist2"
 path = "src/bin/devlist2.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "midi_e2e"
@@ -95,10 +100,12 @@ path = "src/bin/hold_release.rs"
 [[bin]]
 name = "audio_load"
 path = "src/bin/audio_load.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "audio_xrun"
 path = "src/bin/audio_xrun.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "audio_deadline"
@@ -123,10 +130,12 @@ path = "src/bin/slew_e2e.rs"
 [[bin]]
 name = "chase_e2e"
 path = "src/bin/chase_e2e.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "ltc_loopback"
 path = "src/bin/ltc_loopback.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "clock_verify"
@@ -183,10 +192,12 @@ path = "src/bin/media_e2e.rs"
 [[bin]]
 name = "devlist"
 path = "src/bin/devlist.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "device_src_test"
 path = "src/bin/device_src_test.rs"
+required-features = ["cpal-backend"]
 
 [[bin]]
 name = "src_harness"
