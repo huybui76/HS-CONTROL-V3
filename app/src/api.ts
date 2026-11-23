@@ -153,6 +153,14 @@ export interface LtcStatus {
   live: boolean; peak: number; chase_state: string;
 }
 
+export interface SaveAsProgress {
+  request_id: string;
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+}
+
 export interface SmpteAnchor {
   cue_id: string;
   song: string;
@@ -603,7 +611,8 @@ export const api = {
   availableRates: () => call<RateOption[]>('available_rates'),
   // test-only: open the pointer probe window
   // test-only: open by path, bypassing the native panel
-  save: (path: string) => call<void>('save_project', { path }),
+  save: (path: string, requestId?: string) => call<void>('save_project', { path, requestId }),
+  cancelSaveAs: (requestId: string) => call<void>('cancel_save_as', { requestId }),
   /** Move the open project file to the Trash. Returns the file name. */
   deleteProjectFile: (revision: string) => call<string>('delete_project_file', { revision }),
   /** Save (if dirty) and quit the app. */

@@ -493,22 +493,47 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct SaveProgress {
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
 pub fn save_snapshot(source: Option<&Path>, destination: &Path, project: &Project) -> Result<(), ProjectError> {
+    save_snapshot_with_progress(source, destination, project, |_| Ok(()))
+}
+
+pub fn save_snapshot_with_progress(
+    source: Option<&Path>, destination: &Path, project: &Project,
+    report: impl FnMut(SaveProgress) -> std::io::Result<()>,
+) -> Result<(), ProjectError> {
     if source.is_some_and(|path| {
         path == destination || path.canonicalize().ok().zip(destination.canonicalize().ok())
             .is_some_and(|(a, b)| a == b)
     }) {
         return save_package(destination, project).map(|_| ());
     }
-    save_snapshot_staged(source, destination, project, |src, dst| {
-        std::fs::copy(src, dst)?;
-        std::fs::File::open(dst)?.sync_all()
-    })
+    save_snapshot_staged(source, destination, project, |src, dst, on_bytes| {
+        use std::io::{Read, Write};
+        let mut source = std::fs::File::open(src)?;
+        let mut target = std::fs::File::create(dst)?;
+        let mut chunk = [0u8; 128 * 1024];
+        loop {
+            let count = source.read(&mut chunk)?;
+            if count == 0 { break; }
+            target.write_all(&chunk[..count])?;
+            on_bytes(count as u64)?;
+        }
+        target.sync_all()
+    }, report)
 }
 
 fn save_snapshot_staged(
     source: Option<&Path>, destination: &Path, project: &Project,
-    mut copy: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut copy: impl FnMut(&Path, &Path, &mut dyn FnMut(u64) -> std::io::Result<()>) -> std::io::Result<()>,
+    mut report: impl FnMut(SaveProgress) -> std::io::Result<()>,
 ) -> Result<(), ProjectError> {
     project.validate()?;
     let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
@@ -531,10 +556,13 @@ fn save_snapshot_staged(
             }
         }
     }
-    let mut required = to_json(project)?.len() as u64;
+    let mut progress = SaveProgress {
+        files_done: 0, files_total: files.len(), bytes_done: 0, bytes_total: 0,
+    };
     for file in files.values() {
-        required = required.saturating_add(std::fs::metadata(file).map_err(io_error)?.len());
+        progress.bytes_total = progress.bytes_total.saturating_add(std::fs::metadata(file).map_err(io_error)?.len());
     }
+    let required = (to_json(project)?.len() as u64).saturating_add(progress.bytes_total);
     let available = available_space(parent).map_err(io_error)?;
     if available < required {
         return Err(ProjectError::Invalid(format!(
@@ -543,11 +571,17 @@ fn save_snapshot_staged(
     }
     let staging = tempfile::Builder::new().prefix(".showproj-staging-").tempdir_in(parent)
         .map_err(io_error)?;
+    report(progress).map_err(io_error)?;
     for (relative, input) in files {
         let target = staging.path().join(relative);
         let directory = target.parent().ok_or_else(|| ProjectError::Invalid("invalid media destination".into()))?;
         std::fs::create_dir_all(directory).map_err(io_error)?;
-        copy(&input, &target).map_err(io_error)?;
+        copy(&input, &target, &mut |bytes| {
+            progress.bytes_done = progress.bytes_done.saturating_add(bytes);
+            report(progress)
+        }).map_err(io_error)?;
+        progress.files_done += 1;
+        report(progress).map_err(io_error)?;
     }
     save_package(staging.path(), project)?;
     let verified = load_package(staging.path())?;
@@ -556,6 +590,7 @@ fn save_snapshot_staged(
             return Err(ProjectError::Invalid(format!("media chưa được sao chép: {}", media.name)));
         }
     }
+    report(progress).map_err(io_error)?;
     publish_package(staging.path(), destination).map_err(io_error)?;
     let _ = staging.keep();
     Ok(())
@@ -827,6 +862,37 @@ mod tests {
     }
 
     #[test]
+    fn save_as_cancels_inside_a_media_file_without_publishing_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("old.showproj");
+        let destination = root.path().join("new.showproj");
+        std::fs::create_dir_all(source.join("media")).unwrap();
+        let media = vec![8; 384 * 1024];
+        std::fs::write(source.join("media/test.wav"), &media).unwrap();
+        let mut project = Project::new("test");
+        project.media.push(crate::model::MediaRef {
+            id: "sample".into(), name: "Sample".into(), relative_path: "media/test.wav".into(),
+            original_path: None, sha256: None, duration_secs: 1.0, sample_rate: 48_000,
+        });
+        save_package(&source, &project).unwrap();
+        let mut reports = Vec::new();
+        let result = save_snapshot_with_progress(Some(&source), &destination, &project, |progress| {
+            reports.push(progress);
+            if progress.bytes_done > 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Cancelled"));
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("Cancelled"));
+        assert_eq!(reports[0].files_total, 1);
+        assert_eq!(reports[0].bytes_total, media.len() as u64);
+        assert!(reports[1].bytes_done < reports[1].bytes_total);
+        assert_eq!(reports[1].files_done, 0);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(source.join("media/test.wav")).unwrap(), media);
+    }
+
+    #[test]
     fn b08_copy_failure_after_writing_to_staging_cleans_it_up() {
         let root = tmpdir("save-as-stage");
         let source = root.join("old.showproj");
@@ -839,10 +905,10 @@ mod tests {
             original_path: None, sha256: None, duration_secs: 1.0, sample_rate: 48_000,
         });
         save_package(&source, &project).unwrap();
-        let result = save_snapshot_staged(Some(&source), &destination, &project, |_, dst| {
+        let result = save_snapshot_staged(Some(&source), &destination, &project, |_, dst, _| {
             std::fs::write(dst, b"partial")?;
             Err(std::io::Error::other("injected copy failure"))
-        });
+        }, |_| Ok(()));
         assert!(result.unwrap_err().to_string().contains("injected copy failure"));
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         assert_eq!(std::fs::read(source.join("media/fixture.wav")).unwrap(), b"fixture");

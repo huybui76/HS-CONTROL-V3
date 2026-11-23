@@ -3,7 +3,7 @@ import Modal from './Modal';
 import { ipcListeners } from './ipcListeners';
 import { guardProjectReplacement } from './projectReplacement';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type ProjectStatus, type RateOption, type SmpteAnchor } from './api';
+import { api, type ProjectStatus, type RateOption, type SmpteAnchor, type SaveAsProgress } from './api';
 
 // Project lifecycle: New / Open / Save / Save As, plus a visible dirty marker and
 // an explicit unsaved-changes guard. The reference app blocks on a modal at quit;
@@ -16,6 +16,11 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
   const [st, setSt] = useState<ProjectStatus | null>(null);
   const [msg, setMsg] = useState('');
   const [anchors, setAnchors] = useState<{ rows: SmpteAnchor[]; listing: boolean } | null>(null);
+  const saveRequest = useRef<string | null>(null);
+  const saveSerial = useRef(0);
+  const [copying, setCopying] = useState(false);
+  const [copyProgress, setCopyProgress] = useState<SaveAsProgress | null>(null);
+  const [cancelPending, setCancelPending] = useState(false);
   const [recover, setRecover] = useState(false);
   const [rates, setRates] = useState<RateOption[]>([]);
   const [rateErr, setRateErr] = useState('');
@@ -113,15 +118,41 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
 
   /** Write to the current file, or ask for a path when there is none yet. */
   const saveTo = async (forceAs: boolean): Promise<boolean> => {
+    if (saveRequest.current) return false;
     let p = st?.package ?? null;
-    if (forceAs || !p) {
+    const saveAs = forceAs || !p;
+    if (saveAs) {
       p = await pickPath(true);
       if (!p) { setMsg('cancelled'); return false; }
     }
-    await api.save(String(p));
+    const requestId = saveAs ? `${Date.now()}-${++saveSerial.current}` : undefined;
+    if (requestId) {
+      saveRequest.current = requestId;
+      setCopying(true);
+    }
+    try { await api.save(String(p), requestId); }
+    finally {
+      if (requestId) {
+        saveRequest.current = null;
+        setCopying(false);
+        setCopyProgress(null);
+        setCancelPending(false);
+      }
+    }
     setMsg(`saved ${String(p).split('/').pop()}`);
     onChanged(); await refresh();
     return true;
+  };
+
+  const cancelCopy = async () => {
+    const requestId = saveRequest.current;
+    if (!requestId || cancelPending || !copyProgress) return;
+    setCancelPending(true);
+    try { await api.cancelSaveAs(requestId); }
+    catch (error) {
+      setMsg(String(error));
+      setCancelPending(false);
+    }
   };
 
   const doSave = async (forceAs: boolean) => {
@@ -177,7 +208,7 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
    */
   const busy = useRef(false);
   const requestQuit = () => {
-    if (busy.current) return;
+    if (busy.current || saveRequest.current) return;
     busy.current = true;
     void doQuit().finally(() => { busy.current = false; });
   };
@@ -187,9 +218,15 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
     if (!api.isTauri) return;
     const scope = ipcListeners();
     void import('@tauri-apps/api/event').then(({ listen }) => {
-      if (!scope.disposed) return scope.track(listen('document-batch-quit-requested', () => {
-        if (!scope.disposed) quit.current();
-      }));
+      if (scope.disposed) return;
+      return Promise.all([
+        scope.track(listen('document-batch-quit-requested', () => {
+          if (!scope.disposed) quit.current();
+        })),
+        scope.track(listen<SaveAsProgress>('save-as-progress', ({payload}) => {
+          if (!scope.disposed && saveRequest.current === payload.request_id) setCopyProgress(payload);
+        })),
+      ]);
     }).catch(error => { if (!scope.disposed) setMsg(String(error)); });
     return scope.dispose;
   }, []);
@@ -263,6 +300,24 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
       {st?.drop_frame && <span className="df" data-testid="df-on" title="drop-frame">DF</span>}
       {rateErr && <span className="perr" data-testid="rate-err">{rateErr}</span>}
       {msg && <span className="pmsg" data-testid="proj-msg">{msg}</span>}
+      {copying && createPortal(
+        <Modal className="modal-backdrop" aria-labelledby="save-copy-title" onDismiss={() => void cancelCopy()}>
+          <div className="modal">
+            <p id="save-copy-title">Đang lưu bản sao project</p>
+            <div data-testid="save-as-progress" role="status">
+              {copyProgress ? <>
+                <p>{copyProgress.files_done}/{copyProgress.files_total} tệp</p>
+                <p>{copyProgress.bytes_done.toLocaleString('vi-VN')} / {copyProgress.bytes_total.toLocaleString('vi-VN')} byte</p>
+                <progress value={copyProgress.bytes_done} max={Math.max(1, copyProgress.bytes_total)} />
+              </> : <p>Đang chuẩn bị…</p>}
+            </div>
+            <div className="actions">
+              <button type="button" data-testid="save-as-cancel" disabled={!copyProgress || cancelPending}
+                onClick={() => void cancelCopy()}>{cancelPending ? 'Đang hủy…' : 'Hủy'}</button>
+            </div>
+          </div>
+        </Modal>, document.body,
+      )}
       {anchors && createPortal(
         <Modal className="modal-backdrop" aria-labelledby="project-anchor-title" onDismiss={() => setAnchors(null)}>
           <div className="modal smpte-anchor-modal">

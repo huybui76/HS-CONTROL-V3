@@ -2215,16 +2215,72 @@ fn debug_open_project(st: State<AppState>, path: String) -> Result<serde_json::V
     }))
 }
 
+#[derive(Default)]
+struct SaveAsState(Mutex<Option<(String, Arc<std::sync::atomic::AtomicBool>)>>);
+
+struct SaveAsRun<'a> {
+    state: &'a SaveAsState,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SaveAsState {
+    fn begin(&self, id: String) -> Result<SaveAsRun<'_>, String> {
+        let mut active = self.0.lock().map_err(|error| error.to_string())?;
+        if active.is_some() { return Err("Đang lưu một bản sao khác.".into()); }
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *active = Some((id, cancelled.clone()));
+        Ok(SaveAsRun { state: self, cancelled })
+    }
+
+    fn busy(&self) -> bool {
+        self.0.lock().map(|slot| slot.is_some()).unwrap_or(true)
+    }
+}
+
+impl Drop for SaveAsRun<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.state.0.lock() { *active = None; }
+    }
+}
+
 #[tauri::command]
-async fn save_project(app: tauri::AppHandle, path: String) -> Result<(), String> {
+fn cancel_save_as(state: State<SaveAsState>, request_id: String) -> Result<(), String> {
+    let active = state.0.lock().map_err(|error| error.to_string())?;
+    if let Some((_, flag)) = active.as_ref().filter(|(id, _)| id == &request_id) {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_project(app: tauri::AppHandle, path: String, request_id: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<SaveAsState>();
+        let run = request_id.as_ref().map(|id| state.begin(id.clone())).transpose()?;
+        let mut last_update = None::<(std::time::Instant, usize)>;
         save_project_at(&app.state::<AppState>(), std::path::PathBuf::from(path),
-            &app.state::<autosave::AutosaveWorker>())
+            &app.state::<autosave::AutosaveWorker>(), |progress| {
+                if let (Some(run), Some(id)) = (&run, &request_id) {
+                    if run.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Đã hủy Save As."));
+                    }
+                    if last_update.is_none_or(|(at, files)| files != progress.files_done || at.elapsed().as_millis() >= 100) {
+                        let _ = app.emit_to("main", "save-as-progress", serde_json::json!({
+                            "request_id": id,
+                            "files_done": progress.files_done, "files_total": progress.files_total,
+                            "bytes_done": progress.bytes_done, "bytes_total": progress.bytes_total,
+                        }));
+                        last_update = Some((std::time::Instant::now(), progress.files_done));
+                    }
+                }
+                Ok(())
+            })
     }).await.map_err(|error| error.to_string())?
 }
 
 fn save_project_at(
     st: &AppState, path: std::path::PathBuf, autosave: &autosave::AutosaveWorker,
+    progress: impl FnMut(showcore::persist::SaveProgress) -> std::io::Result<()>,
 ) -> Result<(), String> {
     let _save = st.save_operation.lock().map_err(|error| error.to_string())?;
     let (source, mut project, revision) = {
@@ -2237,7 +2293,7 @@ fn save_project_at(
         old == &path || old.canonicalize().ok().zip(path.canonicalize().ok())
             .is_some_and(|(a, b)| a == b)
     });
-    showcore::persist::save_snapshot(source.as_deref(), &path, &project).map_err(|e| e.to_string())?;
+    showcore::persist::save_snapshot_with_progress(source.as_deref(), &path, &project, progress).map_err(|e| e.to_string())?;
     let (snapshot, scratch) = {
         let mut g = st.lock();
         if same_package && g.package == source {
@@ -3108,7 +3164,7 @@ fn save_and_quit(
             Some(g.package.clone().filter(|p| !is_scratch_package(p)).ok_or("no package")?)
         } else { None }
     };
-    if let Some(path) = path { save_project_at(&st, path, &autosave)?; }
+    if let Some(path) = path { save_project_at(&st, path, &autosave, |_| Ok(()))?; }
     app.exit(0);
     Ok(())
 }
@@ -3870,7 +3926,7 @@ fn block_document_quit(app: &tauri::AppHandle) -> bool {
 fn handle_close_request(window: &tauri::Window, event: &tauri::WindowEvent) {
     let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
     if window.label() != "main" { return; }
-    if block_document_quit(window.app_handle()) {
+    if window.state::<SaveAsState>().busy() || block_document_quit(window.app_handle()) {
         api.prevent_close();
         return;
     }
@@ -4386,6 +4442,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(convert::ConvertState::default())
+        .manage(SaveAsState::default())
         .manage(document_images::DocumentStore::default())
         .manage(st)
         .on_window_event(handle_close_request)
@@ -4405,7 +4462,7 @@ pub fn run() {
             set_learn_window_ms,
             monitor_log, clear_monitor,
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
-            save_project, load_project, delete_project_file, save_and_quit,
+            save_project, cancel_save_as, load_project, delete_project_file, save_and_quit,
             set_master_db, get_master_db, trim_any, cut_after, set_audio_field, diagnostics,
             transport, cues, mini_toggle, mini_set_pinned, monitor_toggle, monitor_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
@@ -4445,7 +4502,7 @@ pub fn run() {
                 // Only the main window closing means "quit". The monitor and mini
                 // windows are views: closing one leaves the show running.
                 tauri::RunEvent::ExitRequested { api, .. } => {
-                    if block_document_quit(app) {
+                    if app.state::<SaveAsState>().busy() || block_document_quit(app) {
                         api.prevent_exit();
                         return;
                     }

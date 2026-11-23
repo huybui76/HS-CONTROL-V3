@@ -34,6 +34,7 @@ function convertMock(finishBeforeReply, scenario) {
   const pasteSingle = scenario === 'paste-single';
   const documentExport = scenario === 'document';
   const staleOgg = scenario === 'stale-ogg';
+  const saveAs = scenario === 'save-as';
   const anchorAudit = scenario === 'anchor-audit';
   const quitOrder = window.quitOrder = [];
   let finishDocument;
@@ -82,6 +83,19 @@ function convertMock(finishBeforeReply, scenario) {
           cue_id:'cue', song:'Bài thử', lanes:['V1'], name:'Cue thử', smpte:'00:00:12;04',
           mode:'trigger', address:'/clip', outputs:['A (127.0.0.1:7000)'], active:true,
         }];
+        case 'plugin:dialog|save': return '/fixtures/copy.showproj';
+        case 'save_project':
+          if (!saveAs) return;
+          return new Promise((resolve, reject) => {
+            window.saveRequest = args.requestId;
+            window.rejectSave = reject;
+            send('save-as-progress', {request_id:args.requestId,
+              files_done:1,files_total:2,bytes_done:12000,bytes_total:20000});
+          });
+        case 'cancel_save_as':
+          window.cancelledSave = args.requestId;
+          window.rejectSave('Đã hủy Save As');
+          return;
         case 'document_open': return {id:1,pages:[{width:1280,height:720}]};
         case 'document_preview': return {size:{width:1280,height:720},url:''};
         case 'document_export':
@@ -139,7 +153,7 @@ function convertMock(finishBeforeReply, scenario) {
             instances[0].envelope = args.value;
           }
           return;
-        case 'project_status': return {package:documentExport ? '/fixtures/fixture.showproj' : null,dirty:false,name:'Fixture',revision:'0'};
+        case 'project_status': return {package:(documentExport || saveAs) ? '/fixtures/fixture.showproj' : null,dirty:false,name:'Fixture',revision:'0'};
         case "can_undo": return {undo:false,redo:false,depth:0};
         case 'available_rates': return [];
         case "resolume_map": return {clips:[]};
@@ -394,3 +408,15 @@ test('B18 Convert drops an OGG preference saved by an older app', () =>
     assert.equal(await browser.js('document.querySelector("[data-testid=cv-format]").value'), 'wav');
     assert.equal(await browser.js('!!document.querySelector("[data-testid=cv-format] option[value=ogg]")'),false);
   },1280,720,`(${convertMock})(false,"stale-ogg")`));
+
+
+test('Wave 6 Save As shows byte and file progress and can cancel', () =>
+  withBrowser(async ({js,until}) => {
+    await js('Array.from(document.querySelectorAll(".mtop")).find(e=>e.textContent==="File").click()');
+    await js('document.querySelector("[data-testid=proj-saveas]").click()');
+    await until('Object.hasOwn(window,"saveRequest")');
+    assert.match(await js('document.querySelector("[data-testid=save-as-progress]")?.textContent ?? ""'), /1.*2.*12.*20/);
+    await js('document.querySelector("[data-testid=save-as-cancel]").click()');
+    await until('typeof window.cancelledSave==="string" && window.cancelledSave===window.saveRequest');
+    await until('!document.querySelector("[data-testid=save-as-progress]")');
+  },1280,720,`(${convertMock})(false,"save-as")`));
