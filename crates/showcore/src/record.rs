@@ -39,8 +39,8 @@ pub enum GesturePhase {
 /// One thing the document should record.
 ///
 /// `duration_frames` is the *measured* length: the fixed default for a press, the
-/// real hold for a release, and the distance from the last sample for a mid-move
-/// sample. The document decides which of those it uses.
+/// real hold for a note release, and the frame offset from the stroke start for
+/// a continuous sample or release.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gesture {
     pub key: MidiControlKey,
@@ -59,12 +59,6 @@ pub struct RecorderOutput {
     pub gestures: Vec<Gesture>,
 }
 
-/// How long a continuous control accumulates before a sample is emitted, in frames.
-///
-/// Six frames is 5 Hz at 30 fps: coarse enough that a fader move is a handful of
-/// points, fine enough that the curve is still readable.
-pub const CC_WINDOW_FRAMES: u64 = 6;
-
 /// Shortest gesture that can be recorded. A block with zero length is invisible on
 /// the timeline, which reads as "the move was lost".
 pub const MIN_CAPTURE_FRAMES: u64 = 1;
@@ -76,8 +70,22 @@ struct Open {
     value_start: u8,
     value_end: u8,
     channel: u8,
-    /// Frame of the last emitted sample (continuous controls only).
-    last_sample: u64,
+    /// Show frame of the latest packet.
+    last_event: u64,
+}
+
+impl Open {
+    fn finish(self, key: MidiControlKey, frame: u64) -> Gesture {
+        let kind = key.kind;
+        let duration = frame.saturating_sub(self.start_frame);
+        Gesture {
+            key, channel: self.channel, kind, phase: GesturePhase::Release,
+            start_frame: self.start_frame,
+            duration_frames: if kind == MidiControlKind::Note { duration.max(MIN_CAPTURE_FRAMES) } else { duration },
+            value_start: self.value_start,
+            value_end: self.value_end,
+        }
+    }
 }
 
 /// The live recorder state for one show.
@@ -135,7 +143,7 @@ impl MidiRecorder {
                         value_start: ev.value,
                         value_end: ev.value,
                         channel: ev.channel,
-                        last_sample: frame,
+                        last_event: frame,
                     });
                     out.gestures.push(Gesture {
                         key, channel: ev.channel, kind: ev.kind,
@@ -161,29 +169,32 @@ impl MidiRecorder {
                 // a *new* stroke: it starts its own block, so moving the same fader
                 // twice leaves two blocks rather than stretching one across the
                 // whole take. `tick` normally closes it first; this covers the case
-                // where the next event arrives before the next tick.
+                // where the next event arrives before the next tick. A backward
+                // seek starts a separate stroke on the new part of the timeline.
                 let restarted = self.open.get(&key)
-                    .is_some_and(|rec| frame >= rec.last_sample + self.default_frames);
-                if restarted { self.open.remove(&key); }
+                    .is_some_and(|rec| frame < rec.last_event
+                        || frame >= rec.last_event.saturating_add(self.default_frames));
+                if restarted {
+                    if let Some(rec) = self.open.remove(&key) {
+                        let end = rec.last_event;
+                        out.gestures.push(rec.finish(key.clone(), end));
+                    }
+                }
                 match self.open.get_mut(&key) {
                     Some(rec) => {
-                        // Only report a sample once the window has elapsed, so a
-                        // dense stream becomes a readable curve, not a blizzard.
-                        let due = frame >= rec.last_sample + CC_WINDOW_FRAMES;
+                        // Keep one value per occupied frame. Another packet in the
+                        // same frame replaces that value in the document.
                         let previous = rec.value_end;
+                        let changed = previous != ev.value || rec.last_event != frame;
                         rec.value_end = ev.value;
                         rec.channel = ev.channel;
-                        if due {
-                            let since = frame.saturating_sub(rec.last_sample);
-                            rec.last_sample = frame;
+                        rec.last_event = frame;
+                        if changed {
                             out.gestures.push(Gesture {
                                 key, channel: ev.channel, kind: ev.kind,
                                 phase: GesturePhase::Sample,
-                                // The sample's own instant, not the press: the document
-                                // places the envelope point at `start - block start`, so
-                                // a press frame here would pile every point on frame 0.
                                 start_frame: frame,
-                                duration_frames: since.max(MIN_CAPTURE_FRAMES),
+                                duration_frames: frame.saturating_sub(rec.start_frame),
                                 value_start: previous,
                                 value_end: ev.value,
                             });
@@ -195,7 +206,7 @@ impl MidiRecorder {
                             value_start: ev.value,
                             value_end: ev.value,
                             channel: ev.channel,
-                            last_sample: frame,
+                            last_event: frame,
                         });
                         out.gestures.push(Gesture {
                             key, channel: ev.channel, kind: ev.kind,
@@ -225,30 +236,30 @@ impl MidiRecorder {
     /// Advance time without an event: closes a continuous control that has gone
     /// quiet. A note is closed only by its release or by `flush`.
     pub fn tick(&mut self, frame: u64) -> RecorderOutput {
-        let mut out = RecorderOutput::default();
-        // Only a *continuous* control can go quiet: silence is how a fader ends.
-        // A key that is still held has not ended, and closing it here would cut a
-        // Piano hold to one second and then drop the real note-off on the floor.
-        let quiet: Vec<MidiControlKey> = self.open.iter()
+        let idle_frames = self.default_frames;
+        RecorderOutput {
+            gestures: self.close_faders(|rec| frame >= rec.last_event.saturating_add(idle_frames)),
+        }
+    }
+
+    /// Finalize continuous strokes when capture moves to a different song.
+    pub fn finish_faders(&mut self) -> Vec<Gesture> {
+        self.close_faders(|_| true)
+    }
+
+    fn close_faders(&mut self, should_close: impl Fn(&Open) -> bool) -> Vec<Gesture> {
+        let closing: Vec<MidiControlKey> = self.open.iter()
             .filter(|(k, rec)| {
                 matches!(k.kind, MidiControlKind::ControlChange | MidiControlKind::PitchBend)
-                    && frame >= rec.last_sample + self.default_frames
+                    && should_close(rec)
             })
             .map(|(k, _)| k.clone())
             .collect();
-        for key in quiet {
-            if let Some(rec) = self.open.remove(&key) {
-                out.gestures.push(Gesture {
-                    key: key.clone(), channel: rec.channel, kind: key.kind,
-                    phase: GesturePhase::Release,
-                    start_frame: rec.start_frame,
-                    duration_frames: frame.saturating_sub(rec.start_frame).max(MIN_CAPTURE_FRAMES),
-                    value_start: rec.value_start,
-                    value_end: rec.value_end,
-                });
-            }
-        }
-        out
+        closing.into_iter().filter_map(|key| {
+            let rec = self.open.remove(&key)?;
+            let end = rec.last_event;
+            Some(rec.finish(key, end))
+        }).collect()
     }
 
     /// Close every open control at `frame`. Called when recording stops, so a note
@@ -257,14 +268,8 @@ impl MidiRecorder {
         let open = std::mem::take(&mut self.open);
         let mut out = Vec::new();
         for (key, rec) in open {
-            out.push(Gesture {
-                key: key.clone(), channel: rec.channel, kind: key.kind,
-                phase: GesturePhase::Release,
-                start_frame: rec.start_frame,
-                duration_frames: frame.saturating_sub(rec.start_frame).max(MIN_CAPTURE_FRAMES),
-                value_start: rec.value_start,
-                value_end: rec.value_end,
-            });
+            let end = if key.kind == MidiControlKind::Note { frame } else { rec.last_event };
+            out.push(rec.finish(key, end));
         }
         out.sort_by_key(|g| (g.start_frame, g.key.clone()));
         out
@@ -314,9 +319,25 @@ mod tests {
         r.feed(&cc("K", 40, 100, 0.0), 0);
         // Long enough to be a new stroke, without a tick in between.
         let out = r.feed(&cc("K", 40, 20, 1.0), 60);
-        assert_eq!(out.gestures.len(), 1);
-        assert_eq!(out.gestures[0].phase, GesturePhase::Press);
-        assert_eq!(out.gestures[0].start_frame, 60);
+        assert_eq!(out.gestures.len(), 2);
+        assert_eq!(out.gestures[0].phase, GesturePhase::Release);
+        assert_eq!(out.gestures[1].phase, GesturePhase::Press);
+        assert_eq!(out.gestures[1].start_frame, 60);
+    }
+
+    #[test]
+    fn a_fader_keeps_adjacent_frames_and_the_last_value_within_a_frame() {
+        let mut r = MidiRecorder::new();
+        r.feed(&cc("K", 7, 0, 0.0), 10);
+        for (frame, value) in [(11, 100), (11, 120), (12, 25)] {
+            let out = r.feed(&cc("K", 7, value, 0.0), frame);
+            assert_eq!(out.gestures.len(), 1);
+            let sample = &out.gestures[0];
+            assert_eq!((sample.phase, sample.start_frame, sample.value_end),
+                (GesturePhase::Sample, frame, value));
+        }
+        let release = r.flush(45);
+        assert_eq!((release[0].duration_frames, release[0].value_end), (2, 25));
     }
 
     #[test]
@@ -324,8 +345,7 @@ mod tests {
         let mut r = MidiRecorder::new();
         r.set_default_frames(30);
         r.feed(&cc("K", 40, 100, 0.0), 0);
-        // Sampling is rate-limited to one point per CC_WINDOW_FRAMES.
-        let out = r.feed(&cc("K", 40, 90, 1.0), CC_WINDOW_FRAMES);
+        let out = r.feed(&cc("K", 40, 90, 1.0), 1);
         assert_eq!(out.gestures[0].phase, GesturePhase::Sample,
                    "a dense stream is one block with an envelope");
     }
@@ -403,8 +423,50 @@ mod tests {
         let mid = r.feed(&cc("K", 7, 90, 0.0), 12);
         assert!(mid.gestures.iter().all(|g| g.phase == GesturePhase::Sample));
         assert_eq!(mid.gestures[0].value_end, 90);
+        let final_sample = r.feed(&cc("K", 7, 111, 0.0), 15);
+        assert_eq!(final_sample.gestures[0].value_end, 111);
+        assert!(r.tick(44).gestures.is_empty());
         let idle = r.tick(50);
-        assert_eq!(idle.gestures[0].phase, GesturePhase::Release);
+        let release = &idle.gestures[0];
+        assert_eq!(release.phase, GesturePhase::Release);
+        assert_eq!((release.duration_frames, release.value_end), (15, 111));
+    }
+
+    #[test]
+    fn a_fader_flush_and_restart_use_the_last_packet() {
+        let mut r = MidiRecorder::new();
+        r.feed(&cc("K", 7, 10, 0.0), 20);
+        r.feed(&cc("K", 7, 90, 0.0), 23);
+        let next = r.feed(&cc("K", 7, 40, 0.0), 55);
+        assert_eq!(next.gestures.len(), 2);
+        assert_eq!(next.gestures[0].phase, GesturePhase::Release);
+        assert_eq!(next.gestures[0].duration_frames, 3);
+        assert_eq!(next.gestures[1].phase, GesturePhase::Press);
+        let flushed = r.flush(65);
+        assert_eq!(flushed[0].duration_frames, 0);
+    }
+
+    #[test]
+    fn finishing_faders_keeps_open_notes_and_uses_the_last_packet() {
+        let mut r = MidiRecorder::new();
+        r.feed(&note("K", 60, true, 100, 0.0), 10);
+        r.feed(&cc("K", 7, 10, 0.0), 10);
+        r.feed(&cc("K", 7, 90, 0.0), 13);
+        let actions = r.finish_faders();
+        assert_eq!(actions.len(), 1);
+        assert_eq!((actions[0].duration_frames, actions[0].value_end), (3, 90));
+        assert_eq!(r.open_count(), 1);
+    }
+
+    #[test]
+    fn a_backward_seek_closes_the_old_fader_stroke() {
+        let mut r = MidiRecorder::new();
+        r.feed(&cc("K", 7, 10, 0.0), 50);
+        r.feed(&cc("K", 7, 90, 0.0), 53);
+        let actions = r.feed(&cc("K", 7, 40, 0.0), 10).gestures;
+        assert_eq!(actions.len(), 2);
+        assert_eq!((actions[0].phase, actions[0].duration_frames), (GesturePhase::Release, 3));
+        assert_eq!((actions[1].phase, actions[1].start_frame), (GesturePhase::Press, 10));
     }
 
     #[test]

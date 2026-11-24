@@ -937,6 +937,10 @@ export default function App() {
               selected={selected}
               onSelect={setSelected}
               onSeek={seek}
+              onEnvelopeChange={(id, points) => {
+                if (!api.isTauri) return;
+                void act(() => api.setInstanceField(id, 'envelope', points), 'chỉnh keyframe Float');
+              }}
               clipboardCount={clipboardCount}
               pxPerFrame={pxPerFrame}
               onPxPerFrame={setPxPerFrame}
@@ -1006,6 +1010,8 @@ export default function App() {
                 .catch((e) => setStatus(`không sửa được: ${e}`));
             }}
             instance={inspected.kind === 'instance' ? inspected.instance : null}
+            instanceLocked={inspected.kind === 'instance'
+              && activeLanes.some(lane => lane.id === inspected.instance.track && lane.locked)}
             fps={fps}
             dropFrame={snap.timecode?.includes(';')}
             mode={inspected.kind}

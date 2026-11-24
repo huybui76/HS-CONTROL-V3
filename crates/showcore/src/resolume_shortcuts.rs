@@ -278,6 +278,30 @@ mod tests {
 </Shortcuts>"#;
 
     #[test]
+    fn reads_the_active_preset_without_combining_other_assignments() {
+        let dir = tempfile::tempdir().unwrap();
+        let shortcuts = dir.path().join("Shortcuts");
+        let midi = shortcuts.join("MIDI");
+        std::fs::create_dir_all(&midi).unwrap();
+        std::fs::write(shortcuts.join("activePresets.xml"),
+            r#"<ShortcutPresetManager MidiShortcutPreset="Current"/>"#).unwrap();
+        let make_preset = |name: &str, note: u8| {
+            let key = u32::from(note) * 256 + 0x90;
+            let xml = format!(r#"<MidiShortcutPreset name="{name}">
+                <Shortcut inputDeviceName="Controller">
+                    <ShortcutPath name="InputPath" path="/composition/layers/1/clips/2/connect"/>
+                    <RawInputMessage key="{key}" value="127"/>
+                </Shortcut></MidiShortcutPreset>"#);
+            std::fs::write(midi.join(format!("{name}.xml")), xml).unwrap();
+        };
+        make_preset("Old", 40);
+        make_preset("Current", 16);
+        let map = load(Some(&midi));
+        let key = map.unique_key_for("/composition/layers/1/clips/2/connect").unwrap();
+        assert_eq!(key.number, 16);
+    }
+
+    #[test]
     fn a_note_shortcut_decodes_to_the_key_resolume_means() {
         let map = parse(SAMPLE);
         let s = map.iter().find(|s| s.address.ends_with("/clips/2/connect")).unwrap();

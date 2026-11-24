@@ -90,6 +90,7 @@ interface Props {
   /** Project frame rate: length and timecode rows must use the real rate. */
   fps?: number;
   dropFrame?: boolean;
+  instanceLocked?: boolean;
   /** Blocks in the current multi-selection, for the colour row. */
   multi?: { ids: string[]; color: string | null };
   /** Recolour every block in `multi` (null clears the override). */
@@ -123,7 +124,7 @@ function modeSourceText(cue: Cue): string {
 }
 
 export default function Inspector({
-  mode, cue, instance, audio, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp, dropFrame = false,
+  mode, cue, instance, audio, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp, instanceLocked, dropFrame = false,
 }: Props) {
   const [err, setErr] = useState('');
   const [name, setName] = useState('');
@@ -594,8 +595,10 @@ export default function Inspector({
               of recording a continuous control, so it is edited in place. */}
           {instance && instance.mode === 'float' && (
             <div className="cueinsp-row cueinsp-env" data-testid="cue-envelope-row">
-              <span className="cueinsp-lbl">Đường cong (0–1)</span>
               <EnvelopeEditor
+                key={instance.id}
+                title={cue.name}
+                readOnly={instanceLocked}
                 points={(instance.envelope ?? []) as EnvPointDto[]}
                 durationFrames={instance.duration_frames}
                 fps={fps}

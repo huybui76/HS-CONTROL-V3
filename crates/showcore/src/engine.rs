@@ -1082,6 +1082,10 @@ impl PlaybackEngine {
         self.recorder.tick(frame).gestures
     }
 
+    pub fn finish_midi_faders(&mut self) -> Vec<crate::record::Gesture> {
+        self.recorder.finish_faders()
+    }
+
     /// Close every open gesture. Called when recording stops.
     pub fn flush_midi_recording(&mut self, frame: u64) -> Vec<crate::record::Gesture> {
         self.recorder.flush(frame)
@@ -1448,6 +1452,21 @@ mod tests {
             traces.push(read_float_packets(&receiver));
         }
         assert_eq!(traces, [vec![0.0, 0.025], vec![0.0, 0.05, 0.075]]);
+    }
+
+    #[test]
+    fn smoothed_float_reaches_the_last_packet_frame_and_stops_sending() {
+        use crate::model::instance::EnvPoint;
+        let (mut engine, mut sink, receiver) = float_loopback_fixture(CueMode::Float, true);
+        let mut project = engine.project_clone();
+        let instance = project.instances.get_mut("appearance").unwrap();
+        instance.envelope = vec![EnvPoint::clamped(0, 0), EnvPoint::clamped(4, 800), EnvPoint::clamped(8, 0)];
+        instance.duration_frames = 9;
+        engine.replace_project(project);
+        for frame in [10, 12, 14, 16, 18, 19, 25] {
+            advance_at(&mut engine, &mut sink, frame);
+        }
+        assert_eq!(read_float_packets(&receiver), [0.0, 0.5, 0.8, 0.5, 0.0]);
     }
 
     #[test]

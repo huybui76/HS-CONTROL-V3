@@ -7,9 +7,10 @@ import { modalIsOpen } from './Modal';
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from 'react';
-import type { Cue, CueInstance, AudioClipDto, LaneInfo } from './api';
+import type { Cue, CueInstance, AudioClipDto, LaneInfo, EnvPointDto } from './api';
 import { TRACKS, ITEM_DRAG_SENSITIVITY, isCueLane, laneIndexOf, peakBinForClip, rulerLabel, rulerStepFrames } from './uiFormat';
 import { overlapSpans, wheelScroll } from './timelineInteraction';
+import { envelopeCurve, moveEnvelopePoint, normaliseEnvelope, trackEnvelopeDrag } from './envelope';
 import { cueLabelMode, describeOscTarget } from './oscTarget';
 import { currentDrag, DROP_EVENT, type DropEventDetail } from './dragPayload';
 export { TRACKS, laneIndexOf, rulerLabel };
@@ -67,6 +68,18 @@ function mixHex(hex: string, target: number, t: number): string {
   const mix = (c: number) => Math.round(c + (target - c) * t).toString(16).padStart(2, '0');
   return `#${mix((n >> 16) & 255)}${mix((n >> 8) & 255)}${mix(n & 255)}`;
 }
+/** Draw inside the trim handles and leave room for the name on taller lanes. */
+function floatGraph(x: number, y: number, w: number, h: number, duration: number) {
+  const pad = w >= 24 ? 8 : Math.min(3, w / 4);
+  const left = x + pad, right = x + w - pad;
+  const top = y + (h >= 38 ? 18 : 7), bottom = y + h - 7;
+  const end = Math.max(0, duration - 1);
+  return { left, right, top, bottom, end, handles: w >= 40 && bottom - top >= 9,
+    px: (at: number) => left + Math.min(end, at) / Math.max(1, end) * (right - left),
+    py: (value: number) => bottom - value / 1000 * (bottom - top),
+  };
+}
+
 export { CUE_DRAG_SENSITIVITY, ITEM_DRAG_SENSITIVITY } from './uiFormat';
 
 interface Props {
@@ -82,6 +95,7 @@ interface Props {
   selected: Set<string>;
   onSelect: (s: Set<string>) => void;
   onSeek: (frame: number) => void;
+  onEnvelopeChange?: (id: string, points: EnvPointDto[]) => void;
   clipboardCount?: number;
   /** Controlled horizontal zoom, in pixels per frame. */
   pxPerFrame?: number;
@@ -128,7 +142,7 @@ interface Props {
 }
 
 export default function Timeline({
-  cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, selected, onSelect, onSeek,
+  cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, selected, onSelect, onSeek, onEnvelopeChange,
 
 
   clipboardCount = 0, pxPerFrame: pxProp, onPxPerFrame, rowHeight: rowProp, onTrim,
@@ -144,7 +158,7 @@ export default function Timeline({
   const overTimer = useRef<number | null>(null);
   /** The native scroll container. It is the only vertical scroll authority. */
   const scRef = useRef<HTMLDivElement | null>(null);
-  const [cursor, setCursor] = useState<'default' | 'grab' | 'ew-resize' | 'text' | 'grabbing' | 'not-allowed'>('default');
+  const [cursor, setCursor] = useState<'default' | 'grab' | 'ew-resize' | 'text' | 'grabbing' | 'not-allowed' | 'crosshair'>('default');
   /** Middle-button pan, in client space, with the viewport it started from. */
   const pan = useRef<{ x: number; y: number; frames: number; sy: number } | null>(null);
   /** A header click on a lane's delete/lock glyph. */
@@ -193,6 +207,13 @@ export default function Timeline({
     /** True once the pointer actually moved the item. */
     moved: boolean;
   } | null>(null);
+  const envelopeDragCleanup = useRef<(() => void) | null>(null);
+  useEffect(() => () => envelopeDragCleanup.current?.(), []);
+  const [envelopeDraft, setEnvelopeDraft] = useState<{
+    id: string; index: number; points: EnvPointDto[];
+  } | null>(null);
+  const latestInstances = useRef(instances);
+  useLayoutEffect(() => { latestInstances.current = instances; }, [instances]);
   /**
    * An in-flight trim. Commands are coalesced to one per animation frame and the
    * last frame is sent again on release with `commit: true`, which closes the
@@ -416,13 +437,52 @@ export default function Timeline({
       // visible without opening the inspector.
       const unbound = inst.recorded === true && !(cue.osc_address ?? '').trim();
       const colour = muted ? '#3a4048' : (inst.color || cue.color || '#46f0b0');
+      const float = inst.mode === 'float';
+      const points = envelopeDraft?.id === inst.id ? envelopeDraft.points : inst.envelope ?? [];
       ctx.globalAlpha = muted ? 0.55 : 0.95;
       // Light-to-dark wash with white lettering, as approved in the preview.
       const fill = ctx.createLinearGradient(0, y + 4, 0, y + h - 4);
-      fill.addColorStop(0, mixHex(colour, 255, 0.32));
-      fill.addColorStop(1, mixHex(colour, 0, 0.12));
+      fill.addColorStop(0, mixHex(colour, float ? 0 : 255, float ? 0.77 : 0.32));
+      fill.addColorStop(1, mixHex(colour, 0, float ? 0.86 : 0.12));
       ctx.fillStyle = fill;
       ctx.fillRect(x, y + 4, w, h - 8);
+      if (float && points.length) {
+        const g = floatGraph(x, y, w, h, inst.duration_frames);
+        const ink = mixHex(colour, 255, 0.36);
+        // Paint the line above the fill, without outlining the graph's floor.
+        const graph = envelopeCurve(points, g.end)!;
+        const curve = new Path2D();
+        curve.moveTo(g.left, g.py(graph.first.value_milli));
+        curve.lineTo(g.px(graph.first.at), g.py(graph.first.value_milli));
+        for (const { control1, control2, end } of graph.segments) {
+          curve.bezierCurveTo(g.px(control1.at), g.py(control1.value_milli),
+            g.px(control2.at), g.py(control2.value_milli), g.px(end.at), g.py(end.value_milli));
+        }
+        const last = graph.segments.at(-1)?.end ?? graph.first;
+        curve.lineTo(g.right, g.py(last.value_milli));
+        const fillArea = new Path2D(curve);
+        fillArea.lineTo(g.right, g.bottom);
+        fillArea.lineTo(g.left, g.bottom);
+        fillArea.closePath();
+        ctx.fillStyle = mixHex(colour, 0, 0.42);
+        ctx.fill(fillArea);
+        ctx.strokeStyle = ink;
+        ctx.lineWidth = 1.5;
+        ctx.stroke(curve);
+        ctx.lineWidth = 1;
+        if (isSel && selected.size === 1 && g.handles && !tracks[lane]?.locked) {
+          for (const [index, p] of points.entries()) {
+            if (p.at > g.end) continue;
+            const active = envelopeDraft?.id === inst.id && envelopeDraft.index === index;
+            ctx.beginPath();
+            ctx.arc(g.px(p.at), g.py(p.value_milli), active ? 4 : 2.6, 0, Math.PI * 2);
+            ctx.fillStyle = active ? '#ffffff' : '#141b20';
+            ctx.fill();
+            ctx.strokeStyle = ink;
+            ctx.stroke();
+          }
+        }
+      }
       // Hatching is the visual grammar for "this block exists but sends nothing".
       const hatchLeft = Math.max(x, HEADER_W);
       const hatchRight = Math.min(x + w, size.w);
@@ -466,7 +526,12 @@ export default function Timeline({
       const info = describeOscTarget(cue.osc_address);
       const label = cueLabelMode(w, h, info);
       ctx.fillStyle = muted ? '#7b787f' : '#ffffff';
-      if (label === 'short-only') {
+      if (float && points.length) {
+        if (h >= 38 && w >= 28) {
+          ctx.font = '700 10px -apple-system';
+          ctx.fillText(clipText(ctx, cue.name, w - 12), x + 6, y + 14);
+        }
+      } else if (label === 'short-only') {
         ctx.font = '700 9px -apple-system';
         ctx.fillText(info.short, x + 5, y + h / 2 + 3);
       } else if (label === 'two-full' || label === 'two-short') {
@@ -482,7 +547,7 @@ export default function Timeline({
         ctx.fillText(clipText(ctx, cue.name, w - 10), x + 5, y + h / 2 + 3);
       }
       ctx.restore();
-      if (inst.mode !== 'trigger') {
+      if (inst.mode !== 'trigger' && !float) {
         ctx.fillStyle = inst.mode === 'hold' ? '#d29922' : '#58a6ff';
         ctx.fillRect(x, y + 4, 3, h - 8);
       }
@@ -705,7 +770,7 @@ export default function Timeline({
     }
     setDrawMs(performance.now() - t0);
 
-  }, [size, scrollFrames, pxPerFrame, view, frame, selected, fps, xOf, ordered, cueById, linkedCues, ghosts, cutHint, clips, peaks, tracks, lanes, isPlayingSong, dropHint]);
+  }, [size, scrollFrames, pxPerFrame, view, frame, selected, fps, xOf, ordered, cueById, linkedCues, ghosts, cutHint, clips, peaks, tracks, lanes, isPlayingSong, dropHint, envelopeDraft]);
 
 
   // The canvas backing store must match its CSS height BEFORE the browser paints.
@@ -818,6 +883,25 @@ export default function Timeline({
   const hitCueUnder = (x: number, y: number) => {
     const hit = hitCue(x, y, cueGeoms, view, laneOfCue);
     return hit ? ordered.find(inst => inst.id === hit.id) ?? null : null;
+  };
+
+  const hitEnvelopePoint = (x: number, y: number) => {
+    if (tool !== 'select' || !onEnvelopeChange || selected.size !== 1) return;
+    const inst = hitCueUnder(x, y);
+    if (!inst || inst.mode !== 'float' || !selected.has(inst.id) || !inst.envelope?.length) return;
+    const lane = laneOfTrack(inst.track);
+    if (tracks[lane]?.locked) return;
+    const graph = floatGraph(xOf(inst.start_frame), twLaneTop(lane, view),
+      inst.duration_frames * pxPerFrame, twHeightOf(lane, view), inst.duration_frames);
+    if (!graph.handles || x < graph.left - 2 || x > graph.right + 2) return;
+    const points = normaliseEnvelope(inst.envelope);
+    let index = -1, nearest = 25;
+    for (const [i, p] of points.entries()) {
+      if (p.at > graph.end) continue;
+      const distance = (x - graph.px(p.at)) ** 2 + (y - graph.py(p.value_milli)) ** 2;
+      if (distance <= nearest) { nearest = distance; index = i; }
+    }
+    if (index >= 0) return { id: inst.id, graph, points, index };
   };
 
   /** The audio clip under a canvas point, for the razor. */
@@ -1026,6 +1110,39 @@ export default function Timeline({
               }
             }
           }
+          if (!e.metaKey && !e.shiftKey) {
+            const point = hitEnvelopePoint(x, y);
+            if (point) {
+              const { id, graph: g, index, points } = point;
+              const { pointerId, clientX, clientY } = e;
+              const p = points[index];
+              let next: EnvPointDto[] | undefined;
+              envelopeDragCleanup.current?.();
+              envelopeDragCleanup.current = trackEnvelopeDrag(pointerId, event => {
+                const dx = event.clientX - clientX, dy = event.clientY - clientY;
+                const at = p.at + dx / (g.right - g.left) * g.end;
+                const milli = p.value_milli - dy / (g.bottom - g.top) * 1000;
+                next = moveEnvelopePoint(points, index, at, milli, g.end);
+                setEnvelopeDraft({ id, index, points: next });
+              }, commit => {
+                envelopeDragCleanup.current = null;
+                setEnvelopeDraft(null);
+                setCursor('default');
+                const after = next?.[index];
+                if (!commit || !next || !after
+                    || (p.at === after.at && p.value_milli === after.value_milli)) return;
+                const current = latestInstances.current.find(inst => inst.id === id);
+                if (current?.mode !== 'float' || current.duration_frames !== g.end + 1) return;
+                const saved = normaliseEnvelope(current.envelope ?? []);
+                if (saved.length === points.length
+                    && saved.every((p, i) => p.at === points[i].at && p.value_milli === points[i].value_milli)) {
+                  onEnvelopeChange?.(id, next);
+                }
+              });
+              setCursor('crosshair');
+              return;
+            }
+          }
           // The playhead is grabbable along its whole visible height, which is what
           // the operator expects from the line down the lanes; a 20px strip only
           // under the timecode cards was too easy to miss.
@@ -1169,6 +1286,7 @@ export default function Timeline({
           }
         }}
         onPointerMove={(e) => {
+          if (envelopeDragCleanup.current) return;
           // The marquee owns the gesture once it started.
           if (marquee.current) {
             const m = marquee.current;
@@ -1208,6 +1326,7 @@ export default function Timeline({
               setCursor('not-allowed');
               return;
             }
+            if (hitEnvelopePoint(x, y)) { setCursor('crosshair'); return; }
             // Edges of a block show the horizontal-resize cursor. The canvas has no
             // DOM nodes per block, so the edge is found geometrically — the same
             // `trimEdgeAt` rule `onPointerDown` uses, so the cursor and the gesture
@@ -1302,6 +1421,7 @@ export default function Timeline({
           else onMoveInstance?.(d.id, update.frame, update.track);
         }}
         onPointerUp={(e) => {
+          if (envelopeDragCleanup.current) return;
           // A marquee commits the blocks it touched; a press that never moved is
           // the old "click empty space to clear the selection".
           const m = marquee.current;
@@ -1363,6 +1483,7 @@ export default function Timeline({
           setCursor('default');
         }}
         onPointerCancel={() => {
+          if (envelopeDragCleanup.current) return;
           // A cancelled gesture must still close its undo entry, or the next edit
           // would silently inherit this one's pre-drag snapshot.
           const t = trim.current;

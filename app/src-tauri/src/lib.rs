@@ -231,6 +231,17 @@ impl Inner {
         self.engine.replace_project(snap);
     }
 
+    fn finish_midi_faders(&mut self) {
+        let song = self.project.active_folder_id.clone();
+        let mut touched = false;
+        for gesture in self.engine.finish_midi_faders() {
+            if matches!(showcore::midi_record::apply(&mut self.project, &song, &gesture), Ok(Some(_))) {
+                touched = true;
+            }
+        }
+        if touched { self.touch_performance(); }
+    }
+
 
 }
 
@@ -1914,6 +1925,7 @@ fn add_folder(st: State<AppState>) -> Result<String, String> {
     // The previous song's decoders must not survive into the new song, even when
     // the transport was already stopped (they would still be in the scheduler).
     g.reset_timeline_audio();
+    g.finish_midi_faders();
     // Neither may the recorder's idea of which controls are held: a fader from the
     // previous song would otherwise consume this song's first move.
     g.engine.reset_midi_recorder();
@@ -1933,6 +1945,7 @@ fn add_folder(st: State<AppState>) -> Result<String, String> {
 fn select_folder(st: State<AppState>, id: String) {
     let mut g = st.lock();
     if g.project.folders.iter().any(|f| f.id == id) {
+        if g.project.active_folder_id != id { g.finish_midi_faders(); }
         g.engine.select_song(&id);
         g.project.active_folder_id = id;
         g.revision = g.revision.wrapping_add(1);
@@ -1955,6 +1968,7 @@ fn remove_folder(st: State<AppState>, id: String) -> Result<(), String> {
     // Choose the neighbour before the delete: right, else left.
     let next = g.project.folders.get(pos + 1).map(|f| f.id.clone())
         .or_else(|| if pos > 0 { g.project.folders.get(pos - 1).map(|f| f.id.clone()) } else { None });
+    if g.project.active_folder_id == id { g.finish_midi_faders(); }
     edit(&mut g, |p| {
         if p.remove_folder(&id) { Ok(()) } else { Err("cannot delete that Bài".into()) }
     })?;

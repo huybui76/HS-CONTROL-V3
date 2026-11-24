@@ -260,6 +260,19 @@ mod tests {
     }
 
     #[test]
+    fn a_position_is_resolved_in_the_saved_deck() {
+        let xml = r#"<Composition currentDeckIndex="1">
+            <Deck deckIndex="0"><Clip layerIndex="0" columnIndex="0">
+                <Params><Param name="Name" value="Other deck"/></Params></Clip></Deck>
+            <Deck deckIndex="1"><Clip layerIndex="0" columnIndex="0">
+                <Params><Param name="Name" value="Active deck"/></Params></Clip></Deck>
+        </Composition>"#;
+        let clips = parse_avc(xml).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].name, "Active deck");
+    }
+
+    #[test]
     fn parses_layer_column_name_and_duration() {
         let clips = parse_avc(sample_avc()).unwrap();
         assert_eq!(clips.len(), 2);

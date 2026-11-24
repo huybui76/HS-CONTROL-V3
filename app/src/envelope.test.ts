@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { editEnvelope, normaliseEnvelope } from './envelope.ts';
+import { editEnvelope, envelopeCurve, normaliseEnvelope } from './envelope.ts';
 
 test('points are sorted by frame', () => {
   const out = normaliseEnvelope([
@@ -51,4 +51,28 @@ test('a click inserts a point and a drag edits the point under the hand', () => 
 test('an edit keeps the curve in frame order', () => {
   const out = editEnvelope([{ at: 10, value_milli: 1 }, { at: 30, value_milli: 3 }], null, 20, 2);
   assert.deepEqual(out.map((p) => p.at), [10, 20, 30]);
+});
+
+test('the rendered cubic matches playback through a rounded peak and clipped ending', () => {
+  const points = [
+    { at: 0, value_milli: 0 }, { at: 4, value_milli: 800 },
+    { at: 8, value_milli: 800 }, { at: 12, value_milli: 0 },
+  ];
+  const curve = envelopeCurve(points, 10)!;
+  const [rise, plateau, fall] = curve.segments;
+  // Cubic Bézier at t=0.5, corresponding to frame 2.
+  assert.equal(Math.round((curve.first.value_milli + 3 * rise.control1.value_milli
+    + 3 * rise.control2.value_milli + rise.end.value_milli) / 8), 500);
+  assert.equal(plateau.control1.value_milli, 800);
+  assert.equal(plateau.control2.value_milli, 800);
+  assert.equal(fall.end.at, 10);
+  assert.equal(Math.round(fall.end.value_milli), 500);
+  assert.equal(points[3].at, 12, 'clipping the view preserves the source keyframe');
+});
+
+test('linear legacy ramps and pre-roll remain visible when trimmed', () => {
+  const points = [{ at: 60, value_milli: 1000 }, { at: 0, value_milli: 0 }];
+  const curve = envelopeCurve(points, 29)!;
+  assert.equal(Math.round(curve.segments[0].end.value_milli), 483);
+  assert.equal(envelopeCurve([{ at: 34, value_milli: 750 }], 20)?.first.value_milli, 750);
 });

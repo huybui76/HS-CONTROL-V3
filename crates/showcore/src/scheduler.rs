@@ -39,43 +39,55 @@ pub enum SchedAction {
     EnvelopeTick { instance_id: String, cue_id: String, epoch: u64, value_milli: u16 },
 }
 
-/// The envelope's value at `at` frames into the block, in thousandths.
-///
-/// Linear between the surrounding points and clamped to the ends: before the
-/// first point the first value holds, after the last point the last. Empty is
-/// zero, and a single point is flat. Interpolation happens in `u32` so a long
-/// block cannot overflow.
+/// The envelope's value in thousandths. Monotone Hermite interpolation eases
+/// into extrema and holds plateaus without overshooting the recorded values.
+/// The editor mirrors these tangents in app/src/envelope.ts.
 pub fn envelope_value(points: &[crate::model::instance::EnvPoint], at: u64) -> u16 {
     if points.is_empty() { return 0; }
-    // A saved document could carry points out of order (an older file, a hand
-    // edited JSON); the interpolation below assumes ascending `at`. Sorting a copy
-    // only when it is actually broken keeps the per-frame path allocation free.
-    let sorted = points.windows(2).all(|w| w[0].at <= w[1].at);
-    if !sorted {
-        let mut copy = points.to_vec();
-        copy.sort_by_key(|p| p.at);
-        return envelope_value(&copy, at);
+    if !points.windows(2).all(|w| w[0].at < w[1].at) {
+        // Legacy files can contain unordered or repeated frames. Keep the last
+        // value for a repeated frame, as when recording two CC packets together.
+        let mut sorted = points.to_vec();
+        sorted.sort_by_key(|p| p.at);
+        sorted.reverse();
+        sorted.dedup_by_key(|p| p.at);
+        sorted.reverse();
+        return envelope_value(&sorted, at);
     }
-    if at <= points[0].at { return points[0].value_milli.min(1000); }
-    let last = points[points.len() - 1];
-    if at >= last.at { return last.value_milli.min(1000); }
-    // Points are appended in order by the recorder, so a linear scan finds the
-    // bracketing pair; envelopes are small (one point per six frames).
-    for w in points.windows(2) {
-        let (a, b) = (&w[0], &w[1]);
-        if at >= a.at && at <= b.at {
-            let span = b.at.saturating_sub(a.at);
-            if span == 0 { return b.value_milli.min(1000); }
-            // 64-bit throughout: an envelope is in frames, and a long show at a
-            // high rate can exceed u32, where the old cast underflowed.
-            let t = at.saturating_sub(a.at);
-            let va = (a.value_milli.min(1000)) as u64;
-            let vb = (b.value_milli.min(1000)) as u64;
-            let v = (va * (span - t) + vb * t) / span;
-            return v.min(1000) as u16;
-        }
-    }
-    last.value_milli.min(1000)
+    let next = points.partition_point(|p| p.at <= at);
+    let value = |i: usize| f64::from(points[i].value_milli.min(1000));
+    if next == 0 { return value(0) as u16; }
+    if next == points.len() { return value(next - 1) as u16; }
+
+    let left = next - 1;
+    let secant = |a: usize, b: usize| {
+        let span = (points[b].at - points[a].at) as f64;
+        (span, (value(b) - value(a)) / span)
+    };
+    let (span, slope) = secant(left, next);
+    if slope == 0.0 { return value(left) as u16; }
+
+    let tangent = |lo: (f64, f64), hi: (f64, f64)| {
+        let (h0, d0) = lo;
+        let (h1, d1) = hi;
+        if d0 * d1 <= 0.0 { return 0.0; }
+        let w0 = 2.0 * h1 + h0;
+        let w1 = h1 + 2.0 * h0;
+        (w0 + w1) / (w0 / d0 + w1 / d1)
+    };
+    let m0 = if left == 0 { slope } else { tangent(secant(left - 1, left), (span, slope)) };
+    let m1 = if next + 1 == points.len() { slope } else { tangent((span, slope), secant(next, next + 1)) };
+
+    let t = (at - points[left].at) as f64 / span;
+    let a = value(left);
+    let b = value(next);
+    let c = a + m0 * span / 3.0;
+    let d = b - m1 * span / 3.0;
+    let lerp = |x, y| x + (y - x) * t;
+    let ac = lerp(a, c);
+    let cd = lerp(c, d);
+    let db = lerp(d, b);
+    lerp(lerp(ac, cd), lerp(cd, db)).clamp(a.min(b), a.max(b)).round() as u16
 }
 
 impl SchedAction {
@@ -1006,6 +1018,19 @@ mod acceptance_scheduler_tests {
         assert_eq!(values[0], 0);
         assert!(values.contains(&500));
         assert!(values.iter().all(|v| *v <= 1000));
+    }
+
+    #[test]
+    fn an_envelope_eases_into_extrema_without_overshooting_or_moving_the_plateau() {
+        let pts = [
+            EnvPoint { at: 0, value_milli: 0 },
+            EnvPoint { at: 4, value_milli: 800 },
+            EnvPoint { at: 8, value_milli: 800 },
+            EnvPoint { at: 12, value_milli: 0 },
+        ];
+        assert_eq!([2, 4, 6, 8, 10, 12].map(|at| envelope_value(&pts, at)),
+            [500, 800, 800, 800, 500, 0]);
+        assert!((0..=12).all(|at| envelope_value(&pts, at) <= 800));
     }
 
     #[test]

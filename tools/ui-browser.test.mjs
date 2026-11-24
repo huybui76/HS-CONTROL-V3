@@ -41,9 +41,11 @@ function convertMock(finishBeforeReply, scenario) {
   window.finishDocument = () => finishDocument?.();
   const smpte = scenario === 'smpte';
   const rapidPresses = scenario === 'rapid-presses';
-  const envelope = scenario === 'envelope' || smpte || rapidPresses;
+  const envelopeDirect = scenario === 'envelope-direct';
+  const envelope = scenario === 'envelope' || envelopeDirect || smpte || rapidPresses;
   const cues = envelope ? [{id:'float-cue',name:'Fader',mode:'float',osc_address:'/fader',args:[],enabled:true,duration_frames:30,color:'#aa66ee',folder_id:'main'}] : [];
   const instances = envelope ? [{id:'env-block',cue_id:'float-cue',folder_id:'main',track:'v1',start_frame:10,duration_frames:30,mode:'float',enabled:true,envelope:[{at:0,value_milli:100},{at:20,value_milli:600}]}] : [];
+  if (envelopeDirect) instances[0].envelope.push({at:29,value_milli:820});
   if (rapidPresses) {
     instances[0].mode = 'trigger';
     instances[0].duration_frames = 1;
@@ -228,6 +230,64 @@ test('F04 adds audio at the viewed song playhead while another song plays', () =
     assert.deepEqual(await js('window.audioPlacement'), {mediaId:'media', track:'a1', startFrame:87, song:'b'});
   },1280,720,`(${convertMock})(false,"audio")`));
 
+
+test('Float cue edits a keyframe on the timeline and opens a larger Inspector graph', () =>
+  withBrowser(async ({js,call,until}) => {
+    const mouse = (type,x,y,buttons) => call('Input.dispatchMouseEvent',{
+      type, x, y, buttons, button:type === 'mouseMoved' ? 'none' : 'left', clickCount:1
+    });
+    await until('document.querySelector(".tlhud span")?.textContent.startsWith("1 lần")');
+    const {x,y,centerX,labelY} = await js(`(() => {
+      const hud = document.querySelector('.tlhud');
+      const rect = document.querySelector('[data-testid=timeline-canvas]').getBoundingClientRect();
+      const zoom = Number(hud.dataset.zoom), h = Number(hud.dataset.rowh);
+      const left = rect.left+74+10*zoom;
+      const top = rect.top+26;
+      return {x:left+8+(30*zoom-16)*20/29, y:top+18+(h-7-18)*.4,
+        centerX:left+30*zoom/2, labelY:top+10};
+    })()`);
+    await mouse('mousePressed',centerX,labelY,1);
+    await mouse('mouseReleased',centerX,labelY,0);
+    await until('!!document.querySelector("[data-testid=envelope-editor]")');
+    await mouse('mousePressed',x,y,1);
+    await mouse('mouseMoved',x-8,y-6,1);
+    assert.equal(await js('window.envelopeCommits.length'),0);
+    await mouse('mouseReleased',x-8,y-6,0);
+    await until('window.envelopeCommits.length===1');
+    assert.equal(await js('window.envelopeCommits[0][1].at'),18);
+    assert(await js('window.envelopeCommits[0][1].value_milli')>700);
+    const inlineHeight = await js('document.querySelector("[data-testid=envelope-editor]").clientHeight');
+    await js('document.querySelector("[data-testid=envelope-expand]").click()');
+    await until('!!document.querySelector("dialog[open] [data-testid=envelope-editor]")');
+    assert(await js('document.querySelector("dialog [data-testid=envelope-editor]").clientHeight')>inlineHeight);
+    const point = await js(`(() => {
+      const r = document.querySelector('dialog [data-testid=envelope-editor] circle').getBoundingClientRect();
+      return {x:r.left+r.width/2,y:r.top+r.height/2};
+    })()`);
+    await mouse('mousePressed',point.x,point.y,1);
+    await mouse('mouseReleased',point.x,point.y,0);
+    assert.equal(await js('window.envelopeCommits.length'),1);
+    const slider = await js(`(() => {
+      const r = document.querySelector('dialog input[type=range]').getBoundingClientRect();
+      return {x:r.left+r.width*.6,y:r.top+r.height/2};
+    })()`);
+    await mouse('mousePressed',slider.x,slider.y,1);
+    await mouse('mouseReleased',slider.x,slider.y,0);
+    await until('window.envelopeCommits.length===2');
+    assert(await js('window.envelopeCommits[1][0].value_milli')>500);
+    const edge = await js(`(() => {
+      const graph = document.querySelector('dialog [data-testid=envelope-editor]');
+      const p = graph.querySelectorAll('circle')[1].getBoundingClientRect();
+      return {x:p.x+p.width/2,y:p.y+p.height/2, outside:graph.getBoundingClientRect().top-8};
+    })()`);
+    await mouse('mousePressed',edge.x,edge.y,1);
+    await mouse('mouseMoved',edge.x,edge.y-10,1);
+    await mouse('mouseMoved',edge.x,edge.outside,1);
+    assert.equal(await js('window.envelopeCommits.length'),2);
+    await mouse('mouseReleased',edge.x,edge.outside,0);
+    await until('window.envelopeCommits.length===3');
+    assert.equal(await js('window.envelopeCommits[2][1].value_milli'),1000);
+  },1280,840,`(${convertMock})(false,"envelope-direct")`));
 
 test('F08 double-click removes a point and the next empty click adds one', () =>
   withBrowser(async ({js,call,until,wait}) => {

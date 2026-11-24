@@ -1484,10 +1484,17 @@ body.hs-dragging * {
 .cueinsp-key{font:600 10.5px ui-monospace;color:#e3d3f7}
 .cueinsp-midi .cueinsp-dtext em{font-style:normal;color:#9aa0a6}
 .cueinsp-env{align-items:flex-start}
-.envwrap{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
-.envhint{font:600 8px ui-monospace;color:#6b7280}
-.envsvg{background:#0f0e13;border:1px solid var(--line);border-radius:4px;display:block}
-.envempty{font:600 8.5px -apple-system,sans-serif;color:#6b7280;padding:2px 4px}
+.envwrap{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.envhead{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.envhint,.envempty{font:600 11px system-ui,sans-serif;color:var(--dim)}
+.envempty{padding:2px 4px}
+.envsvg{background:#101b20;border:1px solid var(--line);border-radius:4px;display:block;touch-action:none}
+.envsvg-large{max-height:48vh}
+.modal.envmodal{width:min(940px,100%);max-width:none;display:flex;flex-direction:column;gap:12px}
+.envmodal h3{font-size:16px;margin:0}
+.envvalue{display:flex;gap:10px;align-items:center;font:11px ui-monospace,monospace;color:var(--dim)}
+.envvalue input{flex:1;min-width:0;accent-color:#91efd0}
+.envvalue output{color:#b1ecd8;min-width:5ch}
 
 /* ---------- cue list badges ---------- */
 .lc-tag{display:inline-block;margin-left:4px;padding:0 3px;border-radius:2px;

@@ -20,7 +20,7 @@ use crate::model::cue::{Cue, CueMode, ModeObservation, ModeSource};
 use crate::model::instance::{CueInstance, EnvPoint};
 use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
 use crate::model::project::{Project, ProjectError};
-use crate::record::{Gesture, GesturePhase, CC_WINDOW_FRAMES, MIN_CAPTURE_FRAMES};
+use crate::record::{Gesture, GesturePhase, MIN_CAPTURE_FRAMES};
 
 /// A 7-bit MIDI value as an envelope value in thousandths.
 pub fn milli_of(v: u8) -> u16 {
@@ -155,6 +155,13 @@ pub fn apply(project: &mut Project, song: &str, g: &Gesture) -> Result<Option<St
     apply_to_cue(project, &cue_id, g)
 }
 
+fn float_take_index(inst: &CueInstance, cue_id: &str, start: u64) -> Option<usize> {
+    if inst.cue_id != cue_id || inst.start_frame != start || !inst.recorded || inst.mode != CueMode::Float {
+        return None;
+    }
+    inst.id.strip_prefix("midi-inst-")?.parse().ok()
+}
+
 /// Write one gesture to one cue. Split out so a key bound to several cues can fan
 /// out without duplicating the phase logic.
 fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
@@ -167,7 +174,12 @@ fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
     match g.phase {
         GesturePhase::Press | GesturePhase::Point => {
             if continuous {
-                let id = new_instance(project, &cue_id, g.start_frame, default_frames)?;
+                // A second take at the same frame must sort after the first even
+                // when deleting other blocks freed smaller IDs.
+                let previous = project.instances.values()
+                    .filter_map(|i| float_take_index(i, &cue_id, g.start_frame))
+                    .max().unwrap_or(0);
+                let id = new_instance(project, &cue_id, g.start_frame, MIN_CAPTURE_FRAMES, previous)?;
                 if let Some(inst) = project.instances.get_mut(&id) {
                     inst.mode = CueMode::Float;
                     inst.envelope = vec![EnvPoint::clamped(0, milli_of(g.value_start))];
@@ -182,40 +194,37 @@ fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
                 if mode != CueMode::Hold {
                     trim_at(project, &cue_id, g.start_frame);
                 }
-                Ok(Some(new_instance(project, &cue_id, g.start_frame, default_frames)?))
+                Ok(Some(new_instance(project, &cue_id, g.start_frame, default_frames, 0)?))
             }
         }
-        GesturePhase::Sample => {
-            let Some(id) = newest_block(project, &cue_id) else { return Ok(None) };
-            if let Some(inst) = project.instances.get_mut(&id) {
-                let at = g.start_frame.saturating_sub(inst.start_frame);
-                let last = inst.envelope.last().map(|p| p.at).unwrap_or(0);
-                if at >= last + CC_WINDOW_FRAMES {
-                    inst.envelope.push(EnvPoint::clamped(at, milli_of(g.value_end)));
-                    inst.duration_frames = inst.duration_frames.max(at + default_frames);
-                    project.revision += 1;
-                }
+        GesturePhase::Sample | GesturePhase::Release if continuous => {
+            let (start, at) = if g.phase == GesturePhase::Sample {
+                (g.start_frame.saturating_sub(g.duration_frames), g.duration_frames)
+            } else {
+                (g.start_frame, g.duration_frames)
+            };
+            let Some(inst) = project.instances.values_mut()
+                .filter_map(|i| float_take_index(i, &cue_id, start).map(|index| (index, i)))
+                .max_by_key(|(index, _)| *index).map(|(_, i)| i)
+            else { return Ok(None) };
+            let point = EnvPoint::clamped(at, milli_of(g.value_end));
+            if let Some(last) = inst.envelope.last_mut().filter(|last| last.at == at) {
+                *last = point;
+            } else {
+                inst.envelope.push(point);
             }
-            Ok(Some(id))
+            // The scheduler stops at the exclusive end, so include the packet's
+            // frame itself. There is no additional hold after it.
+            inst.duration_frames = at.saturating_add(1);
+            project.revision += 1;
+            Ok(Some(inst.id.clone()))
         }
+        GesturePhase::Sample => Ok(None),
         GesturePhase::Release => {
             let Some(id) = newest_block(project, &cue_id) else { return Ok(None) };
             let mode = project.cues.get(&cue_id).map(|c| c.default_mode).unwrap_or_default();
             if let Some(inst) = project.instances.get_mut(&id) {
-                if continuous {
-                    // A Release reports where the press *began*; the fader does not
-                    // stop there. The point belongs at the release instant, which is
-                    // start + the measured hold.
-                    let at = g.start_frame.saturating_add(g.duration_frames)
-                        .saturating_sub(inst.start_frame);
-                    if inst.envelope.last().map(|p| p.value_milli) != Some(milli_of(g.value_end)) {
-                        inst.envelope.push(EnvPoint::clamped(at, milli_of(g.value_end)));
-                    }
-                    // The last value holds for one default length, so the curve stays
-                    // visible after the hand has left the fader.
-                    inst.duration_frames = inst.duration_frames.max(at + default_frames);
-                    project.revision += 1;
-                } else if mode == CueMode::Hold {
+                if mode == CueMode::Hold {
                     // Piano: the measured hold *is* the block length.
                     inst.duration_frames = g.duration_frames.max(MIN_CAPTURE_FRAMES);
                     project.revision += 1;
@@ -247,7 +256,7 @@ pub fn record_connect_block(
     if mode != CueMode::Hold {
         trim_at(project, cue_id, start_frame);
     }
-    let id = new_instance(project, cue_id, start_frame, default_frames)?;
+    let id = new_instance(project, cue_id, start_frame, default_frames, 0)?;
     project.revision += 1;
     Ok(id)
 }
@@ -357,13 +366,14 @@ fn new_instance(
     cue_id: &str,
     start_frame: u64,
     duration_frames: u64,
+    after_index: usize,
 ) -> Result<String, ProjectError> {
     let cue = project.cues.get(cue_id).cloned()
         .ok_or_else(|| ProjectError::UnknownFolder(cue_id.to_string()))?;
     // Resolved per cue, never per control: one key may drive several addresses and
     // each cue must keep its own row, or three faders' blocks land on one lane.
     let track = project.ensure_row_for_cue(cue_id)?;
-    let mut n = project.instances.len() + 1;
+    let mut n = project.instances.len().max(after_index) + 1;
     let id = loop {
         let candidate = format!("midi-inst-{n}");
         if !project.instances.contains_key(&candidate) { break candidate; }
@@ -586,34 +596,103 @@ mod tests {
         let song = p.active_folder_id.clone();
         let k = cc_key(1);
         let id = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 0, 30, 10, 10)).unwrap().unwrap();
-        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 0, 6, 10, 90)).unwrap();
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 6, 6, 10, 90)).unwrap();
         apply(&mut p, &song, &gesture(&k, GesturePhase::Release, 0, 12, 10, 90)).unwrap();
         let inst = p.instances.get(&id).unwrap();
         assert_eq!(inst.mode, CueMode::Float);
         assert!(inst.envelope.len() >= 2);
-        assert!(inst.duration_frames >= 30);
+        assert_eq!(inst.duration_frames, 13);
         assert!(inst.envelope.iter().all(|e| e.value_milli <= 1000));
+    }
+
+    #[test]
+    fn fast_cc_turns_keep_the_last_packet_of_each_frame_and_no_tail() {
+        let mut recorder = crate::record::MidiRecorder::new();
+        let mut project = Project::new("Fast fader");
+        let song = project.active_folder_id.clone();
+        for (frame, value) in [(10, 0), (11, 110), (11, 120), (12, 10), (13, 65), (13, 70)] {
+            let packet = crate::midi_in::MidiInEvent {
+                port: "K".into(), channel: 1, kind: MidiControlKind::ControlChange,
+                number: 40, value, on: true, at_secs: 0.0,
+            };
+            for gesture in recorder.feed(&packet, frame).gestures {
+                apply(&mut project, &song, &gesture).unwrap();
+            }
+        }
+        for gesture in recorder.flush(60) {
+            apply(&mut project, &song, &gesture).unwrap();
+        }
+        let block = project.instances.values().next().unwrap();
+        assert_eq!(project.instances.len(), 1);
+        assert_eq!(block.duration_frames, 4);
+        assert_eq!(block.envelope, [0, 120, 10, 70].into_iter().enumerate()
+            .map(|(frame, value)| EnvPoint::clamped(frame as u64, milli_of(value))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_fader_packets_in_one_frame_keep_one_keyframe_with_the_last_value() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = cc_key(1);
+        let id = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 10, 30, 10, 10))
+            .unwrap().unwrap();
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Release, 10, 0, 10, 90)).unwrap();
+        assert_eq!(p.instances[&id].duration_frames, 1);
+        assert_eq!(p.instances[&id].envelope, vec![EnvPoint::clamped(0, milli_of(90))]);
+    }
+
+    #[test]
+    fn an_earlier_fader_take_does_not_change_a_later_block() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = cc_key(1);
+        let later = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 80, 30, 0, 0))
+            .unwrap().unwrap();
+        let earlier = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 10, 30, 10, 10))
+            .unwrap().unwrap();
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 17, 7, 10, 70)).unwrap();
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Release, 10, 8, 10, 90)).unwrap();
+        assert_eq!(p.instances[&later].envelope, vec![EnvPoint::clamped(0, 0)]);
+        assert_eq!(p.instances[&earlier].duration_frames, 9);
+        assert_eq!(p.instances[&earlier].envelope.last(), Some(&EnvPoint::clamped(8, milli_of(90))));
+    }
+
+    #[test]
+    fn recording_a_fader_at_an_existing_start_updates_the_new_take_after_deletions() {
+        let mut p = Project::new("t");
+        let song = p.active_folder_id.clone();
+        let k = cc_key(1);
+        let press = |frame| gesture(&k, GesturePhase::Press, frame, 30, 10, 10);
+        let a = apply(&mut p, &song, &press(30)).unwrap().unwrap();
+        let b = apply(&mut p, &song, &press(60)).unwrap().unwrap();
+        let old = apply(&mut p, &song, &press(90)).unwrap().unwrap();
+        p.remove_instance(&a);
+        p.remove_instance(&b);
+        let new = apply(&mut p, &song, &press(90)).unwrap().unwrap();
+        let end = gesture(&k, GesturePhase::Release, 90, 5, 10, 90);
+        assert_eq!(apply(&mut p, &song, &end).unwrap().as_deref(), Some(new.as_str()));
+        assert_eq!(p.instances[&new].duration_frames, 6);
+        assert_eq!(p.instances[&old].duration_frames, 1);
     }
 
     #[test]
     fn a_fader_ride_keeps_a_falling_or_rising_curve_across_the_block() {
         // A real take is Press at t0, samples every six frames at their *own*
-        // instants, then a Release that reports the instant the hand left the
-        // fader. Every point must land at its own offset and the block must grow
-        // to cover the last value plus a hold.
+        // instants, then a Release that reports the final MIDI packet.
+        // Each point lands at its own offset through that last frame.
         let mut p = Project::new("t");
         let song = p.active_folder_id.clone();
         let k = cc_key(1);
         let id = apply(&mut p, &song, &gesture(&k, GesturePhase::Press, 10, 30, 10, 10)).unwrap().unwrap();
         apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 16, 6, 10, 35)).unwrap();
-        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 22, 6, 35, 70)).unwrap();
-        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 28, 6, 70, 100)).unwrap();
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 22, 12, 35, 70)).unwrap();
+        apply(&mut p, &song, &gesture(&k, GesturePhase::Sample, 28, 18, 70, 100)).unwrap();
         // The hand moved once more before letting go, so the release adds a point.
         apply(&mut p, &song, &gesture(&k, GesturePhase::Release, 10, 24, 100, 120)).unwrap();
         let inst = p.instances.get(&id).unwrap();
         let ats: Vec<u64> = inst.envelope.iter().map(|e| e.at).collect();
         assert_eq!(ats, vec![0, 6, 12, 18, 24], "one point per sample instant: {ats:?}");
-        assert!(inst.duration_frames >= 24 + 30, "the last value holds a second");
+        assert_eq!(inst.duration_frames, 25, "frame 24 is included, with no hold after it");
         assert!(inst.envelope.windows(2).all(|w| w[0].value_milli <= w[1].value_milli));
     }
 
