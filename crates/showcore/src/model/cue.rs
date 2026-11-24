@@ -61,6 +61,12 @@ pub enum ModeSource {
     Default,
     /// Inferred from what Resolume reported on `/connected`.
     State,
+    /// Read from the saved Trigger Style of the clip in Resolume.
+    Resolume,
+    /// Resolume reported the current Trigger Style over OSC.
+    ResolumeLive,
+    /// Confirmed by a deliberate MIDI press and release in Learn.
+    MidiLearn,
     /// The operator picked it in the Inspector. Final.
     Manual,
     /// No evidence for this press, so the previous mode was kept.
@@ -72,6 +78,9 @@ impl ModeSource {
         match self {
             ModeSource::Default => "default",
             ModeSource::State => "state",
+            ModeSource::Resolume => "resolume",
+            ModeSource::ResolumeLive => "resolume_live",
+            ModeSource::MidiLearn => "midi_learn",
             ModeSource::Manual => "manual",
             ModeSource::Inherit => "inherit",
         }

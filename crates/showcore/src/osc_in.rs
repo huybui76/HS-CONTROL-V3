@@ -226,6 +226,10 @@ impl OscListener {
         self.started.elapsed().as_secs_f64()
     }
 
+    pub(crate) fn received_at(&self, event: &OscEvent) -> Instant {
+        self.started + Duration::from_secs_f64(event.at_secs)
+    }
+
     /// Stop the thread and release the socket.
     pub fn stop(&mut self) {
         self.shared.running.store(false, Ordering::Relaxed);

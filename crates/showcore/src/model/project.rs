@@ -822,7 +822,15 @@ impl Project {
         let mut changed = Vec::new();
         for cue in self.cues.values_mut() {
             if cue.id == id || key.as_ref().is_some_and(|key| cue.midi_key.as_ref() == Some(key)) {
-                cue.osc_address = address.to_owned();
+                if cue.osc_address != address {
+                    use crate::model::cue::{CueMode, ModeSource};
+                    if matches!(cue.mode_source, ModeSource::Resolume | ModeSource::ResolumeLive | ModeSource::MidiLearn) {
+                        cue.default_mode = CueMode::Trigger;
+                        cue.mode_source = ModeSource::Default;
+                        cue.mode_observation = None;
+                    }
+                    cue.osc_address = address.to_owned();
+                }
                 changed.push(cue.id.clone());
             }
         }

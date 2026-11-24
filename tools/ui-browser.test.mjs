@@ -36,6 +36,9 @@ function convertMock(finishBeforeReply, scenario) {
   const staleOgg = scenario === 'stale-ogg';
   const saveAs = scenario === 'save-as';
   const anchorAudit = scenario === 'anchor-audit';
+  const quitUntitled = scenario === 'quit-untitled';
+  const quitDirty = scenario === 'quit-dirty' || quitUntitled;
+  const startupRecovery = scenario === 'startup-recovery';
   const quitOrder = window.quitOrder = [];
   let finishDocument;
   window.finishDocument = () => finishDocument?.();
@@ -69,7 +72,7 @@ function convertMock(finishBeforeReply, scenario) {
       if(entry.event===event) handlers.get(entry.handler)?.({ event, payload });
     }
   };
-  window.requestNativeQuit = () => send('document-batch-quit-requested', null);
+  window.requestNativeQuit = () => send(quitDirty ? 'close-requested-dirty' : 'document-batch-quit-requested', null);
   localStorage.setItem('hs.convert.settings',JSON.stringify({out_dir:'/fixtures/output',format:staleOgg?'ogg':'wav'}));
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(_, id) { listeners.delete(id); } };
   window.__TAURI_INTERNALS__ = {
@@ -85,7 +88,9 @@ function convertMock(finishBeforeReply, scenario) {
           cue_id:'cue', song:'Bài thử', lanes:['V1'], name:'Cue thử', smpte:'00:00:12;04',
           mode:'trigger', address:'/clip', outputs:['A (127.0.0.1:7000)'], active:true,
         }];
-        case 'plugin:dialog|save': return '/fixtures/copy.showproj';
+        case 'plugin:dialog|save':
+          if (quitUntitled && window.cancelQuitSave) return null;
+          return '/fixtures/copy.showproj';
         case 'save_project':
           if (!saveAs) return;
           return new Promise((resolve, reject) => {
@@ -112,6 +117,7 @@ function convertMock(finishBeforeReply, scenario) {
           quitOrder.push('cancel');
           return;
         case 'save_and_quit':
+          window.savedQuitPath = args.path ?? null;
           quitOrder.push('quit');
           return;
         case 'ffmpeg_status': return { ok:true, formats:staleOgg?['ogg','wav']:['wav'] };
@@ -155,7 +161,9 @@ function convertMock(finishBeforeReply, scenario) {
             instances[0].envelope = args.value;
           }
           return;
-        case 'project_status': return {package:(documentExport || saveAs) ? '/fixtures/fixture.showproj' : null,dirty:false,name:'Fixture',revision:'0'};
+        case 'project_status': return {package:(documentExport || saveAs || (quitDirty && !quitUntitled)) ? '/fixtures/fixture.showproj' : null,dirty:quitDirty,name:'Fixture',revision:'0'};
+        case 'recovery_available': return startupRecovery;
+        case 'recover_from_autosave': window.recoveryInvoked = true; return;
         case "can_undo": return {undo:false,redo:false,depth:0};
         case 'available_rates': return [];
         case "resolume_map": return {clips:[]};
@@ -392,6 +400,44 @@ test('F07 Inspector commits SMPTE using the core drop-frame vectors', () =>
     assert.deepEqual(await js('window.smpteCommits'),[107892,1800]);
   },1280,720,`(${convertMock})(false,"smpte")`));
 
+
+test('dirty native close focuses Save & Quit and cancel keeps the session open', () =>
+  withBrowser(async ({js,until}) => {
+    await until('document.querySelector("[data-testid=toolbar-save]").title.includes("fixture.showproj")');
+    await js('window.requestNativeQuit()');
+    await until('!!document.querySelector("[data-testid=save-quit]")');
+    assert.equal(await js('document.activeElement.dataset.testid'), 'save-quit');
+    await js('document.querySelector("[data-testid=cancel-quit]").click()');
+    await until('!document.querySelector("[data-testid=save-quit]")');
+    assert.deepEqual(await js('window.quitOrder'), []);
+    await js('window.requestNativeQuit()');
+    await until('!!document.querySelector("[data-testid=save-quit]")');
+    await js('document.querySelector("[data-testid=save-quit]").click()');
+    await until('window.quitOrder.includes("quit")');
+    assert.deepEqual(await js('window.quitOrder'), ['quit']);
+  },1280,720,`(${convertMock})(false,"quit-dirty")`));
+
+test('Save & Quit on an untitled project waits for a destination', () =>
+  withBrowser(async ({js,until}) => {
+    await until('!!document.querySelector("[data-testid=toolbar-save]")');
+    await js('window.requestNativeQuit()');
+    await until('!!document.querySelector("[data-testid=save-quit]")');
+    await js('window.cancelQuitSave = true; document.querySelector("[data-testid=save-quit]").click()');
+    await until('!document.querySelector("[data-testid=save-quit]").disabled');
+    assert.deepEqual(await js('window.quitOrder'), []);
+    await js('window.cancelQuitSave = false; document.querySelector("[data-testid=save-quit]").click()');
+    await until('window.quitOrder.includes("quit")');
+    assert.equal(await js('window.savedQuitPath'), '/fixtures/copy.showproj');
+  },1280,720,`(${convertMock})(false,"quit-untitled")`));
+
+test('startup offers an eligible autosave and restores it on request', () =>
+  withBrowser(async ({js,until}) => {
+    await until('!!document.querySelector("#recovery-title")');
+    assert.equal(await js('!!window.recoveryInvoked'), false);
+    assert.equal(await js('document.activeElement.textContent'), 'Khôi phục');
+    await js('document.activeElement.click()');
+    await until('window.recoveryInvoked === true && !document.querySelector("#recovery-title")');
+  },1280,720,`(${convertMock})(false,"startup-recovery")`));
 
 for (const choice of ['wait', 'cancel', 'native']) {
   test(`U06 ${choice} waits for batch staging cleanup before Quit`, () =>

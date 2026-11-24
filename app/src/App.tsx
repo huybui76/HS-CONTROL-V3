@@ -1,7 +1,7 @@
 import { ipcListeners } from './ipcListeners';
-import { modalIsOpen } from './Modal';
+import Modal, { modalIsOpen } from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, makeMock, type AudioDiag, type Cue, type CueInstance, type Snapshot } from './api';
+import { api, makeMock, type AudioDiag, type Cue, type CueInstance, type MidiModeLearnStatus, type Snapshot } from './api';
 import { formatTimecode, applyNudge } from './timecode';
 import { selectedCueId, viewedFrame } from './uiFormat';
 import { shouldSuppressSelection } from './dragPayload';
@@ -88,8 +88,12 @@ export default function App() {
   useEffect(() => { localStorage.setItem('side.tab', sideTab); }, [sideTab]);
   useEffect(() => { localStorage.setItem('side.hidden', sideHidden ? '1' : '0'); }, [sideHidden]);
   /** Live MIDI input status, polled while the bar is visible. */
-  const [midiLive, setMidiLive] = useState<{ ports: string[]; recording: boolean; learning: string | null }>(
-    { ports: [], recording: false, learning: null });
+  const [midiLive, setMidiLive] = useState<{
+    ports: string[];
+    recording: boolean;
+    learning: string | null;
+    modeLearn: MidiModeLearnStatus | null;
+  }>({ ports: [], recording: false, learning: null, modeLearn: null });
   const fps = useMemo(() => {
     const n = Number(snap.rate);
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
@@ -101,7 +105,12 @@ export default function App() {
       void Promise.all([api.midiStatus(), api.midiLearnStatus()])
         .then(([st, learning]) => {
           if (!alive) return;
-          setMidiLive({ ports: st?.ports ?? [], recording: !!st?.recording, learning: learning ?? null });
+          setMidiLive({
+            ports: st?.ports ?? [],
+            recording: !!st?.recording,
+            learning: learning ?? null,
+            modeLearn: st?.mode_learn ?? null,
+          });
         })
         .catch(() => { /* the core may be restarting */ });
     };
@@ -610,32 +619,81 @@ export default function App() {
     };
   }, []);
 
-  /**
-   * The unsaved-changes guard for a window close.
-   *
-   * This used to live inside ProjectBar, which is only mounted while the File
-   * menu is open: closing the window with the menu shut vetoed the exit and then
-   * nothing happened. The listener has to exist for the whole session.
-   */
+  const [quitPrompt, setQuitPrompt] = useState<{ working: boolean; error?: string } | null>(null);
+  const quitRequested = useRef(false);
+  const quitSaving = useRef(false);
+  const [recoveryPrompt, setRecoveryPrompt] = useState(false);
+  const [recovering, setRecovering] = useState(false);
+  const [recoveryError, setRecoveryError] = useState('');
+
+  const requestQuit = useCallback(() => {
+    if (!api.isTauri || quitRequested.current) return;
+    quitRequested.current = true;
+    void (async () => {
+      if (!(await (documentQuitGuard.current?.() ?? true))) return false;
+      if ((await api.projectStatus()).dirty) {
+        setQuitPrompt({ working: false });
+        return true;
+      }
+      await api.saveAndQuit();
+      return false;
+    })().then((waitingForChoice) => {
+      if (!waitingForChoice) quitRequested.current = false;
+    }).catch((error) => {
+      quitRequested.current = false;
+      setStatus(`Không thể đóng app: ${error}`);
+    });
+  }, []);
+
+  const cancelQuit = () => {
+    if (quitSaving.current) return;
+    quitRequested.current = false;
+    setQuitPrompt(null);
+  };
+
+  const answerQuit = async (saveChanges: boolean) => {
+    if (quitSaving.current) return;
+    quitSaving.current = true;
+    setQuitPrompt({ working: true });
+    try {
+      if (!saveChanges) {
+        await api.quitNow();
+        return;
+      }
+      const current = await api.projectStatus();
+      if (current.dirty && !current.package) {
+        const { save } = await import('@tauri-apps/plugin-dialog');
+        const path = await save({ title: 'Lưu project để thoát',
+          filters: [{ name: 'Show project', extensions: ['showproj'] }] });
+        if (!path) {
+          setQuitPrompt({ working: false });
+          return;
+        }
+        await api.saveAndQuit(path);
+      } else {
+        await api.saveAndQuit();
+      }
+    } catch (error) {
+      setQuitPrompt({ working: false, error: String(error) });
+    } finally {
+      quitSaving.current = false;
+    }
+  };
+
   useEffect(() => {
     if (!api.isTauri) return;
     const scope = ipcListeners();
+    void api.recoveryAvailable().then((available) => {
+      if (!scope.disposed && available === true) setRecoveryPrompt(true);
+    }).catch(() => { /* File > Khôi phục can retry */ });
     void import('@tauri-apps/api/event').then(({ listen }) => {
       if (scope.disposed) return;
       return Promise.all([
-        scope.track(listen('close-requested-dirty', async () => {
-          if (scope.disposed) return;
-          try {
-            const { ask } = await import('@tauri-apps/plugin-dialog');
-            if (scope.disposed) return;
-            const ok = await ask(
-              'Project có thay đổi chưa lưu. Vẫn đóng và mất các thay đổi đó?',
-              {
-                title: 'Đóng app', kind: 'warning',
-                okLabel: 'Đóng, bỏ thay đổi', cancelLabel: 'Huỷ',
-              });
-            if (ok && !scope.disposed) await api.quitNow();
-          } catch { /* dialog plugin unavailable */ }
+        scope.track(listen('close-requested-dirty', () => {
+          if (!scope.disposed) requestQuit();
+        })),
+        scope.track(listen('document-batch-quit-requested', () => {
+          if (!scope.disposed) requestQuit();
         })),
         scope.track(listen<string>('ltc-lost', event => {
           if (!scope.disposed) setStatus(event.payload);
@@ -643,11 +701,32 @@ export default function App() {
       ]);
     }).catch(error => { if (!scope.disposed) setStatus(String(error)); });
     return scope.dispose;
-  }, []);
+  }, [requestQuit]);
+
+  const recoverAtStartup = async () => {
+    setRecovering(true);
+    setRecoveryError('');
+    try {
+      await api.recoverFromAutosave();
+      setSelected(new Set());
+      await refreshCues();
+      setRecoveryPrompt(false);
+      setStatus('Đã khôi phục autosave');
+    } catch (error) {
+      setRecoveryError(String(error));
+    } finally {
+      setRecovering(false);
+    }
+  };
 
   // keyboard: mirrors the reference's verified shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'q') {
+        e.preventDefault();
+        requestQuit();
+        return;
+      }
       if (modalIsOpen()) return;
       const t = e.target as HTMLElement;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
@@ -769,6 +848,38 @@ export default function App() {
 
   return (
     <div className="app">
+      {quitPrompt && (
+        <Modal className="modal-backdrop" aria-labelledby="quit-title" onDismiss={cancelQuit}>
+          <div className="modal">
+            <p id="quit-title">Project có thay đổi chưa lưu. Bạn muốn lưu trước khi thoát?</p>
+            {quitPrompt.error && <p role="alert">{quitPrompt.error}</p>}
+            <div className="actions">
+              <button type="button" data-testid="discard-quit" disabled={quitPrompt.working}
+                onClick={() => void answerQuit(false)}>Thoát không lưu</button>
+              <button type="button" data-testid="cancel-quit" disabled={quitPrompt.working}
+                onClick={cancelQuit}>Huỷ</button>
+              <button type="button" className="primary" data-testid="save-quit" data-modal-focus
+                disabled={quitPrompt.working} onClick={() => void answerQuit(true)}>
+                {quitPrompt.working ? 'Đang xử lý…' : 'Lưu và thoát'}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {recoveryPrompt && !quitPrompt && (
+        <Modal className="modal-backdrop" aria-labelledby="recovery-title"
+          onDismiss={() => { if (!recovering) setRecoveryPrompt(false); }}>
+          <div className="modal">
+            <p id="recovery-title">Có bản tự lưu từ phiên trước. Bạn muốn khôi phục?</p>
+            {recoveryError && <p role="alert">{recoveryError}</p>}
+            <div className="actions">
+              <button type="button" disabled={recovering} onClick={() => setRecoveryPrompt(false)}>Để sau</button>
+              <button type="button" className="primary" data-modal-focus disabled={recovering}
+                onClick={() => void recoverAtStartup()}>{recovering ? 'Đang khôi phục…' : 'Khôi phục'}</button>
+            </div>
+          </div>
+        </Modal>
+      )}
       <MenuBar
         snap={snap}
         fps={fps}
@@ -794,7 +905,7 @@ export default function App() {
         onToggleMode={setMode}
         onView={setLeftView}
         onOpenCueLists={() => setCueListsOpen(true)}
-        onBeforeQuit={() => documentQuitGuard.current?.() ?? Promise.resolve(true)}
+        onQuit={requestQuit}
         onOpenPanel={setToolPanel}
         onOpenMonitor={openMonitor}
         onAfterChange={() => void refreshCues()}
@@ -1000,6 +1111,7 @@ export default function App() {
 
           {/* Inspector lives under the timeline, per the specification. */}
           <Inspector
+            midiModeLearn={midiLive.modeLearn}
             cue={inspected.kind === 'cue' || inspected.kind === 'instance'
               ? inspected.cue ?? null : null}
             audio={inspected.kind === 'audio' ? inspected.clip : null}

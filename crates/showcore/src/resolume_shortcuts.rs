@@ -45,9 +45,18 @@ impl ShortcutMap {
     /// `None` for "no key" and for "several keys", because a cue can hold only one
     /// and picking one of two would be a guess the operator cannot see.
     pub fn unique_key_for(&self, address: &str) -> Option<&MidiControlKey> {
+        self.unique_key_for_clip(address, None)
+    }
+
+    /// A "This Clip" shortcut can address the same clip by its stable ID.
+    pub fn unique_key_for_clip(&self, address: &str, id: Option<u64>) -> Option<&MidiControlKey> {
         let want = address.trim();
+        let by_id = id.map(|id| format!("/composition/clips/by-id/{id}/connect"));
         let mut found: Option<&MidiControlKey> = None;
-        for s in self.shortcuts.iter().filter(|s| s.address.trim() == want) {
+        for s in self.shortcuts.iter().filter(|s| {
+            let addr = s.address.trim();
+            addr == want || by_id.as_deref() == Some(addr)
+        }) {
             match found {
                 None => found = Some(&s.key),
                 Some(existing) if existing == &s.key => {}
@@ -77,68 +86,62 @@ impl ShortcutMap {
     }
 }
 
-/// Read every MIDI shortcut file Resolume keeps for the usual installs.
-///
-/// Never fails: a missing file is the normal case for an operator who mapped
-/// nothing, and is reported in `error` rather than treated as a fault.
-pub fn load(dir: Option<&std::path::Path>) -> ShortcutMap {
-    let files = shortcut_files(dir);
-    if files.is_empty() {
-        return ShortcutMap {
-            shortcuts: Vec::new(),
-            file: None,
-            error: Some("không thấy file Shortcuts/MIDI nào của Resolume".into()),
-        };
-    }
-    let mut map = ShortcutMap::default();
-    for path in files {
-        let Ok(xml) = std::fs::read_to_string(&path) else { continue };
-        let found = parse(&xml);
-        if found.is_empty() { continue; }
-        map.file.get_or_insert(path);
-        for s in found {
-            // The same assignment can appear in two files when the operator has
-            // several presets; keep one.
-            if map.shortcuts.iter().any(|x| x.key == s.key && x.address == s.address) { continue; }
-            map.shortcuts.push(s);
-        }
-    }
-    if map.shortcuts.is_empty() {
-        map.error = Some("file shortcut không có phím MIDI nào".into());
-    }
-    map
+/// Read the selected preset from a Resolume settings directory. The composition
+/// records the last preset saved with it when the global selection is unavailable.
+pub fn load_active(root: &std::path::Path, saved_preset: Option<&str>) -> ShortcutMap {
+    let shortcuts = root.join("Shortcuts");
+    read_selected(&shortcuts.join("MIDI"), saved_preset)
 }
 
-/// Every file the operator might have saved a preset in.
-fn shortcut_files(dir: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(d) = dir {
-        dirs.push(d.to_path_buf());
-    } else if let Some(env) = std::env::var_os("TC404_RESOLUME_DIR") {
-        // The override points at a compositions directory; the shortcuts live one
-        // level up, which is how Resolume lays out its document folder.
-        let p = std::path::PathBuf::from(env);
-        if let Some(parent) = p.parent() { dirs.push(parent.join("Shortcuts").join("MIDI")); }
-        dirs.push(p.join("Shortcuts").join("MIDI"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        let home = std::path::PathBuf::from(home);
-        for app in ["Resolume Arena", "Resolume Avenue"] {
-            dirs.push(home.join("Documents").join(app).join("Shortcuts").join("MIDI"));
-        }
+pub fn load(dir: Option<&std::path::Path>) -> ShortcutMap {
+    if let Some(midi) = dir {
+        return read_selected(midi, None);
     }
-    let mut out = Vec::new();
-    for d in dirs {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("xml")) != Some(true) {
-                continue;
+    let composition = crate::resolume_map::load(None);
+    composition.settings_root.as_deref()
+        .map(|root| load_active(root, composition.midi_preset.as_deref()))
+        .unwrap_or_default()
+}
+
+fn read_selected(midi: &std::path::Path, saved_preset: Option<&str>) -> ShortcutMap {
+    let active = midi.parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join("activePresets.xml")).ok())
+        .and_then(|xml| {
+            let mut reader = quick_xml::Reader::from_str(&xml);
+            loop {
+                match reader.read_event().ok()? {
+                    quick_xml::events::Event::Start(ev) | quick_xml::events::Event::Empty(ev)
+                        if ev.local_name().as_ref() == "ShortcutPresetManager" =>
+                    {
+                        break crate::resolume_map::xml_attr(&ev, "MidiShortcutPreset")
+                            .filter(|name| !name.is_empty());
+                    }
+                    quick_xml::events::Event::Eof => break None,
+                    _ => {}
+                }
             }
-            out.push(p);
-        }
+        });
+    let Some(name) = active.as_deref().or(saved_preset) else {
+        return ShortcutMap {
+            error: Some("không xác định được preset MIDI đang dùng".into()),
+            ..ShortcutMap::default()
+        };
+    };
+    // The XML supplies a preset name. Keep the lookup in Shortcuts/MIDI.
+    let file = format!("{name}.xml");
+    let file_name = std::path::Path::new(&file);
+    if name.contains(['/', '\\']) || file_name.file_name() != Some(file_name.as_os_str()) {
+        return ShortcutMap { error: Some("tên preset MIDI không hợp lệ".into()), ..ShortcutMap::default() };
     }
-    out.sort();
-    out
+    let path = midi.join(file);
+    match std::fs::read_to_string(&path) {
+        Ok(xml) => ShortcutMap { shortcuts: parse(&xml), file: Some(path), error: None },
+        Err(e) => ShortcutMap {
+            error: Some(format!("không đọc được preset MIDI {name}: {e}")),
+            file: Some(path),
+            ..ShortcutMap::default()
+        },
+    }
 }
 
 /// Parse one Resolume shortcuts file.

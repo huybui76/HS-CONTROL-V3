@@ -144,24 +144,21 @@ pub fn classify(
         }
     }
 
-    // Was the clip playing as the key came up? "Playing" is measured as *a 3 was
-    // reported inside the press window*, not "the last value before the release is
-    // 3", because the two streams have skew: the `connected 1` that a release
-    // causes can be read before the note-off itself. Reading the last value at
-    // release would then report "was not playing" for the exact case this module
-    // exists to recognise.
-    let running = states.has_value_between(
-        base, 3, obs.t_on - lookback, obs.t_off + grace);
-    if !running {
+    // A start slightly before the MIDI event or a stop slightly before the
+    // release can be normal OSC/MIDI skew. Earlier stops end the gesture.
+    let release_start = obs.t_off - grace;
+    let running_before_release = states.last_value_between(base, obs.t_on - lookback, release_start)
+        .is_some_and(|state| state.value == 3);
+    let running_at_release = states.has_value_between(base, 3, release_start, obs.t_off + grace);
+    if !running_before_release && !running_at_release {
         return Classification::no(UnknownReason::NotRunning);
     }
 
-    // Did it stop after that? Any 1 inside the post-release window is the stop.
-    let stopped = states.has_value_between(base, 1, obs.t_off - grace, obs.t_off + post);
-    if stopped {
-        Classification::yes(PressClass::Piano)
-    } else {
-        Classification::yes(PressClass::Trigger)
+    match states.last_value_between(base, obs.t_on - lookback, obs.t_off + post) {
+        Some(state) if state.value == 1 && state.at_secs >= release_start =>
+            Classification::yes(PressClass::Piano),
+        Some(state) if state.value == 3 => Classification::yes(PressClass::Trigger),
+        _ => Classification::no(UnknownReason::NotRunning),
     }
 }
 
@@ -299,6 +296,13 @@ mod tests {
         // Release at 10.1, window 300 ms → 10.4. A stop at 10.5 is a later action.
         let t = states(&[(3, 10.01), (1, 10.5)]);
         assert_eq!(classify(&obs(10.0, 10.1), &s, &t).class, PressClass::Trigger);
+    }
+
+    #[test]
+    fn a_clip_that_stopped_before_the_release_is_not_confirmed_as_trigger() {
+        let s = settings();
+        let t = states(&[(3, 10.01), (1, 10.12)]);
+        assert_eq!(classify(&obs(10.0, 10.8), &s, &t).class, PressClass::Unknown);
     }
 
     // Test 3: another clip on the same layer took over → never Piano.

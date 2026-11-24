@@ -436,6 +436,10 @@ impl PlaybackEngine {
         self.osc_listener.as_ref().map(|l| l.status())
     }
 
+    pub fn osc_received_at(&self, event: &OscEvent) -> Option<std::time::Instant> {
+        Some(self.osc_listener.as_ref()?.received_at(event))
+    }
+
     /// Drain received OSC into the bounded log. Called from the tick loop; never
     /// blocks and never allocates unboundedly.
     pub fn pump_osc_input(&mut self, max: usize) -> usize {

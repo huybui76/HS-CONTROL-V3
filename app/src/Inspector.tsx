@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, type Cue, type CueInstance, type OscArgValue, type OscOutputInfo,
+  api, type Cue, type CueInstance, type MidiModeLearnStatus, type OscArgValue, type OscOutputInfo,
 } from './api';
 import { frameLabel as tc, parseTimeText } from './uiFormat';
 import { formatSmpte, parseSmpte } from './timecode';
@@ -74,6 +74,7 @@ function SyncedInput({
 export type InspectorMode = 'none' | 'cue' | 'instance' | 'audio' | 'multi';
 
 interface Props {
+  midiModeLearn?: MidiModeLearnStatus | null;
   mode: InspectorMode;
   cue: Cue | null;
   instance: CueInstance | null;
@@ -111,6 +112,12 @@ function modeSourceText(cue: Cue): string {
   switch (cue.mode_source) {
     case 'manual':
       return 'chọn tay';
+    case 'resolume':
+      return 'từ file .avc đã lưu';
+    case 'resolume_live':
+      return 'từ Resolume đang chạy';
+    case 'midi_learn':
+      return 'đã xác nhận qua MIDI Learn';
     case 'state':
       return 'suy ra từ /connected, N lần quan sát'
         .replace('N', String(cue.mode_observations ?? '≥2'));
@@ -124,7 +131,7 @@ function modeSourceText(cue: Cue): string {
 }
 
 export default function Inspector({
-  mode, cue, instance, audio, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp, instanceLocked, dropFrame = false,
+  mode, cue, instance, audio, midiModeLearn, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp, instanceLocked, dropFrame = false,
 }: Props) {
   const [err, setErr] = useState('');
   const [name, setName] = useState('');
@@ -518,14 +525,19 @@ export default function Inspector({
           {/* Row 2c — a recorded cue: what control it came from, how it learns, and
               where its clip length comes from. Only for performance cues, because
               an ordinary hand-made cue has none of this. */}
-          {cue.recorded_cue && (
+          {(cue.recorded_cue || /^\/composition\/layers\/\d+\/clips\/\d+\/connect$/.test(cue.osc_address)) && (
             <div className="cueinsp-row cueinsp-midi" data-testid="cue-midi-row">
               <div className="cueinsp-field cueinsp-grow-name">
                 <span className="cueinsp-lbl">Phím MIDI</span>
                 <span className="cueinsp-key" data-testid="cue-midi-key">{cue.midi_key ?? '—'}</span>
               </div>
               <button className="cueinsp-ghost" data-testid="cue-learn"
-                      onClick={() => { void api.midiLearnArm(cue.id, true).then(onChanged); }}>
+                      title="Giữ và nhả phím một lần để xác nhận mode của clip"
+                      onClick={() => {
+                        setErr('');
+                        void api.midiLearnArm(cue.id, true).then(onChanged)
+                          .catch((error) => setErr(String(error)));
+                      }}>
                 Học
               </button>
               <button className="cueinsp-ghost" data-testid="cue-unlearn"
@@ -573,7 +585,7 @@ export default function Inspector({
           {/* Row 2c2 — why the mode is what it is. A mode the app inferred is
               never presented as if the operator chose it, and a mode that came
               from behaviour can be overridden by picking one above. */}
-          {cue.recorded_cue && (
+          {(cue.recorded_cue || cue.mode_source === 'resolume' || cue.mode_source === 'resolume_live' || midiModeLearn?.cue_id === cue.id) && (
             <div className="cueinsp-row cueinsp-derived" data-testid="cue-mode-source">
               <span className="cueinsp-lbl">
                 Chế độ này từ đâu
@@ -582,6 +594,11 @@ export default function Inspector({
               <span className="cueinsp-dtext">
                 {modeSourceText(cue)}
               </span>
+              {midiModeLearn?.cue_id === cue.id && (
+                <span className="cueinsp-dtext" role="status" data-testid="cue-midi-mode-learn">
+                  {midiModeLearn.message}
+                </span>
+              )}
               {cue.bind_confidence && (
                 <span className="cueinsp-dtext muted" data-testid="cue-bind-confidence">
                   · độ tin cậy gán: {cue.bind_confidence === 'state'

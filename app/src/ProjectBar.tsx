@@ -8,10 +8,10 @@ import { api, type ProjectStatus, type RateOption, type SmpteAnchor, type SaveAs
 // Project lifecycle: New / Open / Save / Save As, plus a visible dirty marker and
 // an explicit unsaved-changes guard. The reference app blocks on a modal at quit;
 // this asks, but never silently discards.
-export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
+export default function ProjectBar({ onChanged, saveSlot, onQuit }: {
   onChanged: () => void;
   saveSlot?: HTMLElement | null;
-  onBeforeQuit: () => Promise<boolean>;
+  onQuit: () => void;
 }) {
   const [st, setSt] = useState<ProjectStatus | null>(null);
   const [msg, setMsg] = useState('');
@@ -57,9 +57,6 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
     const id = setInterval(refresh, 700);
     return () => clearInterval(id);
   }, [refresh]);
-
-  // The window-close guard for a dirty project lives in App: this component only
-  // exists while the File menu is open, so a listener here missed every close.
 
   /**
    * Ask for a project path.
@@ -161,24 +158,6 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
     catch (e) { setMsg(`save failed: ${e}`); }
   };
 
-  /**
-   * Quit, saving first.
-   *
-   * A project that has never been written asks for a place first: quitting is the
-   * one moment where "save then quit" can silently lose an entire show if there is
-   * nowhere to save it to yet.
-   */
-  const doQuit = async () => {
-    if (!api.isTauri) return;
-    try {
-      if (!(await onBeforeQuit())) return;
-      if (st?.dirty || !st?.package) {
-        if (!(await saveTo(false))) return;   // cancelled the save dialog
-      }
-      await api.saveAndQuit();
-    } catch (e) { setMsg(`quit failed: ${e}`); }
-  };
-
   /** Move the open file to the Trash, after an explicit confirmation. */
   const doDeleteFile = async () => {
     if (!api.isTauri) return;
@@ -199,30 +178,13 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
     } catch (e) { setMsg(`xoá thất bại: ${e}`); }
   };
 
-  /**
-   * ⌘S / ⌘Q.
-   *
-   * Only these two: the other File items are rare enough that a stray shortcut is
-   * more likely to surprise than to help. Both are guarded so a repeated key press
-   * (key repeat) cannot open two save dialogs.
-   */
   const busy = useRef(false);
-  const requestQuit = () => {
-    if (busy.current || saveRequest.current) return;
-    busy.current = true;
-    void doQuit().finally(() => { busy.current = false; });
-  };
-  const quit = useRef(requestQuit);
-  useEffect(() => { quit.current = requestQuit; });
   useEffect(() => {
     if (!api.isTauri) return;
     const scope = ipcListeners();
     void import('@tauri-apps/api/event').then(({ listen }) => {
       if (scope.disposed) return;
       return Promise.all([
-        scope.track(listen('document-batch-quit-requested', () => {
-          if (!scope.disposed) quit.current();
-        })),
         scope.track(listen<SaveAsProgress>('save-as-progress', ({payload}) => {
           if (!scope.disposed && saveRequest.current === payload.request_id) setCopyProgress(payload);
         })),
@@ -240,9 +202,6 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
         if (busy.current) return;
         busy.current = true;
         void doSave(false).finally(() => { busy.current = false; });
-      } else if (k === 'q') {
-        e.preventDefault();
-        requestQuit();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -295,8 +254,8 @@ export default function ProjectBar({ onChanged, saveSlot, onBeforeQuit }: {
               title={st?.package ? String(st.package) : 'chưa có file nào'}
               onClick={() => void doDeleteFile()}>Xoá file này…</button>
       <div className="msep" />
-      <button data-testid="proj-quit" title="Tự lưu rồi thoát (⌘Q)"
-              onClick={requestQuit}>Đóng ứng dụng</button>
+      <button data-testid="proj-quit" title="Đóng ứng dụng (⌘Q)"
+              onClick={onQuit}>Đóng ứng dụng</button>
       {st?.drop_frame && <span className="df" data-testid="df-on" title="drop-frame">DF</span>}
       {rateErr && <span className="perr" data-testid="rate-err">{rateErr}</span>}
       {msg && <span className="pmsg" data-testid="proj-msg">{msg}</span>}

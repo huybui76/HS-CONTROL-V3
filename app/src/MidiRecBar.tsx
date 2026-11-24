@@ -85,7 +85,7 @@ export default function MidiRecBar({
         data-testid="learn-map"
         disabled={!selectedCueId}
         title={selectedCueId
-          ? 'học địa chỉ OSC cho cue đang chọn: bấm phím rồi bấm clip trong Resolume'
+          ? 'xác nhận mode của clip: giữ và nhả phím MIDI một lần'
           : 'chọn một cue trước'}
         onClick={() => onLearn(learning === selectedCueId ? null : selectedCueId)}
       >{learning && learning === selectedCueId ? '● ĐANG HỌC' : 'MAP'}</button>

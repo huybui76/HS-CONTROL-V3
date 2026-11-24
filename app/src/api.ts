@@ -30,7 +30,7 @@ export interface Cue {
   piano?: boolean;
   /** Where the mode came from: an operator choice, Resolume's clip state, a
    *  fallback because nothing was observed, or nothing at all yet. */
-  mode_source?: 'default' | 'state' | 'manual' | 'inherit';
+  mode_source?: 'default' | 'state' | 'manual' | 'inherit' | 'resolume' | 'resolume_live' | 'midi_learn';
   /** Identical classifications accumulated so far, when a mode change is pending. */
   mode_observations?: number | null;
   /** Which class that run is, when a mode change is pending. */
@@ -253,6 +253,11 @@ export interface MidiCaptureInfo {
   kind: 'note' | 'cc' | 'pitch_bend' | 'program_change';
 }
 
+export interface MidiModeLearnStatus {
+  cue_id: string;
+  message: string;
+}
+
 export interface MidiStatus {
   active: boolean;
   recording: boolean;
@@ -266,6 +271,7 @@ export interface MidiStatus {
   clip_states_seen?: boolean;
   /** Why the last learn attempt refused to bind, when it did. */
   bind_reject?: string | null;
+  mode_learn?: MidiModeLearnStatus | null;
   /** Learn window stored in the document, in milliseconds. */
   learn_window_ms?: number;
 }
@@ -616,7 +622,7 @@ export const api = {
   /** Move the open project file to the Trash. Returns the file name. */
   deleteProjectFile: (revision: string) => call<string>('delete_project_file', { revision }),
   /** Save (if dirty) and quit the app. */
-  saveAndQuit: () => call<void>('save_and_quit'),
+  saveAndQuit: (path?: string) => call<void>('save_and_quit', { path }),
   // Convert nhạc. Every call is independent of the show: no project, mixer or
   // timeline state is touched.
   ffmpegStatus: () => call<FfmpegStatus>('ffmpeg_status'),

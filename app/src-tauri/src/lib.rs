@@ -5,6 +5,8 @@ mod autosave;
 mod buffered_audio;
 mod convert;
 mod document_images;
+mod resolume_capture;
+mod session_files;
 
 #[cfg(target_os = "macos")]
 mod audio_mac;
@@ -104,6 +106,7 @@ pub struct Inner {
     /// Where the project package lives (set by save/load/open).
     pub package: Option<std::path::PathBuf>,
     saved_hash: Option<String>,
+    session: Option<session_files::SessionFiles>,
     /// Changes when the document or its media bindings change.
     media_revision: u64,
     /// Timeline clipboard. Lives here, not in the UI, so it survives re-renders
@@ -149,7 +152,10 @@ pub struct Inner {
     /// Resolume's composition map, re-read at most every few seconds.
     pub resolume: Option<(std::time::Instant, showcore::resolume_map::CompositionMap)>,
     /// What keys Resolume already has mapped, read from its own shortcut files.
-    pub shortcuts: Option<(std::time::Instant, showcore::resolume_shortcuts::ShortcutMap)>,
+    pub shortcuts: Option<showcore::resolume_shortcuts::ShortcutMap>,
+    live_styles: resolume_capture::LiveStyles,
+    mode_learn: Option<resolume_capture::ModeLearn>,
+    mode_learn_status: Option<resolume_capture::ModeLearnStatus>,
     /// What Resolume last said each clip was doing. Written on the tick thread as
     /// inbound OSC is drained, read by the learn machine and the press classifier.
     pub clip_states: showcore::clip_state::ClipStateTable,
@@ -167,6 +173,16 @@ pub struct Inner {
 }
 
 impl Inner {
+    fn recovery_scratch(&self) -> std::path::PathBuf {
+        self.session.as_ref().map(session_files::SessionFiles::scratch)
+            .unwrap_or_else(unsaved_autosave_dir)
+    }
+
+    fn is_scratch(&self, path: &std::path::Path) -> bool {
+        path == self.recovery_scratch() || path == unsaved_autosave_dir()
+            || path == legacy_unsaved_media_dir()
+    }
+
     /// A monotonic frame for learn windows, independent of the transport.
     fn learn_frame(&self) -> u64 {
         let rate = self.project.rate.nominal().max(1) as f64;
@@ -177,6 +193,9 @@ impl Inner {
     fn reset_learn(&mut self) {
         self.learn = showcore::learn::OscLearn::new(self.project.midi.settings());
         self.learn_epoch = std::time::Instant::now();
+        self.live_styles = Default::default();
+        self.mode_learn = None;
+        self.mode_learn_status = None;
         self.capture_echoes.clear();
     }
 
@@ -188,34 +207,32 @@ impl Inner {
     /// Resolume's clip table, re-reading the `.avc` only when it could have
     /// changed. A show keeps this on a hot path (every learn and every inbound
     /// connect), so it must not stat and parse on every call.
-    fn resolume_map(&mut self, force: bool) -> showcore::resolume_map::CompositionMap {
-        let stale = match &self.resolume {
-            Some((at, _)) => force || at.elapsed() > std::time::Duration::from_secs(2),
-            None => true,
-        };
-        if stale {
-            self.resolume = Some((std::time::Instant::now(), showcore::resolume_map::load(None)));
+    fn resolume_map(&mut self, force: bool) -> &showcore::resolume_map::CompositionMap {
+        let now = std::time::Instant::now();
+        match &mut self.resolume {
+            Some((at, map)) if !force && at.elapsed() > std::time::Duration::from_secs(2) => {
+                map.refresh();
+                *at = now;
+                self.shortcuts = None;
+            }
+            Some(_) if !force => {}
+            _ => {
+                self.resolume = Some((now, showcore::resolume_map::load(None)));
+                self.shortcuts = None;
+            }
         }
-        self.resolume.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+        &self.resolume.as_ref().unwrap().1
     }
 
-    /// Resolume's MIDI assignments, re-read at most every few seconds.
-    ///
-    /// The file changes when the operator edits Resolume, which is rare but does
-    /// happen while the show app is open, so it is cached like the composition map
-    /// rather than read on every message.
-    fn shortcut_map(&mut self, force: bool) -> showcore::resolume_shortcuts::ShortcutMap {
-        let stale = match &self.shortcuts {
-            Some((at, _)) => force || at.elapsed() > std::time::Duration::from_secs(2),
-            None => true,
-        };
-        if stale {
-            self.shortcuts = Some((
-                std::time::Instant::now(),
-                showcore::resolume_shortcuts::load(None),
+    fn shortcut_map(&mut self) -> Option<&showcore::resolume_shortcuts::ShortcutMap> {
+        if self.shortcuts.is_none() {
+            let map = &self.resolume.as_ref()?.1;
+            let root = map.settings_root.as_deref()?;
+            self.shortcuts = Some(showcore::resolume_shortcuts::load_active(
+                root, map.midi_preset.as_deref(),
             ));
         }
-        self.shortcuts.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+        self.shortcuts.as_ref()
     }
 
     /// Publish a document mutation that happened outside `edit()`.
@@ -418,15 +435,14 @@ fn apply_learn_result(g: &mut Inner, result: showcore::learn::LearnResult) -> bo
         showcore::learn::LearnResult::Bound { cue_id, address, args, confidence } => {
             g.last_bind_reject = None;
             let Ok(ids) = g.project.set_cue_osc_address(&cue_id, &address) else { return false };
-            let map = g.resolume_map(false);
             let nominal = g.project.rate.nominal().max(1) as f64;
-            let clip = showcore::resolume_map::clip_for_address(&map.clips, &address);
+            let clip = showcore::resolume_map::clip_for_address(&g.resolume_map(false).clips, &address).cloned();
             for id in ids {
                 let Some(cue) = g.project.cues.get_mut(&id) else { continue };
                 cue.default_args = args.clone();
                 cue.bind_confidence = Some(confidence.as_str().to_string());
                 cue.rename_after_clip(&address);
-                if let Some(clip) = clip {
+                if let Some(clip) = &clip {
                     cue.clip_name = Some(clip.name.clone());
                     if clip.duration_secs > 0.0 {
                         cue.video_length_frames = Some((clip.duration_secs * nominal).round() as u64);
@@ -439,6 +455,7 @@ fn apply_learn_result(g: &mut Inner, result: showcore::learn::LearnResult) -> bo
             // only because the address was not yet known to belong to a key, so it
             // is a duplicate of this one, not a second binding: drop it.
             g.project.drop_auto_cue_for_address(&cue_id, &address);
+            resolume_capture::fill_saved_clip(g, &cue_id, &address);
             true
         }
         showcore::learn::LearnResult::Ambiguous { candidates, .. } => {
@@ -568,7 +585,8 @@ fn spawn_tick_thread(
                     // them for the binding map and AUTO TRIGGER.
                     // Learn windows are wall time; the transport may be stopped.
                     let now = g.now_secs();
-                    let osc_events = g.engine.pump_osc_events(64);
+                    resolume_capture::poll_learn_clip(&mut g, &sink.sock, now);
+                    let mut osc_events = g.engine.pump_osc_events(64);
                     // Record OSC reports after capturing MIDI from this same tick.
                     let mut connect_reports = Vec::new();
                     if !osc_events.is_empty() {
@@ -577,13 +595,19 @@ fn spawn_tick_thread(
                         // both read this table, and a state that arrived in this
                         // very batch is evidence for a press in the same batch.
                         for ev in &osc_events {
-                            if !g.clip_states.push_connected(ev.address.trim(), connected_value(ev), now) {
+                            touched |= resolume_capture::receive_style(&mut g, ev);
+                            let received = g.engine.osc_received_at(ev)
+                                .map(|at| at.saturating_duration_since(g.io_epoch).as_secs_f64())
+                                .unwrap_or(now);
+                            if !g.clip_states.push_connected(ev.address.trim(), connected_value(ev), received) {
                                 if clear_layer_of(ev).is_some() {
-                                    g.clip_states.push_clear(ev.address.trim(), now);
+                                    g.clip_states.push_clear(ev.address.trim(), received);
                                 }
                             }
                         }
                         g.clip_states.prune(now);
+                        // Replies to our metadata polls are status, not show commands.
+                        osc_events.retain(|ev| !g.live_styles.is_poll_reply(ev, now));
                         for ev in &osc_events {
                             // Our own traffic, coming back. Resolume echoes every
                             // command it receives, and while recording that echo
@@ -594,8 +618,11 @@ fn spawn_tick_thread(
                             if g.engine.is_own_echo(ev.address.trim()) { continue; }
                             // Learn: does this message belong to the armed cue?
                             let states = g.clip_states.clone();
+                            let received = g.engine.osc_received_at(ev)
+                                .map(|at| at.saturating_duration_since(g.io_epoch).as_secs_f64())
+                                .unwrap_or(now);
                             let result = g.learn.feed(showcore::learn::LearnInput::Osc {
-                                event: ev, at_secs: now,
+                                event: ev, at_secs: received,
                             }, &states);
                             if apply_learn_result(&mut g, result) { touched = true; }
 
@@ -631,65 +658,16 @@ fn spawn_tick_thread(
                                 // would record the same action a second time.
                                 continue;
                             }
-                            if let Some(_) = connect_arg_one(ev) {
-                                let address = ev.address.trim().to_string();
+                            if connect_arg_one(ev).is_some() {
+                                let address = ev.address.trim();
                                 let song = g.project.active_folder_id.clone();
-                                // A clip a cue in this song already answers to
-                                // belongs to that cue, whatever created it. Pressing
-                                // it in Resolume is a take of the same clip, so it
-                                // records a block on that cue's row instead of
-                                // splitting one clip across two cues.
-                                let owned = g.project.cue_for_address_in(&song, &address)
-                                    .map(|c| c.id.clone());
-                                if let Some(cue_id) = owned {
+                                let known = g.project.cue_for_address_in(&song, address).is_some();
+                                if let Some(id) = g.project.cue_for_inbound_connect(&song, address, None) {
+                                    let filled = resolume_capture::fill_saved_clip(&mut g, &id, address);
                                     if g.engine.midi_recording() {
-                                        connect_reports.push((cue_id, address, g.engine.playhead(&song)));
+                                        connect_reports.push((id, address.to_owned(), g.engine.playhead(&song)));
                                     }
-                                    continue;
-                                }
-                                // The cue's name is its position, which is the
-                                // vocabulary the operator reads in Resolume; the
-                                // .avc clip name stays available for the Inspector.
-                                let name = showcore::model::project::clip_position_label(&address);
-                                if let Some(id) = g.project.cue_for_inbound_connect(
-                                    &song, &address, name.as_deref()) {
-                                    // Fill in the clip length the first time only.
-                                    let map = g.resolume_map(false);
-                                    let nominal = g.project.rate.nominal().max(1) as f64;
-                                    let clip = showcore::resolume_map::clip_for_address(
-                                        &map.clips, ev.address.trim()).cloned();
-                                    if let (Some(cue), Some(clip)) = (g.project.cues.get_mut(&id), clip) {
-                                        if cue.clip_name.is_none() { cue.clip_name = Some(clip.name.clone()); }
-                                        if cue.video_length_frames.is_none() && clip.duration_secs > 0.0 {
-                                            cue.video_length_frames =
-                                                Some((clip.duration_secs * nominal).round() as u64);
-                                            cue.length_source = showcore::model::LengthSource::Resolume;
-                                        }
-                                    }
-                                    // The first click that creates the cue is also a
-                                    // take: without this the operator had to press the
-                                    // clip a second time before anything appeared on the
-                                    // timeline, which read as "recording does not work".
-                                    // Resolume already knows which key drives this
-                                    // clip; the operator mapped it there long before
-                                    // opening this app. Reading its shortcut file means
-                                    // the cue shows the key without anyone pressing it.
-                                    let shortcut_key = g.shortcut_map(false)
-                                        .unique_key_for(&address).cloned();
-                                    if let Some(key) = shortcut_key {
-                                        let compatible = g.project.midi_osc_address(&key)
-                                            .is_none_or(|bound| bound == address);
-                                        if compatible {
-                                            if let Some(cue) = g.project.cues.get_mut(&id) {
-                                                cue.midi_key = Some(key);
-                                            }
-                                            let _ = g.project.set_cue_osc_address(&id, &address);
-                                        }
-                                    }
-                                    if g.engine.midi_recording() {
-                                        connect_reports.push((id, address, g.engine.playhead(&song)));
-                                    }
-                                    touched = true;
+                                    touched |= !known || filled;
                                 }
                             }
                         }
@@ -715,22 +693,21 @@ fn spawn_tick_thread(
                         let evs = g.engine.pump_midi_input(256);
                         let mut touched = false;
                         for ev in &evs {
-                            // The MIDI listener and the OSC listener each count from
-                            // their own start, so both are normalised through the one
-                            // origin the clip states are stamped with.
-                            let at_secs = now;
-                            // A press arms learn for a cue that has no address, so
-                            // the operator never has to aim first: press the key,
-                            // click the clip. A cue that is already mapped is left
-                            // alone, which is what stops a re-press from remapping.
+                            let received = g.engine.midi_received_at(ev);
+                            let at_secs = received.map(|at| at.saturating_duration_since(g.io_epoch).as_secs_f64())
+                                .unwrap_or(now);
                             let key = ev.key();
+                            if resolume_capture::feed_mode_learn(&mut g, &key, ev.on, at_secs) {
+                                continue;
+                            }
+                            // An unbound recorded cue still learns its OSC address.
                             // Recording runs before the arm, because on the very
                             // first press of a key the cue does not exist yet: the
                             // recorder is what creates it, and arming first found
                             // nothing to arm and quietly learned nothing.
                             let mut created: Vec<String> = Vec::new();
                             if g.engine.midi_recording() {
-                                let press_frame = midi_capture_frame(&g.engine, &song, g.engine.midi_received_at(ev));
+                                let press_frame = midi_capture_frame(&g.engine, &song, received);
                                 for gs in g.engine.record_midi_event(ev, press_frame) {
                                     if let Ok(id) = showcore::midi_record::apply(&mut g.project, &song, &gs) {
                                         touched = true;
@@ -748,7 +725,7 @@ fn spawn_tick_thread(
                                     }
                                 }
                             }
-                            if ev.on {
+                            if ev.on && g.mode_learn.is_none() {
                                 let unbound = g.project.cue_needing_learn(&song, &key)
                                     .map(|c| c.id.clone());
                                 if let Some(id) = unbound {
@@ -817,16 +794,15 @@ fn spawn_tick_thread(
                         if touched { g.touch_performance(); }
                     }
 
-                    let mut captured_connect = false;
                     for (cue_id, address, frame) in connect_reports {
-                        let captured = g.capture_echoes.take(&address, now);
-                        if let Ok(id) = showcore::midi_record::record_connect_report(
-                            &mut g.project, &cue_id, frame, captured.as_deref(),
-                        ) {
-                            captured_connect |= captured.as_deref() != Some(id.as_str());
+                        if g.mode_learn.as_ref().is_some_and(|learn| learn.is_test_clip(&address)) {
+                            continue;
                         }
+                        resolume_capture::queue_connect(&mut g, &sink.sock, cue_id, address, frame, now);
                     }
-                    if captured_connect { g.touch_performance(); }
+                    if resolume_capture::flush_connects(&mut g, now, false) {
+                        g.touch_performance();
+                    }
 
                     // Close a learn window that has run out, even when no further
                     // OSC arrives: the decision may already be made from evidence
@@ -835,7 +811,10 @@ fn spawn_tick_thread(
                     {
                         let states = g.clip_states.clone();
                         let result = g.learn.tick(now, &states);
-                        if apply_learn_result(&mut g, result) { g.touch_performance(); }
+                        let changed = apply_learn_result(&mut g, result);
+                        if resolume_capture::settle_mode_learn(&mut g, now) || changed {
+                            g.touch_performance();
+                        }
                     }
 
                     // Settle presses whose post-release window has closed. The
@@ -859,16 +838,20 @@ fn spawn_tick_thread(
                             let outcome = showcore::midi_record::apply_observation(
                                 &mut g.project, &settled_press.cue_id, class,
                                 settings.consistent_observations);
-                            if outcome == showcore::midi_record::ModeOutcome::Changed {
-                                if let Some(cue) = g.project.cues.get(&settled_press.cue_id) {
-                                    let mode = cue.default_mode;
+                            if let Some(cue) = g.project.cues.get(&settled_press.cue_id) {
+                                let mode = cue.default_mode;
+                                let live_correction = cue.mode_source == showcore::model::cue::ModeSource::ResolumeLive
+                                    && settled_press.block_ids.iter().any(|id| {
+                                        g.project.instances.get(id).is_some_and(|block| block.mode != mode)
+                                    });
+                                if outcome == showcore::midi_record::ModeOutcome::Changed || live_correction {
                                     let hold = (settled_press.obs.t_off - settled_press.obs.t_on)
                                         * nominal as f64;
                                     showcore::midi_record::resize_press_blocks(
                                         &mut g.project, &settled_press.block_ids, mode,
                                         Some(hold.round() as u64), nominal);
+                                    touched = true;
                                 }
-                                touched = true;
                             }
                             if before != g.project.cues.get(&settled_press.cue_id).map(|c| c.default_mode) {
                                 touched = true;
@@ -919,16 +902,16 @@ fn spawn_tick_thread(
                 if ltc_lost {
                     let _ = app.emit_to("main", "ltc-lost", "LTC lost");
                 }
-                // Periodic autosave: every 5 s of wall time, only when there is
+                // Periodic autosave: every 30 s of wall time, only when there is
                 // something to save and the project has unsaved edits. Writing the
                 // autosave mirror never touches the user's document.
                 {
                     let now = std::time::Instant::now();
-                    if now.duration_since(last_autosave).as_secs_f64() >= 5.0 {
+                    if now.duration_since(last_autosave) >= std::time::Duration::from_secs(30) {
                         last_autosave = now;
                         if autosave.reserve_periodic()
                             && !with_autosave_snapshot(&inner, |g| g.dirty.then(|| {
-                                let package = g.package.clone().unwrap_or_else(unsaved_autosave_dir);
+                                let package = g.package.clone().unwrap_or_else(|| g.recovery_scratch());
                                 autosave.snapshot(package, &g.project, g.saved_hash.as_deref())
                             }), |snapshot| autosave.enqueue_periodic(snapshot))
                         {
@@ -1945,7 +1928,12 @@ fn add_folder(st: State<AppState>) -> Result<String, String> {
 fn select_folder(st: State<AppState>, id: String) {
     let mut g = st.lock();
     if g.project.folders.iter().any(|f| f.id == id) {
-        if g.project.active_folder_id != id { g.finish_midi_faders(); }
+        if g.project.active_folder_id != id {
+            g.finish_midi_faders();
+            g.mode_learn = None;
+            g.mode_learn_status = None;
+            g.learn.disarm();
+        }
         g.engine.select_song(&id);
         g.project.active_folder_id = id;
         g.revision = g.revision.wrapping_add(1);
@@ -2324,7 +2312,7 @@ fn save_project_at(
             .is_some_and(|(a, b)| a == b)
     });
     showcore::persist::save_snapshot_with_progress(source.as_deref(), &path, &project, progress).map_err(|e| e.to_string())?;
-    let (snapshot, scratch) = {
+    let (snapshot, scratch, session) = {
         let mut g = st.lock();
         if same_package && g.package == source {
             g.saved_hash = Some(saved_hash.clone());
@@ -2333,9 +2321,9 @@ fn save_project_at(
             return Err("Đã lưu bản chụp ra đĩa. Project hiện tại đã thay đổi và chưa chuyển sang bản lưu.".into());
         }
         let scratch = if source.is_none() {
-            Some(autosave.discard(unsaved_autosave_dir()))
+            Some(autosave.discard(g.recovery_scratch()))
         } else {
-            source.filter(|old| *old != path && is_scratch_package(old))
+            source.filter(|old| *old != path && g.is_scratch(old))
                 .map(|old| autosave.discard(old))
         };
         g.project.name = project.name;
@@ -2346,10 +2334,19 @@ fn save_project_at(
         g.package = Some(path.clone());
         g.saved_hash = Some(saved_hash);
         g.revision = g.revision.wrapping_add(1);
-        (autosave.snapshot(path, &g.project, g.saved_hash.as_deref()), scratch)
+        (autosave.snapshot(path.clone(), &g.project, g.saved_hash.as_deref()), scratch, g.session.clone())
     };
     let _ = autosave.write_and_wait(snapshot);
     if let Some(scratch) = scratch { let _ = autosave.write_and_wait(scratch); }
+    remember_saved_project(session.as_ref(), &path)
+}
+
+fn remember_saved_project(session: Option<&session_files::SessionFiles>, path: &std::path::Path)
+    -> Result<(), String>
+{
+    if let Some(session) = session {
+        session.remember(path).map_err(|e| format!("Không ghi được thông tin mở lại project: {e}"))?;
+    }
     Ok(())
 }
 
@@ -2998,6 +2995,7 @@ fn redo(st: State<AppState>) -> bool {
 
 #[tauri::command]
 fn quit_now(app: tauri::AppHandle) -> Result<(), String> {
+    if app.state::<SaveAsState>().busy() { return Err("Đang lưu project.".into()); }
     if block_document_quit(&app) { return Err("Đang xuất tài liệu.".into()); }
     if let Some(st) = app.try_state::<AppState>() {
         st.lock().dirty = false;
@@ -3010,7 +3008,7 @@ fn quit_now(app: tauri::AppHandle) -> Result<(), String> {
 fn project_status(st: State<AppState>) -> serde_json::Value {
     let g = st.lock();
     serde_json::json!({
-        "package": g.package.as_ref().filter(|p| !is_scratch_package(p)).map(|p| p.display().to_string()),
+        "package": g.package.as_ref().filter(|p| !g.is_scratch(p)).map(|p| p.display().to_string()),
         "dirty": g.dirty,
         "revision": g.revision.to_string(),
         "name": g.project.name,
@@ -3067,7 +3065,7 @@ fn replace_with_new_project(g: &mut Inner, name: String, confirmed: Option<&str>
 fn autosave_now(st: State<AppState>, autosave: State<autosave::AutosaveWorker>) -> Result<Option<String>, String> {
     let snapshot = {
         let g = st.lock();
-        let pkg = g.package.clone().unwrap_or_else(unsaved_autosave_dir);
+        let pkg = g.package.clone().unwrap_or_else(|| g.recovery_scratch());
         autosave.snapshot(pkg, &g.project, g.saved_hash.as_deref())
     };
     autosave.write_and_wait(snapshot).map(|path| path.map(|path| path.display().to_string()))
@@ -3080,27 +3078,45 @@ fn recovery_package(package: Option<std::path::PathBuf>, scratch: &std::path::Pa
     showcore::persist::autosave_is_newer(&path).then_some(path)
 }
 
-fn available_recovery(package: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
-    match package {
-        Some(path) => recovery_package(Some(path), &unsaved_autosave_dir()),
-        None => recovery_package(None, &unsaved_autosave_dir())
-            .or_else(|| recovery_package(None, &legacy_unsaved_media_dir())),
+fn recovery_destination(
+    package: Option<std::path::PathBuf>, scratch: std::path::PathBuf,
+    dirty: bool, session: Option<&session_files::SessionFiles>,
+) -> Option<std::path::PathBuf> {
+    if let Some(path) = recovery_package(package.clone(), &scratch) {
+        return Some(path);
     }
+    if dirty { return None; }
+    // A newer untitled draft can follow a named project. Keep older scratch
+    // work out of this launch after the operator explicitly opens another file.
+    let after = package.as_ref().and_then(|_| session?.remembered_at());
+    [scratch, unsaved_autosave_dir(), legacy_unsaved_media_dir()].into_iter()
+        .filter_map(|path| {
+            let modified = path.join("autosave/session.json").metadata().ok()?.modified().ok()?;
+            if after.is_some_and(|after| modified < after) { return None; }
+            recovery_package(None, &path).map(|path| (modified, path))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)
 }
 
 #[tauri::command]
 fn recovery_available(st: State<AppState>) -> bool {
-    let package = st.lock().package.clone();
-    available_recovery(package).is_some()
+    // Recovery may inspect media paths and an autosave on a removable drive.
+    let (package, scratch, dirty, session) = {
+        let g = st.lock();
+        (g.package.clone(), g.recovery_scratch(), g.dirty, g.session.clone())
+    };
+    recovery_destination(package, scratch, dirty, session.as_ref()).is_some()
 }
 
 #[tauri::command]
 fn recover_from_autosave(st: State<AppState>) -> Result<(), String> {
-    let (package, revision) = {
+    let (package, scratch, dirty, session, revision) = {
         let g = st.lock();
-        (g.package.clone(), g.revision.to_string())
+        (g.package.clone(), g.recovery_scratch(), g.dirty, g.session.clone(), g.revision.to_string())
     };
-    let pkg = available_recovery(package).ok_or("Không tìm thấy bản khôi phục mới hơn")?;
+    let pkg = recovery_destination(package, scratch, dirty, session.as_ref())
+        .ok_or("Không tìm thấy bản khôi phục mới hơn")?;
     let l = showcore::persist::recover_autosave(&pkg).map_err(|e| e.to_string())?;
     let mut g = st.lock();
     require_project_revision(&g, Some(&revision))?;
@@ -3108,6 +3124,7 @@ fn recover_from_autosave(st: State<AppState>) -> Result<(), String> {
     g.engine.clear_playheads();
     g.clear_audio_context();
     g.project = l.project;
+    if g.package.as_ref() != Some(&pkg) { g.saved_hash = None; }
     g.package = Some(pkg);
     g.history.clear();
     g.media_revision = g.media_revision.wrapping_add(1);
@@ -3125,10 +3142,6 @@ fn unsaved_autosave_dir() -> std::path::PathBuf {
 
 fn legacy_unsaved_media_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("showcontrol-untitled.showproj")
-}
-
-fn is_scratch_package(path: &std::path::Path) -> bool {
-    path == unsaved_autosave_dir() || path == legacy_unsaved_media_dir()
 }
 
 /// Delete the project file from disk by moving it to the Trash.
@@ -3170,12 +3183,6 @@ fn get_master_db(st: State<AppState>) -> f32 {
     handle.master_db_now()
 }
 
-/// Save (when needed) and quit.
-///
-/// The File menu's "Đóng ứng dụng" passes `true` only after the UI has made sure a
-/// path exists; `save` is a no-op for a clean project, so quitting after a save
-/// never rewrites an unchanged file.
-#[tauri::command]
 /// Name a project after the file it lives in.
 ///
 /// The document title is the file name: creating "A1" and then seeing "Untitled" in
@@ -3189,39 +3196,79 @@ fn project_name_for(path: &std::path::Path) -> String {
 }
 
 #[tauri::command]
-fn save_and_quit(
-    app: tauri::AppHandle, st: State<AppState>, autosave: State<autosave::AutosaveWorker>,
-) -> Result<(), String> {
+async fn save_and_quit(app: tauri::AppHandle, path: Option<String>) -> Result<(), String> {
+    if app.state::<SaveAsState>().busy() { return Err("Đang lưu project.".into()); }
     if block_document_quit(&app) { return Err("Đang xuất tài liệu.".into()); }
-    let path = {
-        let g = st.lock();
-        if g.dirty {
-            Some(g.package.clone().filter(|p| !is_scratch_package(p)).ok_or("no package")?)
-        } else { None }
-    };
-    if let Some(path) = path { save_project_at(&st, path, &autosave, |_| Ok(()))?; }
-    app.exit(0);
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let autosave = app.state::<autosave::AutosaveWorker>();
+        let (path, dirty, session) = {
+            let mut g = st.lock();
+            let destination = path.map(std::path::PathBuf::from)
+                .or_else(|| g.package.clone().filter(|path| !g.is_scratch(path)));
+            if g.dirty && destination.is_none() { return Err("Hãy chọn nơi lưu project.".into()); }
+            finish_recording_for_quit(&mut g)?;
+            if g.dirty && destination.is_none() { return Err("Hãy chọn nơi lưu project.".into()); }
+            (destination, g.dirty, g.session.clone())
+        };
+        if let Some(path) = path {
+            if dirty {
+                save_project_at(&st, path, &autosave, |_| Ok(()))?;
+            } else {
+                remember_saved_project(session.as_ref(), &path)?;
+            }
+        }
+        app.exit(0);
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn finish_recording_for_quit(g: &mut Inner) -> Result<(), String> {
+    let mut touched = resolume_capture::flush_connects(g, 0.0, true);
+    let mut error = None;
+    if g.engine.midi_recording() {
+        let song = g.project.active_folder_id.clone();
+        let frame = g.engine.playhead(&song);
+        let gestures = g.engine.flush_midi_recording(frame);
+        g.engine.set_midi_recording(false);
+        g.open_presses.clear();
+        for gesture in gestures {
+            match showcore::midi_record::apply(&mut g.project, &song, &gesture) {
+                Ok(block) => touched |= block.is_some(),
+                Err(e) => { error.get_or_insert_with(|| e.to_string()); }
+            }
+        }
+    }
+    if touched { g.touch_performance(); }
+    error.map_or(Ok(()), Err)
 }
 
 #[tauri::command]
 fn load_project(st: State<AppState>, path: String, revision: String) -> Result<Vec<showcore::anchor_audit::AnchorRow>, String> {
+    let _save = st.save_operation.lock().map_err(|e| e.to_string())?;
     require_project_revision(&st.lock(), Some(&revision))?;
     let l = showcore::load_package(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
     let anchors = showcore::anchor_audit::list(&l.project);
     let saved_hash = showcore::persist::project_content_hash(&l.project).map_err(|e| e.to_string())?;
     let mut g = st.lock();
     require_project_revision(&g, Some(&revision))?;
+    let path = std::path::PathBuf::from(path);
+    remember_saved_project(g.session.as_ref(), &path)?;
+    install_saved_project(&mut g, l.project, path, saved_hash);
+    Ok(anchors)
+}
+
+fn install_saved_project(g: &mut Inner, project: Project, path: std::path::PathBuf, saved_hash: String) {
     g.engine.stop_playing();
     g.engine.clear_playheads();
     g.clear_audio_context();
-    g.project = l.project;
+    g.project = project;
     g.saved_hash = Some(saved_hash);
     // The opened file becomes the document. Without this the app still believed it
     // had no file, so "Lưu" fell through to the "choose a name" branch and asked to
     // save as a new project instead of writing back to the file just opened.
-    g.package = Some(std::path::PathBuf::from(&path));
-    g.project.name = project_name_for(std::path::Path::new(&path));
+    g.project.name = project_name_for(&path);
+    g.package = Some(path);
     // The UI must discard waveforms from the previous document.
     g.media_revision = g.media_revision.wrapping_add(1);
     g.history.clear();
@@ -3231,7 +3278,6 @@ fn load_project(st: State<AppState>, path: String, revision: String) -> Result<V
     g.reset_learn();
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
-    Ok(anchors)
 }
 
 #[derive(serde::Serialize)]
@@ -3338,11 +3384,12 @@ fn import_media_with(
     state: &Mutex<Inner>, path: String,
     prepare: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<showcore::media::Imported, String>,
 ) -> Result<MediaDto, String> {
-    let (original, revision) = {
+    let (original, pkg, revision) = {
         let g = state.lock().map_err(|error| error.to_string())?;
-        (g.package.clone(), g.revision)
+        let original = g.package.clone();
+        let pkg = original.clone().unwrap_or_else(|| g.recovery_scratch());
+        (original, pkg, g.revision)
     };
-    let pkg = original.clone().unwrap_or_else(unsaved_autosave_dir);
     let src = std::path::PathBuf::from(&path);
     let (staging, imported) = prepare_media(&pkg, &src, prepare)?;
     let m = imported.media;
@@ -4132,6 +4179,9 @@ fn midi_disarm(st: State<AppState>) -> Result<(), String> {
     let frame = g.engine.playhead(&song);
     let gestures = g.engine.flush_midi_recording(frame);
     g.engine.stop_midi_listener();
+    g.mode_learn = None;
+    g.mode_learn_status = None;
+    g.learn.disarm();
     let mut touched = false;
     for gs in gestures {
         if showcore::midi_record::apply(&mut g.project, &song, &gs).is_ok() {
@@ -4207,46 +4257,62 @@ fn resolume_apply_clip(st: State<AppState>, cue_id: String) -> Result<(), String
 #[tauri::command]
 fn midi_learn_arm(st: State<AppState>, cue_id: String, on: bool, osc_only: Option<bool>) -> Result<(), String> {
     let mut g = st.lock();
-    if !on {
-        g.learn.disarm();
-        return Ok(());
-    }
+    g.mode_learn = None;
+    g.mode_learn_status = None;
+    g.learn.disarm();
+    if !on { return Ok(()); }
     let cue = g.project.cues.get(&cue_id).ok_or_else(|| format!("no cue {cue_id}"))?;
-    let key = cue.midi_key.clone();
-    // "Bấm = bản OSC": arm without a key so a press cannot open (and then close)
-    // a window the operator never asked for; the next connect is the whole arm.
-    let (key, kind) = if osc_only.unwrap_or(false) {
+    let address = cue.osc_address.trim().to_string();
+    let osc_only = osc_only.unwrap_or(false);
+    let known_clip = resolume_capture::clip_base(&address).is_some();
+    if !osc_only && known_clip {
+        g.resolume_map(true);
+        if resolume_capture::fill_saved_clip(&mut g, &cue_id, &address) {
+            g.touch_performance();
+        }
+    }
+    let key = g.project.cues[&cue_id].midi_key.clone();
+    let note = key.as_ref().is_some_and(|key| key.kind == showcore::model::MidiControlKind::Note);
+    g.last_bind_reject = None;
+
+    // An existing clip can validate one key against its recorded address.
+    // If the note already exists and its address is learned in the same gesture,
+    // keep listening for the release beyond the address collection window.
+    if !osc_only && ((known_clip && (note || key.is_none())) || (address.is_empty() && note)) {
+        if !g.engine.midi_listener_active() {
+            return Err("hãy bật MIDI Input trước khi xác nhận mode".into());
+        }
+        resolume_capture::start_mode_learn(&mut g, &cue_id, address, key.clone());
+        if known_clip { return Ok(()); }
+    }
+
+    let (key, kind) = if osc_only {
         (None, showcore::learn::LearnKind::OscOnly)
     } else {
-        let kind = match key.as_ref().map(|k| k.kind) {
-            Some(showcore::model::MidiControlKind::ControlChange)
-            | Some(showcore::model::MidiControlKind::PitchBend) => showcore::learn::LearnKind::Cc,
+        let kind = match key.as_ref() {
+            Some(key) if keys_is_continuous(key) => showcore::learn::LearnKind::Cc,
             Some(_) => showcore::learn::LearnKind::Note,
             None => showcore::learn::LearnKind::OscOnly,
         };
         (key, kind)
     };
-    // A fresh arm must not inherit a refusal from the previous attempt: the
-    // operator is about to try again, and a stale message would accuse them of a
-    // mistake they have already responded to.
-    g.last_bind_reject = None;
     g.learn.arm(&cue_id, key, kind);
     Ok(())
 }
-
 
 /// The cue currently learning, if any.
 #[tauri::command]
 fn midi_learn_status(st: State<AppState>) -> Option<String> {
     let mut g = st.lock();
-    // Polling is the only place many sessions ever advance the clock: without
-    // this, an arm that timed out still reported as "learning" until the next
-    // note arrived, and the bar kept a green button that was open to nobody.
     let now = g.now_secs();
     let states = g.clip_states.clone();
     let result = g.learn.tick(now, &states);
-    if apply_learn_result(&mut g, result) { g.touch_performance(); }
-    g.learn.armed_cue().map(|s| s.to_string())
+    let changed = apply_learn_result(&mut g, result);
+    if resolume_capture::settle_mode_learn(&mut g, now) || changed {
+        g.touch_performance();
+    }
+    g.mode_learn.as_ref().map(|learn| learn.cue_id.clone())
+        .or_else(|| g.learn.armed_cue().map(str::to_string))
 }
 
 /// Set how long a learn window stays open, in milliseconds (80–600).
@@ -4267,6 +4333,7 @@ fn set_learn_window_ms(st: State<AppState>, ms: u64) -> Result<(), String> {
 fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
     let mut g = st.lock();
     if on {
+        g.resolume_map(true);
         // Recording does not require a MIDI port: taking a show also means
         // clicking clips in Resolume, and those arrive as OSC. Refusing to arm
         // without a controller blocked exactly the operator who runs the show
@@ -4291,7 +4358,7 @@ fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
     g.capture_echoes.clear();
     // Closing notes are part of the take: applied outside `edit()` like every other
     // recording, so undo can neither delete nor resurrect them.
-    let mut touched = false;
+    let mut touched = resolume_capture::flush_connects(&mut g, 0.0, true);
     for gs in gestures {
         if showcore::midi_record::apply(&mut g.project, &song, &gs).is_ok() {
             touched = true;
@@ -4321,6 +4388,7 @@ fn midi_status(st: State<AppState>) -> serde_json::Value {
         // a cue silently keep its old mode.
         "clip_states_seen": g.clip_states.has_any_state(),
         "bind_reject": g.last_bind_reject.clone(),
+        "mode_learn": g.mode_learn_status,
     })
 }
 
@@ -4442,7 +4510,7 @@ fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool
 
 
 fn initial_inner(project: Project, engine: PlaybackEngine) -> Inner {
-    Inner { engine, project, next_id: 0, package: None, saved_hash: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default() }
+    Inner { engine, project, next_id: 0, package: None, saved_hash: None, session: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, live_styles: Default::default(), mode_learn: None, mode_learn_status: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default() }
 }
 
 pub fn run() {
@@ -4520,6 +4588,28 @@ pub fn run() {
             let autosave = autosave::AutosaveWorker::start()?;
             app.manage(autosave.clone());
             let state = app.state::<AppState>();
+            if let Ok(directory) = app.path().app_data_dir() {
+                let session = session_files::SessionFiles::new(directory);
+                let reopened = session.reopen().and_then(|candidate| {
+                    candidate.map(|(path, project)| {
+                        let hash = showcore::persist::project_content_hash(&project)
+                            .map_err(|e| e.to_string())?;
+                        Ok((path, project, hash))
+                    }).transpose()
+                });
+                let mut g = state.lock();
+                g.session = Some(session);
+                match reopened {
+                    Ok(Some((path, project, hash))) => {
+                        for out in project.osc_outputs.iter().filter(|out| out.enabled) {
+                            g.engine.enable_osc_destination(&out.host, out.port);
+                        }
+                        install_saved_project(&mut g, project, path, hash);
+                    }
+                    Err(e) => eprintln!("Mở lại project gần nhất: {e}"),
+                    Ok(None) => {}
+                }
+            }
             match app.path().app_config_dir().map_err(|error| error.to_string())
                 .and_then(|dir| buffered_audio::enabled(&dir))
             {
@@ -4545,6 +4635,7 @@ pub fn run() {
                     let dirty = { st.lock().dirty };
                     if dirty {
                         api.prevent_exit();
+                        let _ = app.emit_to("main", "close-requested-dirty", ());
                     }
                 }
                 // The app is really going away: an orphaned ffmpeg would keep

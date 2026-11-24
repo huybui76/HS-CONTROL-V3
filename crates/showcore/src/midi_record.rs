@@ -60,8 +60,10 @@ pub fn apply_observation(
     consistent: u32,
 ) -> ModeOutcome {
     let Some(cue) = project.cues.get_mut(cue_id) else { return ModeOutcome::Inherited };
-    if cue.mode_source == ModeSource::Manual {
-        return ModeOutcome::Manual;
+    match cue.mode_source {
+        ModeSource::Manual => return ModeOutcome::Manual,
+        ModeSource::Resolume | ModeSource::ResolumeLive | ModeSource::MidiLearn => return ModeOutcome::Inherited,
+        _ => {}
     }
     let Some(want) = class else {
         // No evidence: keep the mode, and say so. The streak survives, because an
@@ -107,22 +109,33 @@ pub fn resize_press_blocks(
     default_frames: u64,
 ) {
     for id in block_ids {
-        let Some(inst) = project.instances.get_mut(id) else { continue };
+        let Some(original) = project.instances.get(id) else { continue };
+        let converted_trigger_frames = if mode == CueMode::Trigger && original.mode != CueMode::Trigger {
+            project.instances.values()
+                .filter(|other| other.cue_id == original.cue_id && other.start_frame > original.start_frame)
+                .map(|other| other.start_frame - original.start_frame)
+                .min()
+                .unwrap_or(default_frames)
+                .min(default_frames)
+        } else {
+            original.duration_frames.min(default_frames)
+        };
+        let inst = project.instances.get_mut(id).unwrap();
         match mode {
             CueMode::Hold => {
                 let target = hold_frames.unwrap_or(inst.duration_frames)
                     .max(crate::record::MIN_CAPTURE_FRAMES);
-                if inst.duration_frames != target {
+                if inst.duration_frames != target || inst.mode != CueMode::Hold {
                     inst.duration_frames = target;
                     inst.mode = CueMode::Hold;
                     project.revision += 1;
                 }
             }
-            // A Trigger block is the fixed default length. Shorten only; stretching
-            // would run into the next block on the row.
+            // A newly converted Trigger uses the default length up to the next take.
             CueMode::Trigger => {
-                if inst.duration_frames > default_frames {
-                    inst.duration_frames = default_frames.max(crate::record::MIN_CAPTURE_FRAMES);
+                let target = converted_trigger_frames.max(crate::record::MIN_CAPTURE_FRAMES);
+                if inst.duration_frames != target || inst.mode != CueMode::Trigger {
+                    inst.duration_frames = target;
                     inst.mode = CueMode::Trigger;
                     project.revision += 1;
                 }
