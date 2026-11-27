@@ -17,6 +17,13 @@ export { SONG_COLORS };
 
 function cueColor(i: number): string { return CUE_COLORS[i % CUE_COLORS.length]; }
 
+function measureSortRows(list: HTMLElement, selector: string) {
+  return [...list.querySelectorAll<HTMLElement>(selector)].map((row) => {
+    const b = row.getBoundingClientRect();
+    return { id: row.dataset.sortId ?? '', mid: (b.top + b.bottom) / 2, top: b.top, bottom: b.bottom };
+  });
+}
+
 /** Format a frame count as HH:MM:SS.FF for the song OFFSET box. */
 function offsetTC(frames: number, fps: number): string {
   const n = Math.max(1, Math.round(fps));
@@ -86,14 +93,12 @@ export default function LeftColumn({
   /**
    * Drag-to-reorder state for the Bài list and for each cue list.
    *
-   * Row geometry is snapshotted when the handle is pressed: mid-points do not move
-   * during the gesture, so the insertion line follows the pointer without the
-   * layout fighting back. Only the handle starts a sort — the row body keeps its
-   * click/select/drag-to-timeline behaviour.
+   * Cue row geometry is snapshotted. Song cards are remeasured during sorting
+   * because playback badges can change their height mid-gesture.
    */
   const sortRef = useRef<null | {
     kind: 'cue' | 'folder'; id: string; folder?: string; from: number;
-    rows: { id: string; mid: number; top: number; bottom: number }[];
+    rows: ReturnType<typeof measureSortRows>; list: HTMLElement; selector: string;
     left: number; width: number; startY: number; moved: boolean; at: number | null;
   }>(null);
   const [dropLine, setDropLine] = useState<{ top: number; left: number; width: number } | null>(null);
@@ -149,14 +154,11 @@ export default function LeftColumn({
     e: ReactPointerEvent<HTMLElement>,
   ) => {
     if (!list) return;
-    const rows = [...list.querySelectorAll<HTMLElement>(selector)].map((row) => {
-      const b = row.getBoundingClientRect();
-      return { id: row.dataset.sortId ?? '', mid: b.top + b.height / 2, top: b.top, bottom: b.bottom };
-    });
+    const rows = measureSortRows(list, selector);
     if (rows.length < 2) return;
     const lb = list.getBoundingClientRect();
     sortRef.current = {
-      kind, id, folder, from, rows, left: lb.left, width: lb.width,
+      kind, id, folder, from, rows, list, selector, left: lb.left, width: lb.width,
       startY: e.clientY, moved: false, at: null,
     };
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -169,7 +171,8 @@ export default function LeftColumn({
     s.moved = true;
     // The dragged row is not a drop target for itself, so the index is measured
     // against the list without it — which is exactly the index `move_*_to` wants.
-    const others = s.rows.filter((r) => r.id !== s.id);
+    const rows = s.kind === 'folder' ? measureSortRows(s.list, s.selector) : s.rows;
+    const others = rows.filter((r) => r.id !== s.id);
     let at = others.length;
     for (let i = 0; i < others.length; i++) {
       if (clientY < others[i].mid) { at = i; break; }
@@ -181,8 +184,9 @@ export default function LeftColumn({
     setDropLine({ top, left: s.left, width: s.width });
   };
 
-  const endSort = () => {
+  const endSort = (e: ReactPointerEvent<HTMLElement>) => {
     const s = sortRef.current;
+    if (s?.kind === 'folder' && s.moved && e.type === 'pointerup') moveSort(e.clientY);
     sortRef.current = null;
     setDropLine(null);
     if (!s || !s.moved || s.at == null || s.at === s.from) return;
@@ -191,6 +195,7 @@ export default function LeftColumn({
   };
 
   const folders = snap.folders.length ? snap.folders : [];
+  const allCollapsed = folders.length > 0 && folders.every((f) => collapsed.has(f.id));
 
   return (
     <aside className="side-l lc">
@@ -218,6 +223,18 @@ export default function LeftColumn({
             <button onClick={onOpenCueLists} data-testid="lc-cue-lists"
                     className={cueListsOpen ? 'on' : ''}
                     title="danh sách cue dùng lại được">📚</button>
+            <div className="lc-cue-tools">
+              <button type="button" data-testid="lc-toggle-cues" disabled={!folders.length || !!globalMatches}
+                      title={globalMatches ? 'Xoá tìm kiếm để thu gọn hoặc mở Cue' :
+                        allCollapsed ? 'Mở danh sách Cue của tất cả bài' : 'Thu gọn danh sách Cue của tất cả bài'}
+                      onKeyDown={(e) => { if (e.code === 'Space') e.stopPropagation(); }}
+                      onClick={() => setCollapsed(new Set(allCollapsed ? [] : folders.map((f) => f.id)))}>
+                <svg aria-hidden="true" className={allCollapsed ? 'expand' : ''} width="12" height="12" viewBox="0 0 16 16"
+                     fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="m4 10 4-4 4 4M4 13h8" />
+                </svg>{allCollapsed ? 'Mở tất cả Cue' : 'Thu gọn Cue'}
+              </button>
+            </div>
           </div>
 
           {searchOpen && (
@@ -266,14 +283,14 @@ export default function LeftColumn({
               const ids = f.children ?? [];
               const cues = ids.map((id) => byId.get(id)).filter((c): c is Cue => !!c && match(c));
               const isSel = f.id === active;
-              const isPlaying = f.id === playing;
+              const isPlaying = f.id === playing && snap.state === 'playing';
+              const isPaused = f.id === playing && snap.state === 'paused';
               const count = cues.reduce((n, c) => n + (useCount.get(c.id) ?? 0), 0);
               return (
                 <section key={f.id}
-                         className={`lc-folder ${isSel ? 'sel' : ''} ${isPlaying ? 'playing' : ''} ${dropSong === f.id ? 'drop' : ''}`}
+                         className={`lc-folder ${isSel ? 'sel' : ''} ${isPlaying ? 'playing' : isPaused ? 'paused' : ''} ${dropSong === f.id ? 'drop' : ''}`}
                          data-testid={`folder-${f.id}`}
                          data-sort-id={f.id}
-                         style={f.color ? { background: `${f.color}1f`, borderColor: f.color } : undefined}
                          onClick={() => onSelectSong(f.id)}
                          onContextMenu={(e) => {
                            e.preventDefault();
@@ -293,7 +310,8 @@ export default function LeftColumn({
                              onCopyCueToSong(cueId, f.id);
                            }
                          }}>
-                  <header className="lc-fhead">
+                   <header className="lc-fhead">
+                    <div className="lc-frow">
                     <span className="lc-grip" title="kéo để đổi thứ tự bài"
                           data-testid={`folder-grip-${f.id}`}
                           onPointerDown={(e) => {
@@ -309,9 +327,10 @@ export default function LeftColumn({
                           onPointerUp={endSort}
                           onPointerCancel={endSort}>⠿</span>
                     <span className="lc-tri" data-testid={`folder-tri-${f.id}`}
-                          onClick={(e) => { e.stopPropagation(); toggle(f.id); }}>
-                      {collapsed.has(f.id) ? '▶' : '▼'}
-                    </span>
+                           onClick={(e) => { e.stopPropagation(); toggle(f.id); }}>
+                       {collapsed.has(f.id) ? '▶' : '▼'}
+                     </span>
+                     {f.color && <span className="lc-song-swatch" style={{ backgroundColor: f.color }} aria-hidden="true" />}
                     {renaming === f.id ? (
                       // Inline rename: Enter commits, Escape abandons.
                       <input
@@ -348,7 +367,6 @@ export default function LeftColumn({
                         {f.name}
                       </span>
                     )}
-                    {isPlaying && <span className="lc-live" data-testid={`folder-playing-${f.id}`}>▶</span>}
                     <span className="lc-pill" title="số lần trên timeline">{count}</span>
                     <span className="lc-ico" title="màu bài"
                           data-testid={`folder-color-${f.id}`}
@@ -356,6 +374,24 @@ export default function LeftColumn({
                     <span className="lc-ico" title="xoá bài"
                           data-testid={`folder-del-${f.id}`}
                           onClick={(e) => { e.stopPropagation(); onDeleteSong(f.id); }}>🗑</span>
+                    </div>
+                    {(isPlaying || isPaused || isSel) && (
+                      <div className="lc-fbadges">
+                        {isPlaying && <span className="lc-fbadge live" data-testid={`folder-playing-${f.id}`}>
+                          <span aria-hidden="true">▶</span>Đang phát
+                        </span>}
+                        {isPaused && <span className="lc-fbadge paused" data-testid={`folder-paused-${f.id}`}>
+                          <span aria-hidden="true">❚❚</span>Tạm dừng
+                        </span>}
+                        {isSel && <span className="lc-fbadge viewing" data-testid={`folder-viewing-${f.id}`}>
+                          <svg aria-hidden="true" width="11" height="11" viewBox="0 0 16 16">
+                            <path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8 12.1 12.2 8 12.2 1.5 8 1.5 8Z"
+                                  fill="none" stroke="currentColor" strokeWidth="1.3" />
+                            <circle cx="8" cy="8" r="1.65" fill="currentColor" />
+                          </svg>Đang xem
+                        </span>}
+                      </div>
+                    )}
                   </header>
 
                   {palette === f.id && (

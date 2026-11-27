@@ -154,8 +154,9 @@ test('search is case-insensitive and accent-tolerant enough for Vietnamese names
 test('the viewed playhead follows the clock only for the song that is playing', () => {
   // Playing song is the selected one: the readout must track the show.
   assert.equal(viewedFrame(1234, 'a', 'a', 0), 1234);
-  // Nothing playing: the transport frame is the edited song's position.
-  assert.equal(viewedFrame(500, 'b', null, 0), 500);
+  // No playing song: the viewed song still owns its editing position.
+  assert.equal(viewedFrame(500, 'b', null, 0), 0);
+  assert.equal(viewedFrame(500, 'b', null, 15), 15);
 });
 
 test('viewing another song shows its own standing playhead, not the show clock', () => {

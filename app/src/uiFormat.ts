@@ -131,8 +131,8 @@ export function viewedFrame(
   playingSong: string | null | undefined,
   selectedPlayhead: number | undefined,
 ): number {
-  if (playingSong && playingSong !== selectedSong) return Math.max(0, selectedPlayhead ?? 0);
-  return Math.max(0, clockFrame);
+  if (playingSong === selectedSong) return Math.max(0, clockFrame);
+  return Math.max(0, selectedPlayhead ?? (playingSong ? 0 : clockFrame));
 }
 
 /**

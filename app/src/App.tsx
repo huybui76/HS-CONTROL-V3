@@ -285,22 +285,34 @@ export default function App() {
   }, 'pause');
 
   const stop = () => act(async () => {
-    if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'stopped', frame: 0, timecode: '00:00:00:00' })); return; }
+    if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'stopped', frame: 0, playhead: 0, timecode: '00:00:00:00' })); return; }
     await api.stop();
   }, 'stop');
 
   const seek = (frame: number) => act(async () => {
-    if (!api.isTauri) { setSnap((s) => ({ ...s, frame, timecode: formatTimecode(frame, fps) })); return; }
+    if (!api.isTauri) {
+      setSnap((s) => s.playing_song && s.playing_song !== s.active_folder
+        ? { ...s, playhead: frame }
+        : { ...s, frame, playhead: frame, timecode: formatTimecode(frame, fps) });
+      return;
+    }
     await api.seek(frame);
   }, 'seek');
 
-  const nudge = (secs: number) => act(async () => {
+  const nudge = async (secs: number) => {
     if (!api.isTauri) {
-      setSnap((s) => { const f = applyNudge(s.frame, secs, fps); return { ...s, frame: f, timecode: formatTimecode(f, fps) }; });
+      setSnap((s) => {
+        const frame = applyNudge(viewedFrame(s.frame, s.active_folder, s.playing_song, s.playhead), secs, fpsRef.current);
+        return s.playing_song && s.playing_song !== s.active_folder
+          ? { ...s, playhead: frame }
+          : { ...s, frame, playhead: frame, timecode: formatTimecode(frame, fpsRef.current) };
+      });
       return;
     }
-    await api.nudge(secs);
-  }, 'nudge');
+    // Moving the clock is not a document edit. The transport poll reads the new position.
+    try { await api.nudge(secs); }
+    catch (e) { setStatus(`nudge failed: ${e}`); }
+  };
 
   const setMode = () => act(async () => {
     const next = snap.transport_mode === 'safe' ? 'live' : 'safe';
@@ -901,7 +913,7 @@ export default function App() {
         onPlay={play}
         onPause={pause}
         onStop={stop}
-        onNudge={nudge}
+        onHome={() => seek(0)}
         onToggleMode={setMode}
         onView={setLeftView}
         onOpenCueLists={() => setCueListsOpen(true)}
@@ -1024,7 +1036,6 @@ export default function App() {
                 .catch((e) => setStatus(`không học được: ${e}`));
             }}
             onScanResolume={() => { /* the bar re-reads the map itself */ }}
-            onAddRecordLane={() => addLane('record')}
             onStatus={setStatus}
           />
 
@@ -1034,6 +1045,20 @@ export default function App() {
             <button data-testid="add-lane-v" title="thêm line video" onClick={() => addLane('video')}>+V</button>
             <button data-testid="add-lane-a" title="thêm line audio" onClick={() => addLane('audio')}>+A</button>
             <button data-testid="add-lane-r" title="thêm line record" onClick={() => addLane('record')}>+R</button>
+            <div className="lane-nudge" role="group" aria-label="Dịch playhead">
+              <span className="lanebar-label">DỊCH</span>
+              {([
+                ['minus-1', '−1', -1, 'Lùi 1 giây'],
+                ['minus-half', '−0.5', -0.5, 'Lùi 0,5 giây'],
+                ['plus-half', '+0.5', 0.5, 'Tiến 0,5 giây'],
+                ['plus-1', '+1', 1, 'Tiến 1 giây'],
+              ] as const).map(([id, label, seconds, description]) => (
+                <button key={id} type="button" data-testid={`playhead-nudge-${id}`}
+                        title={description} aria-label={description}
+                        onKeyDown={(e) => { if (e.code === 'Space') e.stopPropagation(); }}
+                        onClick={() => void nudge(seconds)}>{label}</button>
+              ))}
+            </div>
             <span className="lanebar-hint lanebar-tip">khoá/xoá ngay trong cột line</span>
           </div>
 

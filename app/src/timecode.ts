@@ -91,8 +91,8 @@ export function formatTimecode(frames: number, fps: number): string {
 
 /** Frames to nudge for a given number of seconds, at the given rate. */
 export function secondsToFrames(seconds: number, fps: number): number {
-  const nominal = Math.max(1, Math.round(fps || 30));
-  return Math.round((seconds || 0) * nominal);
+  const delta = seconds * (fps || 30);
+  return Math.sign(delta) * Math.round(Math.abs(delta));
 }
 
 /**

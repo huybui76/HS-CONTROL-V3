@@ -143,6 +143,7 @@ pub struct PlaybackEngine {
     clock: ShowClock,
     /// Timecode follower (chase mode).
     chaser: crate::chase::Chaser,
+    chase_nudge_frames: i64,
     scheduler: CueScheduler,
     /// Hold releases queued by pause/stop/seek, emitted on the next tick.
     pending_releases: Vec<crate::scheduler::SchedAction>,
@@ -220,6 +221,7 @@ impl PlaybackEngine {
             clock: ShowClock::new(rate),
             scheduler: CueScheduler::new(lookahead_frames),
             chaser: crate::chase::Chaser::new(crate::chase::ChaseConfig::default()),
+            chase_nudge_frames: 0,
             pending_releases: Vec::new(),
             hold_packets: std::collections::HashMap::new(),
             router: OutputRouter::new(),
@@ -317,6 +319,7 @@ impl PlaybackEngine {
     /// project must not be inherited by a song that happens to share its id.
     pub fn clear_playheads(&mut self) {
         self.playheads.clear();
+        self.chase_nudge_frames = 0;
     }
 
     /// Move a song's editing playhead. This is what seeking while *looking* at a
@@ -324,6 +327,37 @@ impl PlaybackEngine {
     /// currently playing.
     pub fn set_playhead(&mut self, song: &str, frame: u64) {
         self.playheads.insert(song.to_string(), frame);
+    }
+
+    pub fn nudge_playhead(&mut self, song: &str, seconds: f64, chasing: bool) {
+        let delta = (seconds * self.clock.rate().as_f64()).round() as i64;
+        match self.playing_song.as_deref() {
+            Some(playing) if playing != song => {
+                self.set_playhead(song, self.playhead(song).saturating_add_signed(delta));
+            }
+            None => {
+                let next = self.playhead(song).saturating_add_signed(delta);
+                self.set_playhead(song, next);
+                self.seek(next);
+            }
+            Some(_) => {
+                let epoch = self.clock.epoch();
+                let applied = self.clock.shift_frames(delta);
+                if chasing && self.clock.state().is_running() {
+                    self.chase_nudge_frames = self.chase_nudge_frames.saturating_add(applied);
+                }
+                if self.clock.epoch() != epoch {
+                    if self.clock.state().is_running() {
+                        let project = self.project.lock().unwrap();
+                        self.pending_releases.extend(self.scheduler.nudge_to(
+                            &project, self.clock.frame(), self.clock.epoch(),
+                        ));
+                    } else {
+                        self.invalidate_seek();
+                    }
+                }
+            }
+        }
     }
 
     /// Switch which song is scheduled, without touching the clock.
@@ -693,6 +727,7 @@ impl PlaybackEngine {
         self.pending_releases.extend(self.scheduler.release_all_holds());
     }
     pub fn stop(&mut self) {
+        self.chase_nudge_frames = 0;
         self.clock.stop();
         self.pending_releases.extend(self.scheduler.release_all_holds());
         self.scheduler.reset();
@@ -700,6 +735,8 @@ impl PlaybackEngine {
     }
     /// Change the frame rate, preserving the current position.
     pub fn set_rate(&mut self, rate: crate::time::Rate) {
+        self.chase_nudge_frames = (self.chase_nudge_frames as f64 * rate.as_f64()
+            / self.clock.rate().as_f64()).round() as i64;
         self.clock.set_rate(rate);
         let mut m = self.mixer_mut_rate(rate);
         let _ = &mut m;
@@ -725,6 +762,12 @@ impl PlaybackEngine {
     /// It intentionally does NOT seek on every frame: see `chase` for why.
     pub fn chase_from_timecode(&mut self, incoming_frame: u64, now_ms: u64) -> crate::chase::ChaseAction {
         use crate::chase::ChaseAction;
+        if !self.clock.state().is_running() && self.project.lock().is_ok_and(|project| {
+            self.playing_song.as_deref() != Some(project.active_folder_id.as_str())
+        }) {
+            self.chase_nudge_frames = 0;
+        }
+        let incoming_frame = incoming_frame.saturating_add_signed(self.chase_nudge_frames);
         let local = self.clock.frame();
         let playing = self.clock.state() == TransportState::Playing;
         let action = self.chaser.on_frame(local, incoming_frame, playing);
@@ -755,6 +798,7 @@ impl PlaybackEngine {
     }
 
     pub fn reset_chase_tracking(&mut self) {
+        self.chase_nudge_frames = 0;
         self.chaser.on_timecode_lost();
         self.clock.set_rate_trim_ppm(0);
     }
@@ -776,10 +820,14 @@ impl PlaybackEngine {
     }
 
     pub fn seek(&mut self, frame: u64) {
+        self.clock.seek(frame);
+        self.invalidate_seek();
+    }
+
+    fn invalidate_seek(&mut self) {
         // A seek must also release holds: jumping away from a held cue would
         // otherwise leave it asserted forever.
         self.pending_releases.extend(self.scheduler.release_all_holds());
-        self.clock.seek(frame);
         self.scheduler.set_epoch(self.clock.epoch());
     }
 
@@ -2343,6 +2391,112 @@ mod song_playback_tests {
         assert_eq!(e.clock.frame(), transport_before, "editing seek must not move the show");
         assert_eq!(e.playing_song(), Some("main"));
         assert_eq!(e.playhead("b2"), 900);
+    }
+
+    #[test]
+    fn nudge_keeps_playback_running_and_other_song_separate() {
+        let mut e = two_songs();
+        e.play_song_now("main");
+        e.seek(300);
+        let epoch = e.clock.epoch();
+        e.nudge_playhead("b2", 0.5, true);
+        assert_eq!(e.playhead("b2"), 15);
+        assert_eq!(e.clock.epoch(), epoch);
+
+        e.nudge_playhead("main", 0.5, false);
+        assert!(e.clock.frame() >= 315);
+        assert_eq!(e.audible_song().as_deref(), Some("main"));
+        assert_eq!(e.clock.epoch(), epoch + 1);
+        let frame = e.clock.frame();
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        assert!(e.clock.frame() > frame);
+        e.pause_playing();
+        let paused = e.clock.frame();
+        e.nudge_playhead("main", -0.5, false);
+        assert_eq!(e.clock.state(), TransportState::Paused);
+        assert_eq!(e.clock.frame(), paused - 15);
+    }
+
+    #[test]
+    fn nudge_while_stopped_clamps_and_is_symmetric_at_25_fps() {
+        let mut e = two_songs();
+        e.stop_playing();
+        e.set_rate(crate::time::Rate::FPS_25);
+        e.nudge_playhead("main", -1.0, false);
+        assert_eq!(e.clock.frame(), 0);
+        e.nudge_playhead("main", 0.5, false);
+        assert_eq!(e.clock.frame(), 13);
+        assert_eq!(e.playhead("main"), 13);
+        e.nudge_playhead("main", -0.5, false);
+        assert_eq!(e.clock.frame(), 0);
+        assert_eq!(e.clock.state(), TransportState::Stopped);
+    }
+
+    #[test]
+    fn nudge_during_ltc_chase_is_kept_on_later_frames() {
+        use crate::chase::ChaseAction;
+        let mut e = two_songs();
+        e.select_song("main");
+        e.chase_from_timecode(300, 0);
+        e.nudge_playhead("b2", -0.5, true);
+        e.nudge_playhead("main", 0.5, true);
+        let epoch = e.clock.epoch();
+        for incoming in 301..=310 {
+            e.set_frame_for_test(incoming + 15);
+            assert_eq!(e.chase_from_timecode(incoming, 0), ChaseAction::Hold);
+        }
+        assert_eq!(e.clock.epoch(), epoch);
+        e.reset_chase_tracking();
+        assert_eq!(e.chase_from_timecode(311, 0), ChaseAction::Jump(311));
+    }
+
+    #[test]
+    fn nudge_offset_does_not_leak_to_another_song_after_ltc_loss() {
+        let mut e = two_songs();
+        e.select_song("main");
+        e.chase_from_timecode(300, 0);
+        e.nudge_playhead("main", 1.0, true);
+        e.chase_signal_lost();
+        e.select_song("b2");
+        e.chase_from_timecode(600, 0);
+        assert_eq!(e.playing_song(), Some("b2"));
+        assert_eq!(e.clock.frame(), 600);
+    }
+
+    #[test]
+    fn nudge_keeps_ongoing_holds_and_floats_without_firing_skipped_cues() {
+        use crate::model::cue::CueMode;
+        let mut e = two_songs();
+        {
+            let mut p = e.project.lock().unwrap();
+            for (id, mode, start, duration) in [
+                ("hold", CueMode::Hold, 20, 80),
+                ("float", CueMode::Float, 20, 80),
+                ("skipped", CueMode::Trigger, 36, 1),
+            ] {
+                let mut cue = Cue::new(id, id);
+                cue.osc_address = format!("/{id}");
+                cue.default_mode = mode;
+                cue.default_duration_frames = duration;
+                cue.folder_id = Some("main".into());
+                p.add_cue_to_folder(cue, "main").unwrap();
+                let instance = CueInstance::from_cue(id, &p.cues[id], start, "v1");
+                p.add_instance(instance).unwrap();
+            }
+        }
+        e.play_song_now("main");
+        e.set_frame_for_test(20);
+        let mut sink = NullSink;
+        assert!(e.tick(&mut sink).iter().any(|e| e.kind == EmissionKind::HoldStart));
+        e.set_frame_for_test(30);
+        e.nudge_playhead("main", 0.5, false);
+        let events = e.tick(&mut sink);
+        assert!(!events.iter().any(|e| e.cue_id == "hold" || e.cue_id == "skipped"));
+        assert!(events.iter().any(|e| e.cue_id == "float"));
+        e.nudge_playhead("main", -1.0, false);
+        let events = e.tick(&mut sink);
+        assert!(events.iter().any(|e| e.cue_id == "hold" && e.kind == EmissionKind::HoldEnd));
+        assert!(!events.iter().any(|e| e.cue_id == "float"));
     }
 
     #[test]

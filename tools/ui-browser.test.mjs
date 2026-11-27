@@ -31,6 +31,14 @@ test('U01 isolates transport and selection while Convert is open', () => withBro
 
 function convertMock(finishBeforeReply, scenario) {
   const audio = scenario === 'audio';
+  const songStatus = scenario === 'song-status';
+  let viewedSong = 'b';
+  let songState = 'playing';
+  const songFolders = [
+    { id: 'a', name: 'Mở Màn', color: '#bd95fa', tracks: [], children: ['intro'] },
+    { id: 'b', name: 'Tiết Mục Chính Với Tên Dài', color: '#75d6c0', tracks: [], children: ['lights'] },
+  ];
+  if (songStatus) localStorage.setItem('hs.sidebarWidth', JSON.stringify({ left: 170 }));
   const pasteSingle = scenario === 'paste-single';
   const documentExport = scenario === 'document';
   const staleOgg = scenario === 'stale-ogg';
@@ -47,6 +55,10 @@ function convertMock(finishBeforeReply, scenario) {
   const envelopeDirect = scenario === 'envelope-direct';
   const envelope = scenario === 'envelope' || envelopeDirect || smpte || rapidPresses;
   const cues = envelope ? [{id:'float-cue',name:'Fader',mode:'float',osc_address:'/fader',args:[],enabled:true,duration_frames:30,color:'#aa66ee',folder_id:'main'}] : [];
+  if (songStatus) cues.push(
+    {id:'intro',name:'Intro sân khấu',mode:'trigger',osc_address:'/intro',args:[],enabled:true,duration_frames:1,folder_id:'a'},
+    {id:'lights',name:'Ánh sáng sân khấu',mode:'trigger',osc_address:'/lights',args:[],enabled:true,duration_frames:1,folder_id:'b'},
+  );
   const instances = envelope ? [{id:'env-block',cue_id:'float-cue',folder_id:'main',track:'v1',start_frame:10,duration_frames:30,mode:'float',enabled:true,envelope:[{at:0,value_milli:100},{at:20,value_milli:600}]}] : [];
   if (envelopeDirect) instances[0].envelope.push({at:29,value_milli:820});
   if (rapidPresses) {
@@ -141,12 +153,21 @@ function convertMock(finishBeforeReply, scenario) {
           send('convert://finished',finished);
           return;
         }
-        case "full_snapshot": return audio
+        case 'select_folder': if (songStatus) viewedSong = args.id; return;
+        case 'transport_pause': if (songStatus) songState = 'paused'; return;
+        case 'transport_stop': if (songStatus) songState = 'stopped'; return;
+        case 'transport_nudge': (window.nudges ??= []).push(args.seconds); return;
+        case 'add_lane': window.addedLaneKind = args.kind; return 'r1';
+        case "full_snapshot": return songStatus
+          ? {active_folder:viewedSong,playing_song:'a',folders:songFolders,instances:[],clips:[],cues}
+          : audio
           ? {active_folder:"b",playing_song:"a",folders:[{id:"a",name:"A",tracks:[]},{id:"b",name:"B",tracks:[]}],instances:[],clips:[],cues:[]}
           : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:envelope ? [{id:"v1",name:"V1",kind:"video"}] : []}],instances,clips:[],cues};
         case 'dedupe_cues': window.pressFrames.pop(); return 1;
         case 'clips_paste': window.pasteFrame = args.frame; return [];
-        case 'transport': return audio
+        case 'transport': return songStatus
+          ? {frame:25,state:songState,rate:'30',revision:0,active_folder:viewedSong,playing_song:'a',playhead:0}
+          : audio
           ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
           : pasteSingle ? {frame:135,state:'playing',rate:'30',revision:0,active_folder:'main',playing_song:'main',playhead:41}
           : {frame:0,state:'stopped',rate:smpte ? '29.97' : '30',timecode:smpte ? '00:00:00;00' : '00:00:00:00',revision:0};
@@ -162,7 +183,14 @@ function convertMock(finishBeforeReply, scenario) {
           }
           return;
         case 'project_status': return {package:(documentExport || saveAs || (quitDirty && !quitUntitled)) ? '/fixtures/fixture.showproj' : null,dirty:quitDirty,name:'Fixture',revision:'0'};
-        case 'recovery_available': return startupRecovery;
+        case 'recovery_available':
+          if (songStatus) {
+            window.recoveryChecks = (window.recoveryChecks ?? 0) + 1;
+            if (window.holdRecoveryCheck) {
+              return new Promise(resolve => { window.finishRecoveryCheck = resolve; });
+            }
+          }
+          return startupRecovery;
         case 'recover_from_autosave': window.recoveryInvoked = true; return;
         case "can_undo": return {undo:false,redo:false,depth:0};
         case 'available_rates': return [];
@@ -237,6 +265,137 @@ test('F04 adds audio at the viewed song playhead while another song plays', () =
     await until('!!window.audioPlacement');
     assert.deepEqual(await js('window.audioPlacement'), {mediaId:'media', track:'a1', startFrame:87, song:'b'});
   },1280,720,`(${convertMock})(false,"audio")`));
+
+test('song sidebar distinguishes viewing, live playback and pause at minimum width', () =>
+  withBrowser(async browser => {
+    const {js,until}=browser;
+    const card = id => `document.querySelector('[data-testid="folder-${id}"]')`;
+    const label = (kind,id) => `document.querySelector('[data-testid="folder-${kind}-${id}"]')`;
+    const appearance = id => js(`(() => {
+      const card = ${card(id)};
+      const head = card.querySelector('header');
+      return [getComputedStyle(card).borderTopColor, getComputedStyle(head).backgroundColor,
+        getComputedStyle(card.querySelector('.lc-offset')).backgroundColor,
+        getComputedStyle(card.querySelector('.lc-song-swatch')).backgroundColor];
+    })()`);
+    await until(`!!${card('a')} && !!${card('b')} && document.querySelector('.tb2.play').classList.contains('on')`);
+    assert.match(await js(`${card('a')}.textContent`), /Đang phát/);
+    assert.match(await js(`${card('b')}.textContent`), /Đang xem/);
+    assert.deepEqual(await appearance('a'), ['rgb(67, 217, 120)', 'rgba(62, 226, 109, 0.15)', 'rgba(0, 0, 0, 0)', 'rgb(189, 149, 250)']);
+    assert.deepEqual(await appearance('b'), ['rgb(228, 167, 83)', 'rgba(255, 167, 65, 0.16)', 'rgba(0, 0, 0, 0)', 'rgb(117, 214, 192)']);
+    assert.match(await js(`getComputedStyle(${card('a')}.querySelector('header')).boxShadow`), /rgb\(93, 245, 138\).*inset/);
+    for (const control of ['color', 'del']) {
+      assert.equal(await js(`(() => {
+        const card = ${card('b')};
+        const control = card.querySelector('[data-testid="folder-${control}-b"]');
+        return !!control && control.getBoundingClientRect().right <= card.getBoundingClientRect().right;
+      })()`), true);
+    }
+
+    await click(browser,'[data-testid="folder-name-a"]');
+    await until(`!!${label('viewing','a')} && !${label('viewing','b')}`);
+    assert.match(await js(`${card('a')}.textContent`), /Đang phát.*Đang xem/);
+    assert.deepEqual((await appearance('a')).slice(0,2), ['rgb(228, 167, 83)', 'rgba(62, 226, 109, 0.15)']);
+    for (const kind of ['playing', 'viewing']) {
+      assert.equal(await js(`${label(kind,'a')}.getBoundingClientRect().right <= ${card('a')}.getBoundingClientRect().right`), true);
+    }
+
+    await click(browser,'.tb2.pause');
+    await until(`!!${label('paused','a')}`);
+    assert.doesNotMatch(await js(`${card('a')}.textContent`), /Đang phát/);
+    assert.match(await js(`${card('a')}.textContent`), /Tạm dừng.*Đang xem/);
+    assert.deepEqual((await appearance('a')).slice(0,2), ['rgb(228, 167, 83)', 'rgba(62, 226, 109, 0.15)']);
+    assert.equal(await js(`getComputedStyle(${label('paused','a')}).color`), 'rgb(255, 218, 119)');
+
+    await click(browser,'[data-testid="folder-name-b"]');
+    await until(`!!${label('viewing','b')} && !${label('viewing','a')}`);
+    assert.deepEqual((await appearance('a')).slice(0,2), ['rgb(67, 217, 120)', 'rgba(62, 226, 109, 0.15)']);
+    assert.deepEqual((await appearance('b')).slice(0,2), ['rgb(228, 167, 83)', 'rgba(255, 167, 65, 0.16)']);
+    assert.match(await js(`${card('a')}.textContent`), /Tạm dừng/);
+
+    await click(browser,'.tb2.stop');
+    await until(`!${label('paused','a')}`);
+    assert.doesNotMatch(await js(`${card('a')}.textContent`), /Đang phát|Tạm dừng/);
+    assert.equal((await appearance('a'))[0], 'rgb(42, 41, 48)');
+    assert.match(await js(`${card('b')}.textContent`), /Đang xem/);
+  },1280,720,`(${convertMock})(false,"song-status")`));
+
+test('song sidebar bulk Cue button folds every song and preserves individual toggles', () =>
+  withBrowser(async browser => {
+    const {js,until} = browser;
+    const cue = id => `document.querySelector('[data-testid="cue-row-${id}"]')`;
+    const bulk = '[data-testid="lc-toggle-cues"]';
+    await until(`!!${cue('intro')} && !!${cue('lights')}`);
+    assert.equal(await js(`document.querySelector('${bulk}')?.textContent`), 'Thu gọn Cue');
+    assert.equal(await js(`(() => {
+      const bulk = document.querySelector('${bulk}').getBoundingClientRect();
+      const add = document.querySelector('[data-testid="lc-add-cue"]').getBoundingClientRect();
+      return bulk.top >= add.bottom && bulk.height < add.height;
+    })()`), true);
+
+    await click(browser,'[data-testid="folder-tri-a"]');
+    await until(`!${cue('intro')} && !!${cue('lights')}`);
+    await click(browser,bulk);
+    await until(`!${cue('intro')} && !${cue('lights')}`);
+    assert.equal(await js(`document.querySelector('${bulk}').textContent`), 'Mở tất cả Cue');
+    for (const id of ['offset-a', 'offset-b', 'folder-playing-a', 'folder-viewing-b']) {
+      assert.equal(await js(`!!document.querySelector('[data-testid="${id}"]')`), true);
+    }
+    await click(browser,'[data-testid="folder-tri-a"]');
+    await until(`!!${cue('intro')} && !${cue('lights')}`);
+    await click(browser,bulk);
+    await until(`!${cue('intro')} && !${cue('lights')}`);
+    await click(browser,bulk);
+    await until(`!!${cue('intro')} && !!${cue('lights')}`);
+  },1280,720,`(${convertMock})(false,"song-status")`));
+
+test('Space on the bulk Cue button folds lists without changing playback', () =>
+  withBrowser(async ({js,call,until}) => {
+    await until('!!document.querySelector("[data-testid=cue-row-intro]") && !!document.querySelector("[data-testid=folder-playing-a]")');
+    await js('document.querySelector("[data-testid=lc-toggle-cues]").focus()');
+    await call('Input.dispatchKeyEvent',{type:'keyDown',key:' ',code:'Space',windowsVirtualKeyCode:32});
+    await call('Input.dispatchKeyEvent',{type:'keyUp',key:' ',code:'Space',windowsVirtualKeyCode:32});
+    assert.deepEqual(await js(`[
+      document.querySelector('[data-testid=lc-toggle-cues]').textContent,
+      !!document.querySelector('[data-testid=folder-playing-a]'),
+      !!document.querySelector('[data-testid=cue-row-intro]')
+    ]`), ['Mở tất cả Cue', true, false]);
+  },1280,720,`(${convertMock})(false,"song-status")`));
+
+test('Cue search results do not allow changing the hidden song fold state', () =>
+  withBrowser(async browser => {
+    const {js,call,until} = browser;
+    await until('!!document.querySelector("[data-testid=cue-row-intro]")');
+    await click(browser,'[data-testid=lc-search-toggle]');
+    await until('document.activeElement?.dataset.testid === "lc-search"');
+    await call('Input.insertText',{text:'Intro'});
+    await until('!!document.querySelector("[data-testid=sr-intro]")');
+    assert.equal(await js('document.querySelector("[data-testid=lc-toggle-cues]").disabled'), true);
+  },1280,720,`(${convertMock})(false,"song-status")`));
+
+test('song reorder tracks the visible insertion line when the playing card shrinks', () =>
+  withBrowser(async (browser) => {
+    const {js,until} = browser;
+    const mid = () => js(`(() => {
+      const r = document.querySelector('[data-testid="folder-a"]').getBoundingClientRect();
+      return (r.top + r.bottom) / 2;
+    })()`);
+    await until('!!document.querySelector("[data-testid=folder-playing-a]")');
+    const before = await mid();
+    await js(`(() => {
+      const grip = document.querySelector('[data-testid="folder-grip-b"]');
+      // Synthetic events have no live pointer to capture.
+      grip.setPointerCapture = () => {};
+      grip.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true,clientY:grip.getBoundingClientRect().top}));
+    })()`);
+    await click(browser,'.tb2.stop');
+    await until('!document.querySelector("[data-testid=folder-playing-a]")');
+    const dropY = (before + await mid()) / 2;
+    await js(`document.querySelector('[data-testid="folder-grip-b"]').dispatchEvent(new PointerEvent('pointermove', {bubbles:true,clientY:${dropY}}))`);
+    await until('!!document.querySelector(".lc-dropline")');
+    assert.equal(await js(`document.querySelector('.lc-dropline').getBoundingClientRect().top > ${dropY}`), true);
+    await js(`document.querySelector('[data-testid="folder-grip-b"]').dispatchEvent(new PointerEvent('pointerup', {bubbles:true,clientY:${dropY}}))`);
+  },1280,720,`(${convertMock})(false,"song-status")`));
 
 
 test('Float cue edits a keyframe on the timeline and opens a larger Inspector graph', () =>
@@ -357,6 +516,7 @@ for (const [width,height] of [[900,560],[1280,720],[1440,850]]) {
         const selectors = {
           Play: '.tb2.play', Stop: '.tb2.stop', connection: '[data-testid=status]',
           MIDI: '[data-testid=rec-toggle]', Save: '[data-testid=toolbar-save]',
+          nudge: '[data-testid=playhead-nudge-plus-1]', gain: '[data-testid=master-gain]',
         };
         const boxes = Object.fromEntries(Object.entries(selectors).map(([name,selector]) =>
           [name,document.querySelector(selector)?.getBoundingClientRect().toJSON() ?? null]));
@@ -370,6 +530,61 @@ for (const [width,height] of [[900,560],[1280,720],[1440,850]]) {
       }
     },width,height));
 }
+
+test('LINE nudges by signed seconds without toggling playback', () =>
+  withBrowser(async browser => {
+    const {js,call,until} = browser;
+    await until('!!document.querySelector("[data-testid=folder-playing-a]")');
+    for (const [i, id, seconds] of [[1,'minus-1',-1],[2,'minus-half',-0.5],[3,'plus-half',0.5],[4,'plus-1',1]]) {
+      const {x,y} = await js(`(() => {
+        const el = document.querySelector('[data-testid=lane-toolbar] [data-testid=playhead-nudge-${id}]');
+        const r = el.getBoundingClientRect();
+        return {x:r.x+r.width/2,y:r.y+r.height/2};
+      })()`);
+      await call('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',x,y,clickCount:1});
+      await call('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',x,y,clickCount:1});
+      await until(`window.nudges?.length === ${i}`);
+      assert.equal(await js(`window.nudges[${i - 1}]`), seconds);
+    }
+    await js('document.querySelector("[data-testid=playhead-nudge-plus-half]").focus()');
+    await call('Input.dispatchKeyEvent',{type:'keyDown',key:' ',code:'Space',windowsVirtualKeyCode:32});
+    await call('Input.dispatchKeyEvent',{type:'keyUp',key:' ',code:'Space',windowsVirtualKeyCode:32});
+    await until('window.nudges?.length === 5');
+    assert.equal(await js('!!document.querySelector("[data-testid=folder-playing-a]")'), true);
+    await click(browser,'.tb2.stop');
+    await until('!document.querySelector("[data-testid=folder-playing-a]")');
+    await click(browser,'[data-testid=playhead-nudge-plus-half]');
+    await until('window.nudges?.length === 6');
+    assert.equal(await js('window.nudges[5]'), 0.5);
+    assert.equal(await js('!!document.querySelector("[data-testid=folder-playing-a]")'), false);
+  },900,560,`(${convertMock})(false,"song-status")`));
+
+test('MIDI REC and LINE controls remain within the center at minimum window width', () =>
+  withBrowser(async ({js}) => {
+    const clipped = await js(`Array.from(document.querySelectorAll('.midirecbar button, .lanebar button'), el => {
+      const bounds = el.closest('.midirecbar, .lanebar').getBoundingClientRect();
+      const {left,right,top,bottom,width} = el.getBoundingClientRect();
+      return width > 0 && left >= bounds.left && right <= bounds.right &&
+        top >= bounds.top && bottom <= bounds.bottom ? null : el.dataset.testid;
+    }).filter(id => id !== null)`);
+    assert.deepEqual(clipped, []);
+  },900,560,`localStorage.setItem('hs.sidebarWidth', JSON.stringify({left:280,right:280}));`));
+
+test('the Record lane button is only in LINE and still adds a Record lane', () =>
+  withBrowser(async browser => {
+    const {js,until} = browser;
+    assert.equal(await js('!!document.querySelector("[data-testid=midi-rec-bar] [data-testid=add-record-lane]")'), false);
+    await click(browser,'[data-testid=add-lane-r]');
+    await until('window.addedLaneKind === "record"');
+  },1280,720,`(${convertMock})(false,"song-status")`));
+
+test('only the four transport buttons are 30 percent larger', () =>
+  withBrowser(async ({js}) => {
+    const sizes = await js(`Array.from(document.querySelectorAll('.transport2 button, [data-testid=tool-select]'), el => {
+      const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)];
+    })`);
+    assert.deepEqual(sizes, [[47,42],[47,42],[47,42],[47,42],[36,32]]);
+  }));
 
 
 test('F07 Inspector commits SMPTE using the core drop-frame vectors', () =>
@@ -438,6 +653,27 @@ test('startup offers an eligible autosave and restores it on request', () =>
     await js('document.activeElement.click()');
     await until('window.recoveryInvoked === true && !document.querySelector("#recovery-title")');
   },1280,720,`(${convertMock})(false,"startup-recovery")`));
+
+test('File checks for autosave on demand without delaying song selection', () =>
+  withBrowser(async ({js,until,wait}) => {
+    await until('window.recoveryChecks > 0 && !!document.querySelector("[data-testid=folder-b]")');
+    const startupChecks = await js('window.recoveryChecks');
+    await wait(1600); // More than two intervals of the former 700 ms recovery poll.
+    assert.equal(await js('window.recoveryChecks'), startupChecks, 'closed menu must not poll recovery');
+
+    await js(`window.holdRecoveryCheck = true;
+      Array.from(document.querySelectorAll('button.mtop')).find(el => el.textContent === 'File').click();`);
+    await until('typeof window.finishRecoveryCheck === "function"');
+    await js('document.querySelector("[data-testid=folder-name-a]").click()');
+    await until('!!document.querySelector("[data-testid=folder-viewing-a]")');
+    assert.equal(await js('document.querySelector("[data-testid=folder-playing-a]").textContent.includes("Đang phát")'), true);
+    await wait(800);
+    assert.equal(await js('window.recoveryChecks'), startupChecks + 1, 'a slow check must not accumulate requests');
+    await js('window.finishRecoveryCheck(true)');
+    await until('!!document.querySelector("[data-testid=proj-recover]")?.getClientRects().length');
+    await js('window.holdRecoveryCheck = false; document.querySelector("[data-testid=proj-recover]").click()');
+    await until('window.recoveryInvoked === true');
+  },1280,720,`(${convertMock})(false,"song-status")`));
 
 for (const choice of ['wait', 'cancel', 'native']) {
   test(`U06 ${choice} waits for batch staging cleanup before Quit`, () =>

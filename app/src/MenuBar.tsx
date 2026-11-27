@@ -38,7 +38,7 @@ interface Props {
   onPlay: () => void;
   onPause: () => void;
   onStop: () => void;
-  onNudge: (secs: number) => void;
+  onHome: () => void;
   onToggleMode: () => void;
   onView: (v: LeftView) => void;
   onOpenCueLists: () => void;
@@ -167,7 +167,7 @@ export default function MenuBar(p: Props) {
           <div className="mwrap">
             <button className={`mtop${open === 'file' ? ' open' : ''}`} onClick={() => toggle('file')}>File</button>
             <div className={`drop${open === 'file' ? ' show' : ''}`} data-testid="file-menu">
-              <ProjectBar saveSlot={saveSlot} onQuit={p.onQuit} onChanged={() => {
+              <ProjectBar menuOpen={open === 'file'} saveSlot={saveSlot} onQuit={p.onQuit} onChanged={() => {
                 p.onStatus('project changed');
                 p.onAfterChange();
               }} />
@@ -306,7 +306,7 @@ export default function MenuBar(p: Props) {
       <div className="row2">
         <div className="transport2">
           <button className="tb2 home" title="về đầu (Home)"
-                  onClick={(e) => pressWithFlash(e.currentTarget, 'home', () => p.onNudge(-1e9))}>⏮</button>
+                  onClick={(e) => pressWithFlash(e.currentTarget, 'home', p.onHome)}>⏮</button>
           <button className={`tb2 play${p.snap.state === 'playing' ? ' on' : ''}`}
                   title="phát (Space)"
                   onClick={(e) => pressWithFlash(e.currentTarget, 'play', p.onPlay)}>▶</button>

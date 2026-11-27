@@ -1527,23 +1527,13 @@ fn transport_seek(st: State<AppState>, frame: u64) {
 }
 
 #[tauri::command]
-fn transport_nudge(st: State<AppState>, seconds: i64) {
+fn transport_nudge(st: State<AppState>, seconds: f64) {
     let mut g = st.lock();
-    let fps = g.project.rate.as_f64();
     let selected = g.project.active_folder_id.clone();
-    // Nudge the song being edited, using whichever position is authoritative for
-    // it: the transport when it is the playing song, its editing playhead
-    // otherwise.
-    let base = match g.engine.playing_song() {
-        Some(p) if p == selected => g.engine.clock().frame(),
-        _ => g.engine.playhead(&selected),
-    } as i64;
-    let next = (base + (seconds as f64 * fps).round() as i64).max(0) as u64;
-    match g.engine.playing_song() {
-        Some(p) if p == selected => { g.engine.set_playhead(&selected, next); g.engine.seek(next); }
-        _ => g.engine.set_playhead(&selected, next),
-    }
-    if g.audio_worker.is_some() { g.publish_audio_position(); }
+    let chasing = g.chase_enabled;
+    let epoch = g.engine.clock().epoch();
+    g.engine.nudge_playhead(&selected, seconds, chasing);
+    if g.engine.clock().epoch() != epoch { g.publish_audio_position(); }
 }
 
 #[tauri::command]
@@ -3100,13 +3090,19 @@ fn recovery_destination(
 }
 
 #[tauri::command]
-fn recovery_available(st: State<AppState>) -> bool {
-    // Recovery may inspect media paths and an autosave on a removable drive.
-    let (package, scratch, dirty, session) = {
+async fn recovery_available(st: State<'_, AppState>) -> Result<bool, String> {
+    let (package, scratch, dirty, session, revision) = {
         let g = st.lock();
-        (g.package.clone(), g.recovery_scratch(), g.dirty, g.session.clone())
+        (g.package.clone(), g.recovery_scratch(), g.dirty, g.session.clone(), g.revision)
     };
-    recovery_destination(package, scratch, dirty, session.as_ref()).is_some()
+    let checked_package = package.clone();
+    // Reading and hashing recovery data must not block the event loop or hold the app lock.
+    let available = tauri::async_runtime::spawn_blocking(move || {
+        recovery_destination(package, scratch, dirty, session.as_ref()).is_some()
+    }).await.map_err(|error| error.to_string())?;
+    if !available { return Ok(false); }
+    let g = st.lock();
+    Ok(g.revision == revision && g.package == checked_package && g.dirty == dirty)
 }
 
 #[tauri::command]

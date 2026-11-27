@@ -8,10 +8,11 @@ import { api, type ProjectStatus, type RateOption, type SmpteAnchor, type SaveAs
 // Project lifecycle: New / Open / Save / Save As, plus a visible dirty marker and
 // an explicit unsaved-changes guard. The reference app blocks on a modal at quit;
 // this asks, but never silently discards.
-export default function ProjectBar({ onChanged, saveSlot, onQuit }: {
+export default function ProjectBar({ onChanged, saveSlot, onQuit, menuOpen }: {
   onChanged: () => void;
   saveSlot?: HTMLElement | null;
   onQuit: () => void;
+  menuOpen: boolean;
 }) {
   const [st, setSt] = useState<ProjectStatus | null>(null);
   const [msg, setMsg] = useState('');
@@ -47,8 +48,6 @@ export default function ProjectBar({ onChanged, saveSlot, onQuit }: {
     }
     try {
       setSt(await api.projectStatus());
-      setRecover(await api.recoveryAvailable());
-      if (rates.length === 0) setRates(await api.availableRates());
     } catch { /* core not ready */ }
   }, []);
 
@@ -57,6 +56,27 @@ export default function ProjectBar({ onChanged, saveSlot, onQuit }: {
     const id = setInterval(refresh, 700);
     return () => clearInterval(id);
   }, [refresh]);
+
+  useEffect(() => {
+    if (!api.isTauri) return;
+    let alive = true;
+    void api.availableRates().then((options) => {
+      if (alive) setRates(options);
+    }).catch(() => { /* core not ready */ });
+    return () => { alive = false; };
+  }, []);
+
+  // Reading recovery files can be expensive. The hidden menu stays mounted,
+  // so keep that check out of the periodic status refresh.
+  useEffect(() => {
+    if (!api.isTauri || !menuOpen) return;
+    let alive = true;
+    setRecover(false);
+    void api.recoveryAvailable().then((available) => {
+      if (alive) setRecover(available);
+    }).catch(() => { /* reopen File to retry */ });
+    return () => { alive = false; };
+  }, [menuOpen, st?.package, st?.dirty]);
 
   /**
    * Ask for a project path.

@@ -199,6 +199,54 @@ impl CueScheduler {
 
     pub fn epoch(&self) -> u64 { self.epoch }
 
+    /// Skip to the new position without cutting sustained cues still under the playhead.
+    pub(crate) fn nudge_to(&mut self, project: &Project, frame: u64, epoch: u64) -> Vec<SchedAction> {
+        self.set_epoch(epoch);
+        let song = &self.song;
+        let active = |id: &str| project.instances.get(id).is_some_and(|inst| {
+            owns_in(song, inst) && inst.start_frame <= frame && frame < inst.end_frame()
+                && project.cues.get(&inst.cue_id).is_some_and(|cue| inst.is_emitting(cue))
+        });
+        let mut releases = Vec::new();
+        self.holds.retain(|(id, cue, _)| {
+            if active(id) {
+                self.fired.insert(id.clone());
+                true
+            } else {
+                releases.push(SchedAction::HoldEnd { instance_id: id.clone(), cue_id: cue.clone(), epoch });
+                false
+            }
+        });
+        self.floats.retain_mut(|(id, last)| {
+            if !active(id) { return false; }
+            self.fired.insert(id.clone());
+            *last = (*last).min(frame.saturating_sub(FLOAT_PERIOD_FRAMES));
+            true
+        });
+        let active_smpte = |id: &str, end: u64| {
+            frame < end && project.cues.get(id).is_some_and(|cue| {
+                cue.smpte_frame.and_then(|at| at.checked_sub(project.offset_frames))
+                    .is_some_and(|start| start <= frame)
+            })
+        };
+        self.smpte_holds.retain(|(id, end)| {
+            if active_smpte(id, *end) {
+                self.smpte_fired.insert(id.clone());
+                true
+            } else {
+                releases.push(SchedAction::Smpte { cue_id: id.clone(), phase: SmptePhase::HoldEnd, epoch });
+                false
+            }
+        });
+        self.smpte_floats.retain_mut(|(id, next, end)| {
+            if !active_smpte(id, *end) { return false; }
+            self.smpte_fired.insert(id.clone());
+            *next = (*next).min(frame);
+            true
+        });
+        releases
+    }
+
     pub fn lookahead_frames(&self) -> u64 { self.lookahead_frames }
 
     pub fn set_lookahead_frames(&mut self, n: u64) { self.lookahead_frames = n; }

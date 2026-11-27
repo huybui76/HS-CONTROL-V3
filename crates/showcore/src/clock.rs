@@ -123,6 +123,20 @@ impl ShowClock {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
+    /// Shift the position without discarding sub-frame time or changing state.
+    pub(crate) fn shift_frames(&mut self, delta: i64) -> i64 {
+        let now = Instant::now();
+        let current = self.position_units_at(now);
+        let next = current.saturating_add_signed(i128::from(delta) * RES as i128)
+            .min(u64::MAX as u128 * RES);
+        if next != current {
+            self.anchor_units = next;
+            self.anchor_at = now;
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        ((next / RES) as i128 - (current / RES) as i128) as i64
+    }
+
     /// Reposition without bumping the epoch. Internal: the scheduler's fire
     /// ledger must survive a monotonic advance.
     pub(crate) fn seek_silent(&mut self, frame: u64) {

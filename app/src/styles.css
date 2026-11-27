@@ -494,16 +494,31 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .lc-tools button[title="danh sách cue dùng lại được"]{width:30px;padding:0;font-size:12px}
 .lc-tools button.primary{border-color:#3a5fa8;color:#cee2ff}
 .lc-tools button:hover{border-color:#58a6ff}
+.lc-cue-tools{flex:0 0 100%}
+.lc-cue-tools button{display:inline-flex;align-items:center;gap:5px;height:21px;padding:0 7px}
+.lc-cue-tools button:disabled{opacity:.5;cursor:default}
+.lc-cue-tools svg.expand{transform:rotate(180deg)}
 
 .lc-body{flex:1 1 auto;min-height:0;overflow:auto;padding:5px 5px 8px;
   display:flex;flex-direction:column;gap:5px}
 
 .lc-folder{border:1px solid #2a2930;border-radius:6px;background:#17161d;overflow:hidden;flex:none}
-.lc-folder.sel{border-color:#2f415d;box-shadow:0 0 0 1px #2f415d inset}
-.lc-fhead{display:flex;align-items:center;gap:4px;padding:4px 5px;
+.lc-folder.playing,.lc-folder.paused{border-color:#43d978}
+.lc-folder.sel{border-color:#e4a753}
+.lc-fhead{padding:4px 5px;
   background:#1c1f2b;border-bottom:1px solid #2a2930}
+.lc-folder.sel .lc-fhead{background:rgba(255,167,65,.16)}
+.lc-folder.playing .lc-fhead,.lc-folder.paused .lc-fhead{background:rgba(62,226,109,.15);box-shadow:inset 3px 0 #5df58a}
+.lc-frow{display:flex;align-items:center;gap:4px}
+.lc-song-swatch{width:6px;height:6px;border-radius:50%;flex:none}
 .lc-tri{font-size:7px;color:#8b949e;cursor:pointer;width:8px}
-.lc-fname{font-size:9.5px;font-weight:700;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lc-fname{font-size:11px;font-weight:700;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lc-fbadges{display:flex;flex-wrap:wrap;gap:4px;margin:4px 0 0 17px}
+.lc-fbadge{display:inline-flex;align-items:center;gap:4px;border:1px solid;
+  border-radius:4px;padding:1px 4px;white-space:nowrap;font-size:9px;font-weight:750;line-height:1.5}
+.lc-fbadge.live{color:#a8ffbc;background:rgba(57,225,105,.11);border-color:#47bb6c}
+.lc-fbadge.viewing{color:#ffe3ab;background:rgba(255,164,59,.11);border-color:#ba7d37}
+.lc-fbadge.paused{color:#ffda77;background:rgba(255,204,80,.10);border-color:#b68f40}
 .lc-pill{background:#2f4c77;color:#dbe9ff;font-size:7px;font-weight:800;
   border-radius:8px;padding:1px 5px;line-height:1.5}
 .lc-ico{font-size:9px;color:#8b949e;cursor:pointer;opacity:.75}
@@ -777,10 +792,9 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   box-shadow:0 0 7px rgba(88,166,255,.75);pointer-events:none;z-index:60}
 .lc-dropline:before{content:"";position:absolute;left:-2px;top:-3px;width:7px;height:7px;
   border-radius:50%;background:#58a6ff;box-shadow:0 0 7px rgba(88,166,255,.8)}
-.lc-live{color:var(--orange);font-size:9px}
 .lc-folder{cursor:pointer}
-.lc-folder.playing{border-left:3px solid var(--orange)}
-.lc-folder.drop{border:1px dashed var(--orange);background:rgba(255,150,58,.08)}
+.lc-folder.drop{border:1px dashed var(--orange)}
+.lc-folder.drop .lc-fhead{background:rgba(255,150,58,.14)}
 .lc-search{display:flex;align-items:center;gap:5px;margin:4px 5px;padding:0 6px;
   height:22px;border:1px solid #3a3942;border-radius:4px;background:#0d0c11}
 .lc-search input{flex:1;background:transparent;border:0;outline:0;color:var(--fg);font-size:9px}
@@ -911,6 +925,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   background:#1a1d24;border:1px solid #2c3038;border-radius:3px;color:#cfd6df;
   font-size:12px;cursor:pointer;flex:0 0 auto;padding:0}
 .tb2:hover{background:#22262e}
+.transport2 .tb2{width:46.8px;height:41.6px;font-size:15.6px}
 /* Transport buttons carry their meaning in colour: blue = go to start,
    green = playing, amber = paused, red = stop. Each one also flashes once on
    press (`.hit`) so a click is acknowledged even when it changes nothing. */
@@ -1072,6 +1087,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   .topbars .mtop{padding:9px 6px;font-size:12px}
   .topbars .row1r{gap:5px;padding:0 6px}
   .topbars .opt-tc{display:none}
+  .topbars .row2{gap:4px;padding-inline:7px}
   .topbars .row2 .track2{width:48px;flex-basis:48px}
   .topbars .row2 .track2.vol{width:52px;flex-basis:52px}
 }
@@ -1149,12 +1165,15 @@ body.hs-dragging * {
   pointer-events:none;z-index:40}
 
 /* ---------- lane toolbar + rename ---------- */
-.lanebar{display:flex;align-items:center;gap:4px;padding:3px 7px;flex:0 0 auto;
+.lanebar{display:flex;align-items:center;flex-wrap:wrap;gap:4px;padding:3px 7px;flex:0 0 auto;
   border-bottom:1px solid var(--line);background:var(--bg)}
 .lanebar-label{font-size:7px;letter-spacing:1.4px;color:var(--dim2);font-weight:800;margin-right:2px}
 .lanebar button{height:19px;min-width:26px;border:1px solid var(--line2);background:#1b1a21;
   color:var(--fg);border-radius:4px;font-size:9px;font-weight:700;cursor:pointer;padding:0 5px}
 .lanebar button:hover{background:#21262d;border-color:#4a4a55}
+.lane-nudge{display:flex;align-items:center;gap:4px;border-left:1px solid var(--line2);margin-left:3px;padding-left:6px}
+.lane-nudge button{font-family:ui-monospace,monospace;color:#ffe1b9;border-color:#64503b;background:#24201c}
+.lane-nudge button:hover{background:#3b2e22;border-color:#dc9c59}
 .lanebar-hint{margin-left:auto;font:600 8px ui-monospace;color:var(--dim2);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%}
 .lc-rename{flex:1;min-width:0;background:#0b0a0f;border:1px solid #4aa3e0;border-radius:3px;
@@ -1464,7 +1483,7 @@ body.hs-dragging * {
 /* ---------- MIDI REC bar (above the timeline) ---------- */
 /* The record controls live next to the rows they create: pressing a key must show
    its block land on its own row, so the button cannot be in a sidebar tab. */
-.midirecbar{display:flex;align-items:center;gap:5px;padding:4px 8px;flex:0 0 auto;
+.midirecbar{display:flex;align-items:center;flex-wrap:wrap;gap:5px;padding:4px 8px;flex:0 0 auto;
   border-bottom:1px solid var(--line);background:#16130f;overflow:hidden}
 .mr-label{font:800 8px -apple-system,sans-serif;letter-spacing:1.4px;color:#8a6a2a;margin-right:2px}
 .mr-btn{height:21px;padding:0 8px;border:1px solid #4a3a1c;background:#241b10;color:#e8d3a3;
@@ -1474,7 +1493,6 @@ body.hs-dragging * {
 .mr-btn.rec{background:#f2d06f;border-color:#8a6a2a;color:#20160a}
 .mr-btn.rec.on{background:#f2495a;border-color:#7d1f27;color:#fff}
 .mr-btn.on{background:#2c5c46;border-color:#46f0b0;color:#c8ffe6}
-.mr-btn.plus{min-width:26px;padding:0 5px}
 .mr-chip{height:21px;display:inline-flex;align-items:center;padding:0 7px;
   border:1px solid #3a2f1e;border-radius:4px;font:700 8px ui-monospace;color:#9a8a6a}
 .mr-spacer{flex:1}
