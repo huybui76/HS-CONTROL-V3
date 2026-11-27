@@ -762,3 +762,170 @@ test('Wave 6 Save As shows byte and file progress and can cancel', () =>
     await until('typeof window.cancelledSave==="string" && window.cancelledSave===window.saveRequest');
     await until('!document.querySelector("[data-testid=save-as-progress]")');
   },1280,720,`(${convertMock})(false,"save-as")`));
+
+test('Mini keeps non-playing timeline still, plays viewed song after stop, and highlights icons without labels', () => {
+  const miniMock = () => {
+    let activeFolder = 'a';
+    let playingSong = 'a';
+    let state = 'playing';
+    let frame = 120;
+    const playheads = { a: 120, b: 0, c: 30 };
+    let revision = 1;
+    const handlers = new Map();
+    const listeners = new Map();
+    let nextId = 1;
+    setInterval(() => {
+      if (state === 'playing' && playingSong) {
+        frame += 1;
+        playheads[playingSong] = frame;
+      }
+    }, 30);
+    const pad = (n) => String(n).padStart(2, '0');
+    const tc = (f) => {
+      const s = Math.floor(f / 30);
+      return `${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}:${pad(f % 30)}`;
+    };
+    const folders = [
+      { id: 'a', name: 'Bài A', cue_count: 1, tracks: [{ id: 'v1', name: 'V1', kind: 'video', locked: false }], children: ['ca'] },
+      { id: 'b', name: 'Bài B', cue_count: 1, tracks: [{ id: 'v1', name: 'V1', kind: 'video', locked: false }], children: ['cb'] },
+      { id: 'c', name: 'Bài C', cue_count: 1, tracks: [{ id: 'v1', name: 'V1', kind: 'video', locked: false }], children: ['cc'] },
+    ];
+    const cues = [
+      { id: 'ca', name: 'Cue A', mode: 'trigger', osc_address: '/a', args: [], enabled: true, duration_frames: 30, color: '#4aa3e0', folder_id: 'a' },
+      { id: 'cb', name: 'Cue B', mode: 'trigger', osc_address: '/b', args: [], enabled: true, duration_frames: 30, color: '#ff963a', folder_id: 'b' },
+      { id: 'cc', name: 'Cue C', mode: 'trigger', osc_address: '/c', args: [], enabled: true, duration_frames: 30, color: '#3fbf6a', folder_id: 'c' },
+    ];
+    const instances = [
+      { id: 'ia', folder_id: 'a', cue_id: 'ca', start_frame: 300, duration_frames: 60, track: 'v1', args: [], mode: 'trigger', enabled: true, protocol: 'osc' },
+      { id: 'ib', folder_id: 'b', cue_id: 'cb', start_frame: 240, duration_frames: 60, track: 'v1', args: [], mode: 'trigger', enabled: true, protocol: 'osc' },
+      { id: 'ic', folder_id: 'c', cue_id: 'cc', start_frame: 180, duration_frames: 60, track: 'v1', args: [], mode: 'trigger', enabled: true, protocol: 'osc' },
+    ];
+    window.miniMockState = () => ({ activeFolder, playingSong, state, frame });
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(_, id) { listeners.delete(id); } };
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'mini' }, currentWebview: { label: 'mini' } },
+      transformCallback(cb) { const id = nextId++; handlers.set(id, cb); return id; },
+      async invoke(command, args = {}) {
+        switch (command) {
+          case 'plugin:event|listen': { const id = nextId++; listeners.set(id, args); return id; }
+          case 'full_snapshot':
+            return {
+              frame, state, epoch: 1, timecode: tc(frame), rate: '30',
+              forwarded: 0, dropped_safe: 0, held: 0, transport_mode: 'safe',
+              cues, instances, clips: [], folders,
+              active_folder: activeFolder, playing_song: playingSong,
+              playhead: playingSong === activeFolder ? frame : (playheads[activeFolder] ?? 0),
+              osc_outputs: [], midi_lanes: [], midi_captures: [], midi_armed: [], midi_recording: false,
+            };
+          case 'transport':
+            return {
+              frame, state, epoch: 1, timecode: tc(frame), rate: '30',
+              forwarded: 0, dropped_safe: 0, held: 0, transport_mode: 'safe',
+              playing_song: playingSong,
+              playhead: playingSong === activeFolder ? frame : (playheads[activeFolder] ?? 0),
+              revision,
+            };
+          case 'cues':
+            return {
+              revision, media_revision: 0, cues, instances, clips: [], folders,
+              active_folder: activeFolder, playing_song: playingSong,
+              playhead: playingSong === activeFolder ? frame : (playheads[activeFolder] ?? 0),
+            };
+          case 'ltc_status':
+            return { running: false, chase: false, frames: 0, rejected: 0, live: false, peak: 0, chase_state: 'off' };
+          case 'select_folder':
+            activeFolder = args.id;
+            revision += 1;
+            return;
+          case 'audio_start':
+            return true;
+          case 'transport_play':
+            if (playingSong !== activeFolder) {
+              playingSong = activeFolder;
+              frame = playheads[activeFolder] ?? 0;
+            }
+            state = 'playing';
+            return;
+          case 'transport_pause':
+            if (state === 'playing' && playingSong) {
+              playheads[playingSong] = frame;
+              state = 'paused';
+            }
+            return;
+          case 'transport_stop':
+            if (playingSong) playheads[playingSong] = 0;
+            frame = 0;
+            playingSong = null;
+            state = 'stopped';
+            return;
+          case 'get_master_db': return 0;
+          case 'available_rates': return [{ num: 30, den: 1, label: '30', drop_frame_capable: false }];
+          case 'project_status': return { package: null, dirty: false, revision: '1', name: 'Test', cue_count: 3, media_count: 0, rate: '30', drop_frame: false };
+          case 'recovery_available': return false;
+          case 'can_undo': return { undo: false, redo: false, depth: 0 };
+          case 'resolume_map': return { clips: [] };
+          case 'audio_devices':
+          case 'ltc_devices':
+          case 'midi_ports':
+          case 'library': return [];
+          case 'midi_learn_status': return null;
+          case 'osc_status': return { state: 'off' };
+          case 'midi_status': return { active: false, recording: false, ports: [], armed: [], received: 0, ignored: 0, open_controls: 0 };
+          default: return {};
+        }
+      },
+    };
+  };
+  return withBrowser(async ({ js, call, until, wait }) => {
+    await call('Page.navigate', { url: 'http://127.0.0.1:5193/mini.html' });
+    await until('!!document.querySelector("[data-testid=mini-song-a]")');
+
+    // Initially A is both playing and selected: icon-only badges, no "PHÁT"/"XEM" text.
+    await until('document.querySelector("[data-testid=mini-song-a]").classList.contains("playing")');
+    assert.equal(await js('document.querySelector("[data-testid=mini-song-a]").classList.contains("sel")'), true);
+    assert.equal(await js('!!document.querySelector("[data-testid=mini-song-playing-a]")'), true);
+    assert.equal(await js('!!document.querySelector("[data-testid=mini-song-viewing-a]")'), true);
+    assert.equal(await js('document.querySelector("[data-testid=mini-song-a]").textContent.trim()'), '▶Bài A');
+
+    // Bug 1: Select B while A is playing -> B's timeline must stay still, A stays green playing, B becomes amber selected.
+    await js('document.querySelector("[data-testid=mini-song-b]").click()');
+    await until('document.querySelector("[data-testid=mini-song-b]").classList.contains("sel")');
+    assert.equal(await js('document.querySelector("[data-testid=mini-song-a]").classList.contains("playing")'), true);
+    assert.equal(await js('document.querySelector("[data-testid=mini-song-a]").classList.contains("sel")'), false);
+    assert.equal(await js('document.querySelector("[data-testid=mini-song-b]").classList.contains("playing")'), false);
+    assert.equal(await js('!!document.querySelector("[data-testid=mini-song-playing-a]")'), true);
+    assert.equal(await js('!!document.querySelector("[data-testid=mini-song-viewing-b]")'), true);
+    assert.equal(await js('!!document.querySelector("[data-testid=mini-song-viewing-c]")'), false);
+
+    const ph1 = await js('document.querySelector("[data-testid=mini-playhead]").style.left');
+    const viewTc1 = await js('document.querySelector("[data-testid=mini-view-tc]").textContent');
+    const liveTc1 = await js('document.querySelector("[data-testid=mini-tc]").textContent');
+    await wait(240);
+    const ph2 = await js('document.querySelector("[data-testid=mini-playhead]").style.left');
+    const viewTc2 = await js('document.querySelector("[data-testid=mini-view-tc]").textContent');
+    const liveTc2 = await js('document.querySelector("[data-testid=mini-tc]").textContent');
+    assert.equal(viewTc1, '00:00:00:00');
+    assert.equal(viewTc2, '00:00:00:00');
+    assert.equal(ph2, ph1, 'viewed playhead of non-playing song must stand still');
+    assert.notEqual(liveTc2, liveTc1, 'background playing song clock keeps advancing');
+
+    // Bug 2: Stop A, switch to C in Mini, press Play -> must play C, not A!
+    await js('document.querySelector("[data-testid=mini-stop]").click()');
+    await until('!document.querySelector("[data-testid=mini-song-a]").classList.contains("playing")');
+    await js('document.querySelector("[data-testid=mini-song-c]").click()');
+    await until('document.querySelector("[data-testid=mini-song-c]").classList.contains("sel")');
+    await js('document.querySelector("[data-testid=mini-play]").click()');
+    await until('document.querySelector("[data-testid=mini-song-c]").classList.contains("playing")');
+    assert.deepEqual(await js('(() => { const s = window.miniMockState(); return [s.activeFolder, s.playingSong, s.state]; })()'), ['c', 'c', 'playing']);
+    const cView1 = await js('document.querySelector("[data-testid=mini-view-tc]").textContent');
+    await wait(180);
+    const cView2 = await js('document.querySelector("[data-testid=mini-view-tc]").textContent');
+    assert.notEqual(cView2, cView1, 'timeline must advance on newly played song C');
+
+    // Pause -> C gets paused icon & class
+    await js('document.querySelector("[data-testid=mini-pause]").click()');
+    await until('document.querySelector("[data-testid=mini-song-c]").classList.contains("paused")');
+    assert.equal(await js('!!document.querySelector("[data-testid=mini-song-paused-c]")'), true);
+    assert.equal(await js('!!document.querySelector("[data-testid=mini-song-viewing-c]")'), true);
+  }, 1000, 620, `(${miniMock})()`);
+});

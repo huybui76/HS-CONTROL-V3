@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type AudioClipDto, type Cue, type CueInstance, type LaneInfo, type LtcStatus, type Snapshot } from './api';
-import { peakBinForClip } from './uiFormat';
+import { peakBinForClip, viewedFrame } from './uiFormat';
 import { describeOscTarget } from './oscTarget';
 import { NO_NEXT_CUE, clampScrollFrames, followScroll, miniWindowFrames, tcOf, visibleFramesFor } from './miniTimecode';
 import { labelStepSeconds, minorEvery } from './rulerStep';
@@ -28,21 +28,26 @@ export default function Mini() {
   const [ltc, setLtc] = useState<LtcStatus | null>(null);
   const [pinned, setPinned] = useState(false);
   const [err, setErr] = useState('');
-  const [viewSong, setViewSong] = useState<string | null>(null);
   const [span, setSpan] = useState<Span>(0);
   const [spanMenu, setSpanMenu] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [unit, setUnit] = useState(1);
   const [dragging, setDragging] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const pullSeq = useRef(0);
 
   const pull = useCallback(async () => {
     if (!api.isTauri) return;
+    const seq = ++pullSeq.current;
     try {
-      setSnap(await api.snapshot());
-      setLtc(await api.ltcStatus());
+      const [nextSnap, nextLtc] = await Promise.all([api.snapshot(), api.ltcStatus()]);
+      if (seq !== pullSeq.current) return;
+      setSnap(nextSnap);
+      setLtc(nextLtc);
       setErr('');
-    } catch (e) { setErr(String(e)); }
+    } catch (e) {
+      if (seq === pullSeq.current) setErr(String(e));
+    }
   }, []);
 
   useEffect(() => {
@@ -78,14 +83,30 @@ export default function Mini() {
   };
 
   const fps = snap?.rate ? Number.parseFloat(snap.rate) || FPS_FALLBACK : FPS_FALLBACK;
-  const frame = snap?.frame ?? 0;
+  const clockFrame = snap?.frame ?? 0;
   const playing = snap?.state === 'playing';
   const paused = snap?.state === 'paused';
   const live = (snap?.transport_mode ?? 'safe') === 'live';
 
-  // The mini shows the song being played, unless the operator picked one to look at.
-  const playingSong = snap?.playing_song ?? snap?.active_folder ?? null;
-  const song = viewSong ?? playingSong;
+  // The mini shares the single core `active_folder` selection and `playing_song`
+  // state with the main window. When viewing a song that is not the one playing,
+  // its timeline and playhead stay at its own remembered position.
+  const playingSong = snap?.playing_song ?? null;
+  const song = snap?.active_folder ?? snap?.folders?.[0]?.id ?? null;
+  const viewFrame = song ? viewedFrame(clockFrame, song, playingSong, snap?.playhead) : 0;
+  const otherPlaying = Boolean(playingSong && song && playingSong !== song);
+  const playingSongName = (snap?.folders ?? []).find((f) => f.id === playingSong)?.name ?? playingSong ?? '';
+
+  const selectSong = (id: string) => {
+    if (id === song) return;
+    setSelected(new Set());
+    void act(() => api.selectFolder(id));
+  };
+
+  const doPlay = () => act(async () => {
+    try { await api.audioStart(null); } catch { /* audio device may be unavailable */ }
+    await api.play();
+  });
 
   const cues = useMemo(() => snap?.cues ?? [], [snap]);
   const cueById = useMemo(() => {
@@ -105,16 +126,16 @@ export default function Mini() {
 
   /** The next appearance that has not started yet. */
   const next = useMemo(
-    () => mine.filter((i) => i.enabled && i.start_frame > frame)
+    () => mine.filter((i) => i.enabled && i.start_frame > viewFrame)
                .sort((a, b) => a.start_frame - b.start_frame)[0] ?? null,
-    [mine, frame]);
+    [mine, viewFrame]);
 
   /** Remaining show time, measured exactly the way the main window does. */
   const remaining = useMemo(() => {
     const last = mine.filter((i) => i.enabled)
       .reduce((m, i) => Math.max(m, i.start_frame + i.duration_frames), 0);
-    return Math.max(0, last - frame);
-  }, [mine, frame]);
+    return Math.max(0, last - viewFrame);
+  }, [mine, viewFrame]);
 
   const lanes: LaneInfo[] = useMemo(() => {
     const f = (snap?.folders ?? []).find((x) => x.id === song);
@@ -230,8 +251,8 @@ export default function Mini() {
       return;
     }
     if (drag.current) return;
-    setScrollF((s) => followScroll(s, frame, windowFrames, maxScrollF));
-  }, [frame, windowFrames, maxScrollF, span]);
+    setScrollF((s) => followScroll(s, viewFrame, windowFrames, maxScrollF));
+  }, [viewFrame, windowFrames, maxScrollF, span]);
 
   /** Picking a new span re-centres the window on the playhead once. */
   const spanRef = useRef(span);
@@ -239,8 +260,18 @@ export default function Mini() {
     if (spanRef.current === span) return;
     spanRef.current = span;
     if (span === 0) { setScrollF(0); return; }
-    setScrollF(clampScrollFrames(Math.round(frame - windowFrames * 0.3), maxScrollF));
-  }, [span, frame, windowFrames, maxScrollF]);
+    setScrollF(clampScrollFrames(Math.round(viewFrame - windowFrames * 0.3), maxScrollF));
+  }, [span, viewFrame, windowFrames, maxScrollF]);
+
+  /** Switching songs resets block selection and aligns scroll to that song's playhead. */
+  const songRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (songRef.current === song) return;
+    songRef.current = song;
+    setSelected(new Set());
+    if (span === 0) { setScrollF(0); return; }
+    setScrollF(clampScrollFrames(Math.round(viewFrame - windowFrames * 0.3), maxScrollF));
+  }, [song, span, viewFrame, windowFrames, maxScrollF]);
 
   /**
    * Which lane a pointer is over.
@@ -344,15 +375,22 @@ export default function Mini() {
     >
       {/* Row 1 — three timecode cards */}
       <div className="m2-tcrow">
-        <div className="m2-card now">
-          <span className="lbl">HIỆN TẠI</span>
+        <div className={`m2-card now${otherPlaying ? ' other' : ''}`}>
+          <span className="lbl">
+            HIỆN TẠI
+            {otherPlaying && (
+              <span className="m2-now-tag" data-testid="mini-playing-other">
+                · {paused ? 'TẠM DỪNG' : 'ĐANG PHÁT'}: {playingSongName}
+              </span>
+            )}
+          </span>
           <span className="big" data-testid="mini-tc">{tc}</span>
         </div>
         <div className="m2-card next">
           <span className="lbl">CUE TIẾP THEO</span>
           <span className="big">
             <span data-testid="mini-next-eta">
-              {next ? tcOf(Math.max(0, next.start_frame - frame), fps, true) : NO_NEXT_CUE}
+              {next ? tcOf(Math.max(0, next.start_frame - viewFrame), fps, true) : NO_NEXT_CUE}
             </span>
             <span className="nm" data-testid="mini-next-name">
               {next ? nameOf(next.cue_id) : 'không còn cue nào'}
@@ -383,7 +421,7 @@ export default function Mini() {
           <button className="home" title="Về đầu" data-testid="mini-home"
                   onClick={(e) => pressWithFlash(e.currentTarget, 'home', () => { void act(() => api.seek(0)); })}>⏮</button>
           <button className={`play ${playing ? 'on' : ''}`} title="Phát" data-testid="mini-play"
-                  onClick={(e) => pressWithFlash(e.currentTarget, 'play', () => { void act(() => api.play()); })}>▶</button>
+                  onClick={(e) => pressWithFlash(e.currentTarget, 'play', () => { void doPlay(); })}>▶</button>
           <button className={`pause ${paused ? 'on' : ''}`} title="Tạm dừng" data-testid="mini-pause"
                   onClick={(e) => pressWithFlash(e.currentTarget, 'pause', () => { void act(() => api.pause()); })}>❚❚</button>
           <button className="stop" title="Dừng" data-testid="mini-stop"
@@ -408,13 +446,47 @@ export default function Mini() {
       {/* Row 3 — Bài buttons (two rows, scrolls) + tools */}
       <div className="m2-row3">
         <div className="m2-songs" data-testid="mini-songs">
-          {(snap?.folders ?? []).map((f) => (
-            <span key={f.id}
-                  className={`m2-song ${f.id === song ? 'sel' : ''}`}
-                  data-testid={`mini-song-${f.id}`}
-                  title={f.name}
-                  onClick={() => setViewSong(f.id)}>{f.name}</span>
-          ))}
+          {(snap?.folders ?? []).map((f) => {
+            const isSel = f.id === song;
+            const isPlaying = f.id === playingSong && playing;
+            const isPaused = f.id === playingSong && paused;
+            return (
+              <span key={f.id}
+                    className={
+                      'm2-song'
+                      + (isSel ? ' sel' : '')
+                      + (isPlaying ? ' playing' : isPaused ? ' paused' : '')
+                    }
+                    data-testid={`mini-song-${f.id}`}
+                    title={
+                      f.name
+                      + (isPlaying ? ' · Đang phát' : isPaused ? ' · Tạm dừng' : '')
+                      + (isSel ? ' · Đang xem' : '')
+                    }
+                    onClick={() => selectSong(f.id)}>
+                {(isPlaying || isPaused || isSel) && (
+                  <span className="m2-song-icons" aria-hidden="true">
+                    {isPlaying && (
+                      <span className="m2-sico play" data-testid={`mini-song-playing-${f.id}`}>▶</span>
+                    )}
+                    {isPaused && (
+                      <span className="m2-sico pause" data-testid={`mini-song-paused-${f.id}`}>❚❚</span>
+                    )}
+                    {isSel && (
+                      <span className="m2-sico view" data-testid={`mini-song-viewing-${f.id}`}>
+                        <svg width="1em" height="1em" viewBox="0 0 16 16">
+                          <path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8 12.1 12.2 8 12.2 1.5 8 1.5 8Z"
+                                fill="none" stroke="currentColor" strokeWidth="1.5" />
+                          <circle cx="8" cy="8" r="1.8" fill="currentColor" />
+                        </svg>
+                      </span>
+                    )}
+                  </span>
+                )}
+                <span className="m2-song-name">{f.name}</span>
+              </span>
+            );
+          })}
         </div>
 
         <div className="m2-tools">
@@ -431,7 +503,15 @@ export default function Mini() {
       {/* Timeline */}
       <div className="m2-tl">
         <div className="m2-tlhead">
-          <span className="nm" data-testid="mini-song-name">{songName}</span>
+          <span className={`nm${playing && playingSong === song ? ' live' : ''}`}
+                data-testid="mini-song-name">{songName}</span>
+          <span className="m2-vtc" data-testid="mini-view-tc">{tcOf(viewFrame, fps)}</span>
+          {otherPlaying && (
+            <span className={`m2-bgplay${paused ? ' paused' : ''}`} data-testid="mini-bg-playing">
+              <span aria-hidden="true">{paused ? '❚❚' : '▶'}</span>
+              <span>{playingSongName}</span>
+            </span>
+          )}
           <span className="sp" onClick={(e) => e.stopPropagation()}>
             <button className="m2-zbtn" data-testid="mini-span"
                     title="Chọn khung thời gian hiển thị"
@@ -549,8 +629,8 @@ export default function Mini() {
 
           {/* The playhead stops at the bottom of the last lane. It is drawn from a
               measured height, so it follows whatever the lanes actually became. */}
-          <div className="m2-ph" style={{
-            left: headerW + (frame - scrollF) * pxPerFrame,
+          <div className="m2-ph" data-testid="mini-playhead" style={{
+            left: headerW + (viewFrame - scrollF) * pxPerFrame,
             height: rulerH + lanesH,
           }} />
         </div>
