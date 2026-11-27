@@ -161,23 +161,26 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .mini *{box-sizing:border-box}
 
 /* row 1: the three timecode cards */
-.m2-tcrow{display:flex;gap:calc(8px * var(--u, 1));flex:none}
-.m2-card{flex:1;min-width:0;display:flex;flex-direction:column;gap:calc(2px * var(--u, 1));
+.m2-tcrow{display:flex;gap:calc(8px * var(--u, 1));flex:none;align-items:stretch}
+.m2-card{display:flex;flex-direction:column;gap:calc(2px * var(--u, 1));
   background:#0b1424;border:calc(2px * var(--u, 1)) solid #2f4a7d;
-  border-radius:calc(6px * var(--u, 1));padding:calc(5px * var(--u, 1)) calc(9px * var(--u, 1))}
+  border-radius:calc(6px * var(--u, 1));padding:calc(5px * var(--u, 1)) calc(10px * var(--u, 1))}
+.m2-card.now,.m2-card.rem{flex:0 0 auto}
+.m2-card.next{flex:1 1 0;min-width:0}
 .m2-card.now.other{border-color:#367855}
 .m2-card .lbl{font:800 calc(9px * var(--u, 1))/1 -apple-system;letter-spacing:calc(1.2px * var(--u, 1));
   color:#9fc0ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   display:flex;align-items:center;gap:calc(4px * var(--u, 1))}
+.m2-card.now .lbl{width:0;min-width:100%}
 .m2-now-tag{color:#7cf0ae;font-weight:800;letter-spacing:calc(.4px * var(--u, 1));
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .m2-card .big{font:800 calc(34px * var(--u, 1))/1 ui-monospace;color:#8fb4ff;
   letter-spacing:-0.5px;white-space:nowrap;overflow:hidden;
   font-variant-numeric:tabular-nums}
-.m2-card.next .big{font-size:calc(23px * var(--u, 1));display:flex;align-items:center;
-  gap:calc(9px * var(--u, 1));min-width:0}
-.m2-card.next .big .nm{font:800 calc(16px * var(--u, 1)) -apple-system;color:#9fe0ff;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.m2-card.next .big{font-size:calc(23px * var(--u, 1));display:flex;align-items:baseline;
+  gap:calc(8px * var(--u, 1));min-width:0}
+.m2-card.next .big .nm{font:800 calc(13.5px * var(--u, 1)) -apple-system;color:#9fe0ff;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
 .m2-card.rem{border-color:#2f7d52;background:#0a1a13}
 .m2-card.rem .lbl{color:#9be8bd}
 .m2-card.rem .big{color:#3ddc84}
@@ -313,6 +316,14 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   border-radius:calc(4px * var(--u, 1));padding:calc(2px * var(--u, 1)) calc(7px * var(--u, 1));
   white-space:nowrap}
 .m2-bgplay.paused{color:#ffd58a;background:rgba(224,169,62,.12);border-color:rgba(224,169,62,.45)}
+.m2-nudge{display:inline-flex;align-items:center;gap:calc(4px * var(--u, 1));
+  border-left:1px solid #283449;padding-left:calc(8px * var(--u, 1));margin-left:calc(2px * var(--u, 1));flex:none}
+.m2-nudge .nlbl{font:800 calc(8px * var(--u, 1))/1 -apple-system;letter-spacing:calc(1.1px * var(--u, 1));
+  color:#8c98aa;margin-right:calc(2px * var(--u, 1))}
+.m2-nudge button{height:calc(21px * var(--u, 1));min-width:calc(30px * var(--u, 1));
+  padding:0 calc(5px * var(--u, 1));border:1px solid #64503b;border-radius:calc(4px * var(--u, 1));
+  background:#24201c;color:#ffe1b9;font:700 calc(10.5px * var(--u, 1)) ui-monospace;cursor:pointer}
+.m2-nudge button:hover{background:#3b2e22;border-color:#dc9c59}
 .m2-tlhead .sp{margin-left:auto;display:flex;align-items:center;gap:calc(4px * var(--u, 1));
   position:relative;flex:none}
 .m2-zbtn{height:calc(22px * var(--u, 1));padding:0 calc(9px * var(--u, 1));
@@ -332,16 +343,18 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 
 .m2-board{position:relative;overflow:hidden;flex:1 1 0;min-height:0;
   display:flex;flex-direction:column}
+.m2-board.ph-hover,.m2-board.ph-hover .m2-lane,.m2-board.ph-hover .m2-lock{cursor:ew-resize}
 /* Empty track below the last lane, so the card ends at a lane edge, not mid-air. */
 .m2-rest{flex:1 1 0;min-height:0;position:relative;overflow:hidden}
 .m2-rest .gridline{position:absolute;top:0;bottom:0;width:1px;
   background:rgba(120,145,180,.10)}
 .m2-ruler{display:flex;height:calc(22px * var(--u, 1));border-bottom:1px solid #232c3b;flex:none}
 .m2-ruler .rh{width:calc(60px * var(--u, 1));flex:none;border-right:1px solid #232c3b}
-.m2-ruler .rt{position:relative;flex:1;overflow:hidden}
+.m2-ruler .rt{position:relative;flex:1;overflow:hidden;cursor:pointer}
+.m2-ruler .rt:hover{background:rgba(143,180,255,.06)}
 .m2-ruler .tlab{position:absolute;top:calc(3px * var(--u, 1));
   font:700 calc(11px * var(--u, 1)) ui-monospace;color:#8e9bad;
-  padding-left:calc(5px * var(--u, 1));white-space:nowrap}
+  padding-left:calc(5px * var(--u, 1));white-space:nowrap;pointer-events:none}
 
 /* Lanes keep a steady height and the board scrolls when there are more than fit.
    Stretching them to fill the window made five lanes each 130px tall, which pushed
@@ -407,6 +420,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 
 .m2-ph{position:absolute;top:0;width:calc(2px * var(--u, 1));background:#ff4d4d;
   z-index:6;pointer-events:none}
+.m2-ph.hover{background:#ff7070;box-shadow:0 0 calc(8px * var(--u, 1)) rgba(255,77,77,.85)}
 .m2-ph:before{content:"";position:absolute;top:0;left:calc(-3.5px * var(--u, 1));
   border-left:calc(4.5px * var(--u, 1)) solid transparent;
   border-right:calc(4.5px * var(--u, 1)) solid transparent;

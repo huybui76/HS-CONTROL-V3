@@ -94,6 +94,8 @@ export default function Mini() {
   const playingSong = snap?.playing_song ?? null;
   const song = snap?.active_folder ?? snap?.folders?.[0]?.id ?? null;
   const viewFrame = song ? viewedFrame(clockFrame, song, playingSong, snap?.playhead) : 0;
+  const [scrubFrame, setScrubFrame] = useState<number | null>(null);
+  const displayFrame = scrubFrame ?? viewFrame;
   const otherPlaying = Boolean(playingSong && song && playingSong !== song);
   const playingSongName = (snap?.folders ?? []).find((f) => f.id === playingSong)?.name ?? playingSong ?? '';
 
@@ -126,16 +128,16 @@ export default function Mini() {
 
   /** The next appearance that has not started yet. */
   const next = useMemo(
-    () => mine.filter((i) => i.enabled && i.start_frame > viewFrame)
+    () => mine.filter((i) => i.enabled && i.start_frame > displayFrame)
                .sort((a, b) => a.start_frame - b.start_frame)[0] ?? null,
-    [mine, viewFrame]);
+    [mine, displayFrame]);
 
   /** Remaining show time, measured exactly the way the main window does. */
   const remaining = useMemo(() => {
     const last = mine.filter((i) => i.enabled)
       .reduce((m, i) => Math.max(m, i.start_frame + i.duration_frames), 0);
-    return Math.max(0, last - viewFrame);
-  }, [mine, viewFrame]);
+    return Math.max(0, last - displayFrame);
+  }, [mine, displayFrame]);
 
   const lanes: LaneInfo[] = useMemo(() => {
     const f = (snap?.folders ?? []).find((x) => x.id === song);
@@ -250,9 +252,9 @@ export default function Mini() {
       setScrollF((s) => (s === 0 ? s : 0));
       return;
     }
-    if (drag.current) return;
-    setScrollF((s) => followScroll(s, viewFrame, windowFrames, maxScrollF));
-  }, [viewFrame, windowFrames, maxScrollF, span]);
+    if (drag.current || phDrag.current) return;
+    setScrollF((s) => followScroll(s, displayFrame, windowFrames, maxScrollF));
+  }, [displayFrame, windowFrames, maxScrollF, span]);
 
   /** Picking a new span re-centres the window on the playhead once. */
   const spanRef = useRef(span);
@@ -260,8 +262,8 @@ export default function Mini() {
     if (spanRef.current === span) return;
     spanRef.current = span;
     if (span === 0) { setScrollF(0); return; }
-    setScrollF(clampScrollFrames(Math.round(viewFrame - windowFrames * 0.3), maxScrollF));
-  }, [span, viewFrame, windowFrames, maxScrollF]);
+    setScrollF(clampScrollFrames(Math.round(displayFrame - windowFrames * 0.3), maxScrollF));
+  }, [span, displayFrame, windowFrames, maxScrollF]);
 
   /** Switching songs resets block selection and aligns scroll to that song's playhead. */
   const songRef = useRef<string | null>(null);
@@ -269,6 +271,7 @@ export default function Mini() {
     if (songRef.current === song) return;
     songRef.current = song;
     setSelected(new Set());
+    setScrubFrame(null);
     if (span === 0) { setScrollF(0); return; }
     setScrollF(clampScrollFrames(Math.round(viewFrame - windowFrames * 0.3), maxScrollF));
   }, [song, span, viewFrame, windowFrames, maxScrollF]);
@@ -341,6 +344,91 @@ export default function Mini() {
     setDragging(null);
   };
 
+  // ---- ruler seek & playhead scrub -----------------------------------------
+  //
+  // Matches the main timeline's rule: clicking/dragging on the ruler seeks, and
+  // hovering or dragging the playhead shows `ew-resize` and scrubs horizontally.
+  // Over the lanes, a cue block keeps priority over the 1 px playhead line; the
+  // playhead head in the ruler always grabs.
+  const phDrag = useRef(false);
+  const [phHover, setPhHover] = useState(false);
+  const [phScrubbing, setPhScrubbing] = useState(false);
+  const lastSeekSent = useRef<number | null>(null);
+
+  const frameFromClientX = (clientX: number): number => {
+    const el = boardRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    const x = Math.max(0, clientX - rect.left - headerW);
+    return Math.max(0, Math.round(scrollF + x / pxPerFrame));
+  };
+
+  const sendSeek = (target: number) => {
+    setScrubFrame(target);
+    if (lastSeekSent.current === target) return;
+    lastSeekSent.current = target;
+    void api.seek(target).catch((e) => setErr(String(e)));
+  };
+
+  const isOnPlayhead = (e: React.PointerEvent): boolean => {
+    const el = boardRef.current;
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (x < headerW) return false;
+    const phX = headerW + (displayFrame - scrollF) * pxPerFrame;
+    const effRulerH = rulerH || (rulerRef.current?.offsetHeight ?? 22);
+    if (y >= 0 && y <= effRulerH + 6 && Math.abs(x - phX) <= 7) return true;
+    if ((e.target as HTMLElement).closest('.m2-blk')) return false;
+    const effLanesH = lanesH || laneRefs.current.reduce((a, r) => a + (r?.offsetHeight ?? 0), 0);
+    return y > effRulerH && y <= effRulerH + effLanesH && Math.abs(x - phX) <= 6;
+  };
+
+  const isOnRulerTrack = (e: React.PointerEvent): boolean => {
+    const el = boardRef.current;
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const effRulerH = rulerH || (rulerRef.current?.offsetHeight ?? 22);
+    return x >= headerW && y >= 0 && y <= effRulerH;
+  };
+
+  const onBoardPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0 || drag.current) return;
+    if (!isOnRulerTrack(e) && !isOnPlayhead(e)) return;
+    e.preventDefault();
+    phDrag.current = true;
+    setPhScrubbing(true);
+    setPhHover(true);
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    sendSeek(frameFromClientX(e.clientX));
+  };
+
+  const onBoardPointerMove = (e: React.PointerEvent) => {
+    if (phDrag.current) {
+      sendSeek(frameFromClientX(e.clientX));
+      return;
+    }
+    if (e.buttons === 0 && !drag.current) {
+      setPhHover(isOnPlayhead(e));
+    }
+  };
+
+  const endPhDrag = () => {
+    if (!phDrag.current) return;
+    phDrag.current = false;
+    setPhScrubbing(false);
+    setPhHover(false);
+    const finalFrame = lastSeekSent.current;
+    lastSeekSent.current = null;
+    setScrubFrame(null);
+    if (finalFrame !== null) {
+      void act(() => api.seek(finalFrame));
+    }
+  };
+
   // ---- clipboard on the selection ------------------------------------------
   const ids = [...selected];
   const clipIds = ids.filter((id) => (snap?.clips ?? []).some((c) => c.id === id));
@@ -390,9 +478,9 @@ export default function Mini() {
           <span className="lbl">CUE TIẾP THEO</span>
           <span className="big">
             <span data-testid="mini-next-eta">
-              {next ? tcOf(Math.max(0, next.start_frame - viewFrame), fps, true) : NO_NEXT_CUE}
+              {next ? tcOf(Math.max(0, next.start_frame - displayFrame), fps) : NO_NEXT_CUE}
             </span>
-            <span className="nm" data-testid="mini-next-name">
+            <span className="nm" data-testid="mini-next-name" title={next ? nameOf(next.cue_id) : undefined}>
               {next ? nameOf(next.cue_id) : 'không còn cue nào'}
             </span>
           </span>
@@ -505,7 +593,26 @@ export default function Mini() {
         <div className="m2-tlhead">
           <span className={`nm${playing && playingSong === song ? ' live' : ''}`}
                 data-testid="mini-song-name">{songName}</span>
-          <span className="m2-vtc" data-testid="mini-view-tc">{tcOf(viewFrame, fps)}</span>
+          <span className="m2-vtc" data-testid="mini-view-tc">{tcOf(displayFrame, fps)}</span>
+          <div className="m2-nudge" role="group" aria-label="Dịch playhead" data-testid="mini-nudge">
+            <span className="nlbl">DỊCH</span>
+            {([
+              ['minus-1', '−1', -1, 'Lùi 1 giây'],
+              ['minus-half', '−0.5', -0.5, 'Lùi 0,5 giây'],
+              ['plus-half', '+0.5', 0.5, 'Tiến 0,5 giây'],
+              ['plus-1', '+1', 1, 'Tiến 1 giây'],
+            ] as const).map(([id, label, seconds, title]) => (
+              <button
+                key={id}
+                type="button"
+                data-testid={`mini-nudge-${id}`}
+                title={title}
+                onClick={() => { void act(() => api.nudge(seconds)); }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {otherPlaying && (
             <span className={`m2-bgplay${paused ? ' paused' : ''}`} data-testid="mini-bg-playing">
               <span aria-hidden="true">{paused ? '❚❚' : '▶'}</span>
@@ -531,16 +638,23 @@ export default function Mini() {
           </span>
         </div>
 
-        <div className="m2-board" ref={boardRef} data-testid="mini-board"
+        <div className={`m2-board${phHover || phScrubbing ? ' ph-hover' : ''}`}
+             ref={boardRef}
+             data-testid="mini-board"
+             onPointerDown={onBoardPointerDown}
+             onPointerMove={onBoardPointerMove}
+             onPointerUp={endPhDrag}
+             onPointerCancel={endPhDrag}
+             onPointerLeave={() => { if (!phDrag.current) setPhHover(false); }}
              onWheel={(e) => {
                if (maxScrollF <= 0) return;
                const dx = e.deltaX !== 0 ? e.deltaX : e.deltaY;
                if (!dx) return;
                setScrollF((s) => Math.max(0, Math.min(maxScrollF, s + dx / pxPerFrame)));
              }}>
-          <div className="m2-ruler" ref={rulerRef}>
+          <div className="m2-ruler" ref={rulerRef} data-testid="mini-ruler">
             <div className="rh" />
-            <div className="rt">
+            <div className="rt" data-testid="mini-ruler-track" title="Bấm hoặc kéo để nhảy tới thời điểm này">
               {rulerLabels.map((s) => (
                 <span key={s} className="tlab"
                       style={{ left: (s * fps - scrollF) * pxPerFrame }}>
@@ -629,8 +743,8 @@ export default function Mini() {
 
           {/* The playhead stops at the bottom of the last lane. It is drawn from a
               measured height, so it follows whatever the lanes actually became. */}
-          <div className="m2-ph" data-testid="mini-playhead" style={{
-            left: headerW + (viewFrame - scrollF) * pxPerFrame,
+          <div className={`m2-ph${phHover || phScrubbing ? ' hover' : ''}`} data-testid="mini-playhead" style={{
+            left: headerW + (displayFrame - scrollF) * pxPerFrame,
             height: rulerH + lanesH,
           }} />
         </div>

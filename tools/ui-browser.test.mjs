@@ -858,6 +858,22 @@ test('Mini keeps non-playing timeline still, plays viewed song after stop, and h
             playingSong = null;
             state = 'stopped';
             return;
+          case 'transport_seek':
+            if (playingSong && playingSong !== activeFolder) {
+              playheads[activeFolder] = args.frame;
+            } else {
+              playheads[activeFolder] = args.frame;
+              frame = args.frame;
+            }
+            return;
+          case 'transport_nudge': {
+            const delta = Math.round((args.seconds ?? 0) * 30);
+            const cur = playingSong === activeFolder ? frame : (playheads[activeFolder] ?? 0);
+            const nextF = Math.max(0, cur + delta);
+            playheads[activeFolder] = nextF;
+            if (!playingSong || playingSong === activeFolder) frame = nextF;
+            return;
+          }
           case 'get_master_db': return 0;
           case 'available_rates': return [{ num: 30, den: 1, label: '30', drop_frame_capable: false }];
           case 'project_status': return { package: null, dirty: false, revision: '1', name: 'Test', cue_count: 3, media_count: 0, rate: '30', drop_frame: false };
@@ -927,5 +943,44 @@ test('Mini keeps non-playing timeline still, plays viewed song after stop, and h
     await until('document.querySelector("[data-testid=mini-song-c]").classList.contains("paused")');
     assert.equal(await js('!!document.querySelector("[data-testid=mini-song-paused-c]")'), true);
     assert.equal(await js('!!document.querySelector("[data-testid=mini-song-viewing-c]")'), true);
+
+    // Row 1 clock cards: outer cards tight, middle card wider, no leading minus on next-cue ETA, 1-line name
+    const nextEta = await js('document.querySelector("[data-testid=mini-next-eta]").textContent');
+    assert.equal(nextEta.startsWith('−') || nextEta.startsWith('-'), false, 'no minus prefix on next cue countdown');
+    const cardWidths = await js(`(() => {
+      const [a, b, c] = ['.m2-card.now', '.m2-card.next', '.m2-card.rem'].map(s => document.querySelector(s).getBoundingClientRect().width);
+      return { now: a, next: b, rem: c, wrap: getComputedStyle(document.querySelector('[data-testid=mini-next-name]')).whiteSpace };
+    })()`);
+    assert.equal(cardWidths.next > cardWidths.now && cardWidths.next > cardWidths.rem, true);
+    assert.equal(cardWidths.wrap, 'nowrap');
+
+    // Nudge buttons (+1s, -0.5s) in timeline header
+    await js('document.querySelector("[data-testid=mini-seek-reset]")?.click()');
+    await js('document.querySelector("[data-testid=mini-home]").click()');
+    await until('document.querySelector("[data-testid=mini-view-tc]").textContent === "00:00:00:00"');
+    await js('document.querySelector("[data-testid=mini-nudge-plus-1]").click()');
+    await until('document.querySelector("[data-testid=mini-view-tc]").textContent === "00:00:01:00"');
+    await js('document.querySelector("[data-testid=mini-nudge-minus-half]").click()');
+    await until('document.querySelector("[data-testid=mini-view-tc]").textContent === "00:00:00:15"');
+
+    // Click on ruler track jumps playhead to target position
+    const rt = await js('(() => { const r = document.querySelector("[data-testid=mini-ruler-track]").getBoundingClientRect(); return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 }; })()');
+    await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: rt.x, y: rt.y, button: 'left', clickCount: 1 });
+    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rt.x, y: rt.y, button: 'left', clickCount: 1 });
+    await until('document.querySelector("[data-testid=mini-view-tc]").textContent !== "00:00:00:15"');
+    const afterRuler = await js('window.miniMockState().frame');
+    assert.equal(afterRuler > 400 && afterRuler < 500, true, `expected ~450 frames at mid-ruler, got ${afterRuler}`);
+
+    // Hover over playhead line shows ew-resize cursor and dragging scrubs playhead horizontally
+    const phBox = await js('(() => { const r = document.querySelector("[data-testid=mini-playhead]").getBoundingClientRect(); return { x: r.left + 1, y: r.top + r.height * 0.5, x2: r.left + 90 }; })()');
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: phBox.x, y: phBox.y });
+    await until('document.querySelector("[data-testid=mini-board]").classList.contains("ph-hover")');
+    assert.equal(await js('getComputedStyle(document.querySelector("[data-testid=mini-board]")).cursor'), 'ew-resize');
+    await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: phBox.x, y: phBox.y, button: 'left', clickCount: 1 });
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: phBox.x2, y: phBox.y, buttons: 1 });
+    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: phBox.x2, y: phBox.y, button: 'left', clickCount: 1 });
+    await wait(60);
+    const afterDrag = await js('window.miniMockState().frame');
+    assert.equal(afterDrag > afterRuler + 30, true, `expected playhead drag right from ${afterRuler} to >${afterRuler + 30}, got ${afterDrag}`);
   }, 1000, 620, `(${miniMock})()`);
 });
