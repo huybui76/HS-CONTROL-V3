@@ -105,6 +105,29 @@ pub fn output_names() -> Vec<String> {
     out
 }
 
+/// Select the computer microphone even when the system default is a USB input.
+pub fn built_in_input_name() -> Option<String> {
+    device_ids().into_iter().find_map(|id| unsafe {
+        let transport = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMaster,
+        };
+        let mut kind = 0_u32;
+        let mut size = mem::size_of::<u32>() as u32;
+        if AudioObjectGetPropertyData(id, &transport, 0, null(), &mut size, &mut kind as *mut _ as *mut _) != 0
+            || kind != kAudioDeviceTransportTypeBuiltIn { return None; }
+        let input = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMaster,
+        };
+        size = 0;
+        if AudioObjectGetPropertyDataSize(id, &input, 0, null(), &mut size) != 0 || size == 0 { return None; }
+        name_of(id)
+    })
+}
+
 /// Route system output to the named device, which is what activates it on macOS.
 pub fn set_default_output(name: &str) -> Result<(), String> {
     let id = device_ids().into_iter()

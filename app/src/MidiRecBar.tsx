@@ -6,7 +6,7 @@
 // is bound. Putting the record button in a tab meant the row it created was hidden.
 //
 // Recording comes from live status. Follow belongs to the timeline viewport.
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { api, type ResolumeMapDto, type Snapshot } from './api';
 
 interface Props {
@@ -15,6 +15,7 @@ interface Props {
   armedPorts: string[];
   recording: boolean;
   follow: boolean;
+  audioFollow: ReactNode;
   /** The cue currently learning, if any. */
   learning: string | null;
   /** The cue selected in the list, for `MAP` / `Bấm = bản OSC`. */
@@ -27,7 +28,7 @@ interface Props {
 }
 
 export default function MidiRecBar({
-  snap, armedPorts, recording, follow, learning, selectedCueId,
+  snap, armedPorts, recording, follow, audioFollow, learning, selectedCueId,
   onRecord, onFollow, onLearn, onScanResolume, onStatus,
 }: Props) {
   const [map, setMap] = useState<ResolumeMapDto | null>(null);
@@ -110,6 +111,8 @@ export default function MidiRecBar({
         title="Tự cuộn timeline theo playhead khi phát bài đang xem"
         onClick={onFollow}
       >FOLLOW</button>
+
+      {audioFollow}
 
       <span className="mr-spacer" />
       <span className="mr-read" data-testid="midi-rec-readout">

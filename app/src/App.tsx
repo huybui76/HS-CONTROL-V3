@@ -16,6 +16,7 @@ import DocumentImagesPanel from './DocumentImagesPanel';
 import CueListDrawer from './CueListDrawer';
 import MenuBar, { type ToolPanel } from './MenuBar';
 import MidiRecBar from './MidiRecBar';
+import AudioFollowControls from './AudioFollowControls';
 import { useSidebarWidths, SIDEBAR_DEFAULT } from './useSidebarWidths';
 import { readSideTab } from './sideTabs';
 import { oscPrefs } from './oscPrefs';
@@ -1011,11 +1012,14 @@ export default function App() {
             <span className="hint" data-testid="status">{status}</span>
           </div>
 
+          <AudioFollowControls snap={snap}>
+          {(audioControls, correction) => <>
           <MidiRecBar
             snap={snap}
             armedPorts={midiLive.ports}
             recording={midiLive.recording}
             follow={followTimeline}
+            audioFollow={audioControls}
             onFollow={() => setFollowTimeline((on) => !on)}
             learning={midiLive.learning}
             selectedCueId={selectedCueId(selected, snap.cues, instances)}
@@ -1061,9 +1065,12 @@ export default function App() {
                         onKeyDown={(e) => { if (e.code === 'Space') e.stopPropagation(); }}
                         onClick={() => void nudge(seconds)}>{label}</button>
               ))}
+              {correction}
             </div>
             <span className="lanebar-hint lanebar-tip">khoá/xoá ngay trong cột line</span>
           </div>
+          </>}
+          </AudioFollowControls>
 
           <div className="tlwrap">
             <Timeline

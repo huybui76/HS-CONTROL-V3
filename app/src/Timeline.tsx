@@ -275,7 +275,7 @@ export default function Timeline({
   const tool = toolProp ?? 'select';
   /** Where the razor would cut, while hovering in cut mode. */
   const [cutHint, setCutHint] = useState<{ id: string; x: number; w: number } | null>(null);
-  const [drawMs, setDrawMs] = useState(0);
+  const drawMetric = useRef<HTMLSpanElement>(null);
 
   /**
    * Cue definitions picked in the sidebar.
@@ -771,7 +771,8 @@ export default function Timeline({
       ctx.fillStyle = col;
       ctx.beginPath(); ctx.moveTo(px - 4, 0); ctx.lineTo(px + 4, 0); ctx.lineTo(px, 6); ctx.closePath(); ctx.fill();
     }
-    setDrawMs(performance.now() - t0);
+    // Report timing without scheduling a render from inside the draw effect.
+    if (drawMetric.current) drawMetric.current.textContent = (performance.now() - t0).toFixed(2);
 
   }, [size, scrollFrames, pxPerFrame, view, frame, selected, fps, xOf, ordered, cueById, linkedCues, ghosts, cutHint, clips, peaks, tracks, lanes, isPlayingSong, dropHint, envelopeDraft]);
 
@@ -1560,7 +1561,7 @@ export default function Timeline({
                   onClick={() => { onContextAction?.('delete'); setMenu(null); }}>Delete</button>
         </div>
       )}
-      {drawMs > 0 && <span data-testid="draw-ms" style={{ display: 'none' }}>{drawMs.toFixed(2)}</span>}
+      <span ref={drawMetric} data-testid="draw-ms" hidden />
     </div>
   );
 }

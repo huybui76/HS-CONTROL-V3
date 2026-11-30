@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 
 NAME="HS Control"
 VER="1.0.0"
-OUT="app/src-tauri/target/release/bundle/macos"
+OUT="${1:-app/src-tauri/target/release/bundle/macos}"
 BIN="app/src-tauri/target/release/showcontrol"
 ICNS="app/src-tauri/icons/icon.icns"
 APP="$OUT/$NAME.app"
@@ -42,6 +42,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+/usr/libexec/PlistBuddy -c "Merge app/src-tauri/Info.plist" "$APP/Contents/Info.plist"
 
 # Ad-hoc signature: LaunchServices refuses to register an unsigned bundle in
 # recent macOS versions, and an ad-hoc identity is enough for local use.

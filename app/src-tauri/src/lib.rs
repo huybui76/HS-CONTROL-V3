@@ -1,6 +1,7 @@
 //! Tauri shell. Contains NO timing logic: it translates commands into core
 //! intents and reads snapshots back. The core owns time.
 
+mod audio_follow;
 mod autosave;
 mod buffered_audio;
 mod convert;
@@ -270,6 +271,15 @@ impl AppState {
 }
 
 impl Inner {
+    fn nudge_active_playhead(&mut self, seconds: f64) -> bool {
+        let selected = self.project.active_folder_id.clone();
+        let epoch = self.engine.clock().epoch();
+        self.engine.nudge_playhead(&selected, seconds, self.chase_enabled);
+        let moved_transport = self.engine.clock().epoch() != epoch;
+        if moved_transport { self.publish_audio_position(); }
+        moved_transport
+    }
+
     fn publish_audio_position(&self) {
         let clock = self.engine.clock();
         if let Some(worker) = &self.audio_worker {
@@ -575,6 +585,8 @@ fn spawn_tick_thread(
         .spawn(move || {
             let mut sink = OscSink::new(log);
             let mut last_autosave = std::time::Instant::now();
+            let audio_follow = app.state::<audio_follow::Sessions>();
+            let mut last_audio_follow = last_autosave;
             loop {
                 let mut pending = PendingOsc::default();
                 let mut ltc_lost = false;
@@ -883,6 +895,11 @@ fn spawn_tick_thread(
                             ltc_lost = true;
                         }
                         _ => {}
+                    }
+                    let at = std::time::Instant::now();
+                    if at.duration_since(last_audio_follow) >= std::time::Duration::from_millis(100) {
+                        last_audio_follow = at;
+                        audio_follow.correct_automatically(&mut g, at);
                     }
                     g.publish_audio_position();
                     if g.audio_worker.is_none() { g.set_audible_now(); }
@@ -1535,12 +1552,7 @@ fn transport_seek(st: State<AppState>, frame: u64) {
 
 #[tauri::command]
 fn transport_nudge(st: State<AppState>, seconds: f64) {
-    let mut g = st.lock();
-    let selected = g.project.active_folder_id.clone();
-    let chasing = g.chase_enabled;
-    let epoch = g.engine.clock().epoch();
-    g.engine.nudge_playhead(&selected, seconds, chasing);
-    if g.engine.clock().epoch() != epoch { g.publish_audio_position(); }
+    st.lock().nudge_active_playhead(seconds);
 }
 
 #[tauri::command]
@@ -4583,6 +4595,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(audio_follow::Sessions::default())
         .manage(convert::ConvertState::default())
         .manage(SaveAsState::default())
         .manage(document_images::DocumentStore::default())
@@ -4609,6 +4622,10 @@ pub fn run() {
             transport, cues, main_set_pinned, mini_toggle, mini_set_pinned, monitor_toggle, monitor_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip, audio_devices, audio_set_device,
+            audio_follow::audio_follow_inputs, audio_follow::audio_follow_start,
+            audio_follow::audio_follow_stop, audio_follow::audio_follow_status,
+            audio_follow::audio_follow_apply, audio_follow::audio_follow_set_auto,
+            audio_follow::audio_follow_set_range,
             preview_play, preview_stop, preview_speed,
             osc_listen_start, osc_listen_stop, osc_listen_status, osc_in_log,
             osc_bindings, osc_bind, osc_unbind, osc_bind_defaults, remote_actions,

@@ -147,6 +147,24 @@ export interface TransportSnap {
 
 export interface LtcDevice { name: string; channels: number; sample_rate: number; }
 
+export type AudioFollowSource = 'aux' | 'mic';
+export interface AudioFollowReading {
+  position_seconds: number; offset_ms: number; epoch: number;
+  range_seconds: number; synchronized: boolean;
+}
+export type AudioFollowStatus = { last_match: AudioFollowReading | null } & (
+  | { phase: 'preparing' | 'waiting' | 'listening' | 'no_signal' | 'uncertain' | 'locked' }
+  | { phase: 'error'; message: string }
+);
+export interface AudioFollowInputs {
+  microphone: string | null;
+  aux: { name: string; channels: number }[];
+}
+export interface AudioFollowRequest {
+  source: AudioFollowSource; song: string; device: string; channel: number;
+  clipId: string | null; file: string | null; rangeSeconds: number;
+}
+
 export interface LtcStatus {
   running: boolean; chase: boolean; device?: string; sample_rate?: number;
   channels?: number; timecode?: string | null; frames: number; rejected: number;
@@ -595,6 +613,14 @@ export const api = {
   setMasterDb: (db: number) => call<number>('set_master_db', { db }),
   getMasterDb: () => call<number>('get_master_db'),
   ltcDevices: () => call<LtcDevice[]>('ltc_devices'),
+  audioFollowInputs: () => call<AudioFollowInputs>('audio_follow_inputs'),
+  audioFollowStart: (request: AudioFollowRequest) => call<AudioFollowStatus>('audio_follow_start', { request }),
+  audioFollowStop: (source: AudioFollowSource) => call<void>('audio_follow_stop', { source }),
+  audioFollowStatus: () => call<[AudioFollowStatus | null, AudioFollowStatus | null]>('audio_follow_status'),
+  audioFollowApply: (source: AudioFollowSource, reading: AudioFollowReading) =>
+    call<boolean>('audio_follow_apply', { source, epoch: reading.epoch, offsetMs: reading.offset_ms }),
+  audioFollowSetAuto: (enabled: boolean) => call<void>('audio_follow_set_auto', { enabled }),
+  audioFollowSetRange: (seconds: number) => call<void>('audio_follow_set_range', { seconds }),
   ltcStart: (device: string, chase?: boolean) =>
     call<{ device: string; sample_rate: number; channels: number }>('ltc_start', { device, chase }),
   ltcStop: () => call<void>('ltc_stop'),

@@ -202,6 +202,15 @@ impl ShowClock {
     pub fn seconds(&self) -> f64 {
         self.position().to_seconds(self.rate)
     }
+
+    /// Sub-frame clock position at the timestamp of a captured audio sample.
+    pub fn seconds_at(&self, at: Instant) -> f64 {
+        self.position_units_at(at) as f64 / RES as f64 / self.rate.as_f64()
+    }
+
+    pub fn sample_is_current(&self, epoch: u64, captured_at: Instant) -> bool {
+        self.state.is_running() && self.epoch == epoch && captured_at >= self.anchor_at
+    }
 }
 
 #[cfg(test)]

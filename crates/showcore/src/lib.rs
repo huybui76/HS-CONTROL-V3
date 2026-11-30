@@ -9,6 +9,7 @@
 
 pub mod anchor_audit;
 pub mod audio;
+pub mod audio_follow;
 pub mod clock;
 pub mod cue_list;
 pub mod edit;
