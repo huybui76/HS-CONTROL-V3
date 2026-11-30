@@ -128,6 +128,15 @@ impl MidiRecorder {
 
     pub fn is_open(&self, key: &MidiControlKey) -> bool { self.open.contains_key(key) }
 
+    pub fn fader_value(&self, key: &MidiControlKey) -> Option<u8> {
+        match key.kind {
+            MidiControlKind::ControlChange | MidiControlKind::PitchBend => {
+                self.open.get(key).map(|stroke| stroke.value_end)
+            }
+            _ => None,
+        }
+    }
+
     /// Feed one event.
     pub fn feed(&mut self, ev: &MidiInEvent, frame: u64) -> RecorderOutput {
         let key = ev.key();

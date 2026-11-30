@@ -53,6 +53,8 @@ interface Props {
 
 export default function MenuBar(p: Props) {
   const [open, setOpen] = useState<string | null>(null);
+  const [pinned, setPinned] = useState(false);
+  const [pinPending, setPinPending] = useState(false);
   const [saveSlot, setSaveSlot] = useState<HTMLSpanElement | null>(null);
   const [rates, setRates] = useState<
     { num: number; den: number; label: string; df: boolean }[]
@@ -289,7 +291,22 @@ export default function MenuBar(p: Props) {
               })}
             </select>
           </span>
-          <span className="chip2 mono opt-tc">{p.snap.timecode}</span>
+          <button type="button" className={`m2-pin main-pin${pinned ? ' on' : ''}`}
+                  data-testid="main-pin" aria-label="Ghim cửa sổ chính" aria-pressed={pinned}
+                  title={pinned ? 'Bỏ ghim cửa sổ chính' : 'Ghim cửa sổ chính trên cùng'}
+                  disabled={pinPending}
+                  onClick={async () => {
+                    const next = !pinned;
+                    setPinPending(true);
+                    try {
+                      if (api.isTauri) await api.mainSetPinned(next);
+                      setPinned(next);
+                    } catch (error) {
+                      p.onStatus(`Không đổi được chế độ ghim: ${error}`);
+                    } finally {
+                      setPinPending(false);
+                    }
+                  }}>📌</button>
           <button className="mini2" data-testid="mini-toggle"
                   onClick={() => { if (api.isTauri) void api.miniToggle(true); }}>
             <span className="sqm" />MINI

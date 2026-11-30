@@ -62,6 +62,7 @@ export default function App() {
   const documentQuitGuard = useRef<(() => Promise<boolean>) | null>(null);
   // Timeline view settings live here so the toolbar and the canvas agree on them.
   const [pxPerFrame, setPxPerFrame] = useState(4);
+  const [followTimeline, setFollowTimeline] = useState(false);
   // Lane height persists: it is the operator's viewing preference, not document
   // data, and a reset to 25px on every launch made the timeline look broken.
   const [rowHeight, setRowHeight] = useState(() => {
@@ -1014,6 +1015,8 @@ export default function App() {
             snap={snap}
             armedPorts={midiLive.ports}
             recording={midiLive.recording}
+            follow={followTimeline}
+            onFollow={() => setFollowTimeline((on) => !on)}
             learning={midiLive.learning}
             selectedCueId={selectedCueId(selected, snap.cues, instances)}
             onRecord={(on) => {
@@ -1070,6 +1073,8 @@ export default function App() {
               peaks={peaks}
               frame={viewFrame}
               fps={fps}
+              followPlayhead={followTimeline && snap.state === 'playing'
+                && (!api.isTauri || playingSong === activeSong)}
               selected={selected}
               onSelect={setSelected}
               onSeek={seek}

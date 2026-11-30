@@ -464,15 +464,13 @@ export default function Mini() {
       {/* Row 1 — three timecode cards */}
       <div className="m2-tcrow">
         <div className={`m2-card now${otherPlaying ? ' other' : ''}`}>
-          <span className="lbl">
-            HIỆN TẠI
-            {otherPlaying && (
-              <span className="m2-now-tag" data-testid="mini-playing-other">
-                · {paused ? 'TẠM DỪNG' : 'ĐANG PHÁT'}: {playingSongName}
-              </span>
-            )}
-          </span>
+          <span className="lbl">HIỆN TẠI</span>
           <span className="big" data-testid="mini-tc">{tc}</span>
+          {otherPlaying && (
+            <span className="m2-now-tag" data-testid="mini-playing-other">
+              · {paused ? 'TẠM DỪNG' : 'ĐANG PHÁT'}: {playingSongName}
+            </span>
+          )}
         </div>
         <div className="m2-card next">
           <span className="lbl">CUE TIẾP THEO</span>

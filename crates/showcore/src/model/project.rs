@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::cue::Cue;
+use super::cue::{Cue, CueMode, OscArg};
 use super::instance::{is_audio_lane, is_cue_lane, CueInstance};
 use super::timeline::{Clip, Folder, TrackKind};
 use crate::time::Rate;
@@ -902,6 +902,11 @@ impl Project {
     /// else (which it cannot be, since addresses are unique per cue).
     pub fn drop_auto_cue_for_address(&mut self, keep_cue_id: &str, address: &str) -> Option<String> {
         let address = address.trim();
+        // A stand-alone parameter cue may own real takes. Clip auto-discovery
+        // duplicates are disposable; parameter recordings are not.
+        if crate::osc_in::ResolumeOpacity::from_address(address).is_some()
+            || crate::resolume_shortcuts::EffectControl::from_address(address).is_some()
+        { return None; }
         let song = self.cues.get(keep_cue_id)?.folder_id.as_deref();
         // `auto_created` is the discriminator, and it is exact: a cue this app made
         // for an echo is a recording cue, while anything the operator placed on a V
@@ -945,8 +950,7 @@ impl Project {
     /// may share one address without being merged, so the search covers *every* cue
     /// and a second inbound message never adds a duplicate row.
     ///
-    /// Only `connect` addresses qualify; a fader's address must not conjure a cue
-    /// on its own.
+    /// Fader samples are handled by the recorder while REC is armed.
     pub fn cue_for_inbound_connect(
         &mut self,
         song: &str,
@@ -968,6 +972,29 @@ impl Project {
         let _ = name;
         let label = command_address_label(address)
             .unwrap_or_else(|| name_from_address(address));
+        self.add_inbound_osc_cue(song, address, label, CueMode::Trigger, vec![OscArg::Int(1)])
+    }
+
+    pub fn cue_for_inbound_opacity(&mut self, song: &str, address: &str, value: u16) -> Option<String> {
+        let target = crate::osc_in::ResolumeOpacity::from_address(address)?;
+        if let Some(cue) = self.cue_for_address_in(song, address) {
+            return Some(cue.id.clone());
+        }
+        self.add_inbound_osc_cue(song, address.trim(), target.label(), CueMode::Float,
+            vec![OscArg::Float(f32::from(value) / 1000.0)])
+    }
+
+    pub fn cue_for_inbound_effect_button(&mut self, song: &str, address: &str, args: &[OscArg]) -> Option<String> {
+        if let Some(cue) = self.cue_for_address_in(song, address) {
+            return Some(cue.id.clone());
+        }
+        let target = crate::resolume_shortcuts::EffectControl::from_address(address)?;
+        self.add_inbound_osc_cue(song, address.trim(), target.label(), CueMode::Trigger, args.to_vec())
+    }
+
+    fn add_inbound_osc_cue(
+        &mut self, song: &str, address: &str, label: String, mode: CueMode, args: Vec<OscArg>,
+    ) -> Option<String> {
         let mut n = self.cues.len() + 1;
         let id = loop {
             let candidate = format!("osc-cue-{n}");
@@ -976,17 +1003,13 @@ impl Project {
         };
         const PALETTE: [&str; 6] = ["#46f0b0", "#e0492f", "#e07b2f", "#3fbf6a", "#4aa3e0", "#b06fe0"];
         let mut cue = crate::model::Cue::new(id.clone(), label);
-        cue.folder_id = Some(song.to_string());
         cue.osc_address = address.to_string();
         cue.auto_created = true;
-        cue.default_args = vec![crate::model::cue::OscArg::Int(1)];
+        cue.default_mode = mode;
+        cue.default_args = args;
         cue.default_duration_frames = self.rate.nominal().max(1) as u64;
         cue.color = PALETTE[self.cues.len() % PALETTE.len()].to_string();
-        self.cues.insert(id.clone(), cue);
-        if let Some(f) = self.folders.iter_mut().find(|f| f.id == song) {
-            f.children.push(id.clone());
-        }
-        self.revision += 1;
+        self.add_cue_to_folder(cue, song).ok()?;
         Some(id)
     }
 

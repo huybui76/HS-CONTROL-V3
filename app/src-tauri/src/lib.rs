@@ -102,7 +102,6 @@ pub struct AppState {
 pub struct Inner {
     pub engine: PlaybackEngine,
     pub project: Project,
-    pub next_id: u64,
     /// Where the project package lives (set by save/load/open).
     pub package: Option<std::path::PathBuf>,
     saved_hash: Option<String>,
@@ -170,6 +169,8 @@ pub struct Inner {
     pub open_presses: std::collections::HashMap<
         showcore::model::MidiControlKey, (String, Vec<String>, f64)>,
     capture_echoes: showcore::midi_record::CaptureEchoes,
+    opacity_takes: std::collections::HashMap<String, resolume_capture::OpacityTake>,
+    effect_buttons: showcore::resolume_shortcuts::EffectButtons,
 }
 
 impl Inner {
@@ -197,6 +198,7 @@ impl Inner {
         self.mode_learn = None;
         self.mode_learn_status = None;
         self.capture_echoes.clear();
+        self.opacity_takes.clear();
     }
 
     /// Milliseconds since the shared I/O origin. Inbound OSC and MIDI both stamp
@@ -249,6 +251,7 @@ impl Inner {
     }
 
     fn finish_midi_faders(&mut self) {
+        self.opacity_takes.clear();
         let song = self.project.active_folder_id.clone();
         let mut touched = false;
         for gesture in self.engine.finish_midi_faders() {
@@ -635,6 +638,7 @@ fn spawn_tick_thread(
                             // would leave the operator with a duplicate the moment
                             // the bind lands.
                             if g.learn.armed_cue().is_some() { continue; }
+                            if showcore::resolume_shortcuts::EffectControl::from_address(&ev.address).is_some() { continue; }
                             // A command the operator pressed — clearing a layer,
                             // disconnecting everything — is a stage action worth a
                             // cue even though it is not a clip.
@@ -793,6 +797,9 @@ fn spawn_tick_thread(
                         }
                         if touched { g.touch_performance(); }
                     }
+
+                    resolume_capture::record_opacity_events(&mut g, &osc_events, now);
+                    resolume_capture::record_effect_buttons(&mut g, &osc_events, now);
 
                     for (cue_id, address, frame) in connect_reports {
                         if g.mode_learn.as_ref().is_some_and(|learn| learn.is_test_clip(&address)) {
@@ -1557,6 +1564,38 @@ fn set_output_mode(st: State<AppState>, mode: String) {
     }
 }
 
+/// Name given to every cue created from the UI. The operator renames them; the
+/// old numbered names produced two "Cue 12"s whenever a document was reopened.
+const CUE_DEFAULT_NAME: &str = "Cue mới";
+
+/// A random fixed-width token for generated ids.
+///
+/// Ids are opaque keys — nothing parses them — so a random token removes the whole
+/// class of "the counter restarted and minted an id the document already owned".
+/// `RandomState` is seeded from the OS, so two runs cannot repeat a sequence.
+fn fresh_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(nanos);
+    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    h.write_u32(std::process::id());
+    format!("{:012x}", h.finish() & 0xffff_ffff_ffff)
+}
+
+/// A generated id the document does not already own.
+fn fresh_id(prefix: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    loop {
+        let id = format!("{prefix}-{}", fresh_token());
+        if !is_taken(&id) { return id; }
+    }
+}
+
 /// Create a cue in the current (or given) song.
 ///
 /// The cue is only a definition: nothing is placed on any timeline. That is the
@@ -1569,10 +1608,9 @@ fn set_output_mode(st: State<AppState>, mode: String) {
 #[tauri::command]
 fn add_cue(st: State<AppState>, folder_id: Option<String>) -> Result<String, String> {
     let mut g = st.lock();
-    g.next_id += 1;
-    let id = format!("cue-{}", g.next_id);
+    let id = fresh_id("cue", |candidate| g.project.cues.contains_key(candidate));
     let default_dur = g.project.default_cue_duration_frames();
-    let mut c = Cue::new(&id, format!("Cue {}", g.next_id));
+    let mut c = Cue::new(&id, CUE_DEFAULT_NAME.to_string());
     // A new cue sends to **every** connected output by default: that is how a show
     // is wired — one operator, several machines, and a cue that silently reached
     // only one of them would look broken. `None` means "all enabled outputs", and
@@ -1602,15 +1640,13 @@ fn add_cue_at(st: State<AppState>, frame: u64, track: String) -> Result<serde_js
     if g.project.lane_locked(&track) {
         return Err("lane is locked".into());
     }
-    g.next_id += 1;
-    let n = g.next_id;
-    let cue_id = format!("cue-{n}");
-    let inst_id = format!("inst-{n}");
+    let cue_id = fresh_id("cue", |candidate| g.project.cues.contains_key(candidate));
+    let inst_id = fresh_id("inst", |candidate| g.project.instances.contains_key(candidate));
     let target = g.project.active_folder_id.clone();
     let default_dur = g.project.default_cue_duration_frames();
     let track_for_inst = track.clone();
 
-    let mut c = Cue::new(&cue_id, format!("Cue {n}"));
+    let mut c = Cue::new(&cue_id, CUE_DEFAULT_NAME.to_string());
     // Same default as `add_cue`: every connected output.
     c.osc_out_ids = None;
     c.default_duration_frames = default_dur;
@@ -1631,8 +1667,7 @@ fn add_cue_at(st: State<AppState>, frame: u64, track: String) -> Result<serde_js
 #[tauri::command]
 fn add_instance(st: State<AppState>, cue_id: String, frame: u64, track: String) -> Result<String, String> {
     let mut g = st.lock();
-    g.next_id += 1;
-    let id = format!("inst-{}", g.next_id);
+    let id = fresh_id("inst", |candidate| g.project.instances.contains_key(candidate));
     if !g.project.lane_accepts(&track) {
         return Err("lane is locked or missing".into());
     }
@@ -2047,8 +2082,7 @@ fn set_folder_color(st: State<AppState>, id: String, color: String) -> Result<()
 #[tauri::command]
 fn copy_cue_to_folder(st: State<AppState>, cue_id: String, target: String) -> Result<String, String> {
     let mut g = st.lock();
-    g.next_id += 1;
-    let new_id = format!("cue-{}", g.next_id);
+    let new_id = fresh_id("cue", |candidate| g.project.cues.contains_key(candidate));
     let mut out = String::new();
     edit(&mut g, |p| {
         out = p.copy_cue_to_folder(&cue_id, &target, &new_id).map_err(|e| e.to_string())?;
@@ -2094,8 +2128,8 @@ fn load_cue_list(st: State<AppState>, name: String, folder_id: Option<String>) -
     let mut g = st.lock();
     let list = showcore::cue_list::load(&cue_list_root(), &name)?;
     let target = folder_id.unwrap_or_else(|| g.project.active_folder_id.clone());
-    let prefix = format!("cl{}", g.next_id + 1);
-    g.next_id += list.cues.len() as u64 + 1;
+    // One random prefix per import: two imports can never mint the same ids.
+    let prefix = format!("cl{}", fresh_token());
     let mut out = Vec::new();
     edit(&mut g, |p| {
         out = list.load_into(p, &target, &prefix)?;
@@ -2414,6 +2448,12 @@ fn mini_toggle(app: tauri::AppHandle, show: Option<bool>) -> bool {
         Ok(w) => { let _ = w.set_focus(); true }
         Err(e) => { eprintln!("[mini] build failed: {e}"); false }
     }
+}
+
+#[tauri::command]
+fn main_set_pinned(app: tauri::AppHandle, pinned: bool) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("Không tìm thấy cửa sổ chính")?;
+    window.set_always_on_top(pinned).map_err(|error| error.to_string())
 }
 
 /// Pin/unpin the mini window (always-on-top), matching the reference's pin.
@@ -3044,7 +3084,6 @@ fn replace_with_new_project(g: &mut Inner, name: String, confirmed: Option<&str>
     g.history.clear();
     g.revision = g.revision.wrapping_add(1);
     g.media_revision = g.media_revision.wrapping_add(1);
-    g.next_id = 0;
     g.reset_learn();
     Ok(())
 }
@@ -3223,6 +3262,7 @@ fn finish_recording_for_quit(g: &mut Inner) -> Result<(), String> {
     let mut touched = resolume_capture::flush_connects(g, 0.0, true);
     let mut error = None;
     if g.engine.midi_recording() {
+        g.opacity_takes.clear();
         let song = g.project.active_folder_id.clone();
         let frame = g.engine.playhead(&song);
         let gestures = g.engine.flush_midi_recording(frame);
@@ -3695,6 +3735,7 @@ fn osc_in_log(st: State<AppState>) -> serde_json::Value {
             showcore::osc_in::OscArgValue::Str(v) => format!("\"{v}\""),
             showcore::osc_in::OscArgValue::Bool(v) => format!("{v}"),
             showcore::osc_in::OscArgValue::Nil => "nil".into(),
+            showcore::osc_in::OscArgValue::Unsupported => "khác".into(),
         }).collect();
         serde_json::json!({
             "t": (e.at_secs * 1000.0).round() / 1000.0,
@@ -4035,8 +4076,7 @@ fn place_window_top_left(app: &tauri::AppHandle) {
 #[tauri::command]
 fn add_osc_output(st: State<AppState>, name: String, host: String, port: u16) -> Result<String, String> {
     let mut g = st.lock();
-    g.next_id += 1;
-    let id = format!("out-{}", g.next_id);
+    let id = fresh_id("out", |candidate| g.project.osc_outputs.iter().any(|o| o.id == candidate));
     let target = showcore::model::project::OscTarget::new(&id, name, host, port);
     edit(&mut g, |p| { p.osc_outputs.push(target); Ok(()) })?;
     Ok(id)
@@ -4328,8 +4368,10 @@ fn set_learn_window_ms(st: State<AppState>, ms: u64) -> Result<(), String> {
 #[tauri::command]
 fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
     let mut g = st.lock();
+    g.opacity_takes.clear();
     if on {
-        g.resolume_map(true);
+        let root = g.resolume_map(true).settings_root.clone();
+        g.effect_buttons = showcore::resolume_shortcuts::EffectButtons::load(root.as_deref());
         // Recording does not require a MIDI port: taking a show also means
         // clicking clips in Resolume, and those arrive as OSC. Refusing to arm
         // without a controller blocked exactly the operator who runs the show
@@ -4431,6 +4473,7 @@ fn monitor_log(st: State<AppState>, midi: bool, osc: bool, limit: usize) -> serd
                 showcore::osc_in::OscArgValue::Str(v) => format!("\"{v}\""),
                 showcore::osc_in::OscArgValue::Bool(v) => format!("{v}"),
                 showcore::osc_in::OscArgValue::Nil => "nil".into(),
+                showcore::osc_in::OscArgValue::Unsupported => "khác".into(),
             }).collect();
             out.push(serde_json::json!({
                 "src": "osc",
@@ -4506,7 +4549,7 @@ fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool
 
 
 fn initial_inner(project: Project, engine: PlaybackEngine) -> Inner {
-    Inner { engine, project, next_id: 0, package: None, saved_hash: None, session: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, live_styles: Default::default(), mode_learn: None, mode_learn_status: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default() }
+    Inner { engine, project, package: None, saved_hash: None, session: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, live_styles: Default::default(), mode_learn: None, mode_learn_status: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default(), opacity_takes: Default::default(), effect_buttons: Default::default() }
 }
 
 pub fn run() {
@@ -4563,7 +4606,7 @@ pub fn run() {
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
             save_project, cancel_save_as, load_project, delete_project_file, save_and_quit,
             set_master_db, get_master_db, trim_any, cut_after, set_audio_field, diagnostics,
-            transport, cues, mini_toggle, mini_set_pinned, monitor_toggle, monitor_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
+            transport, cues, main_set_pinned, mini_toggle, mini_set_pinned, monitor_toggle, monitor_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
             library, import_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip, audio_devices, audio_set_device,
             preview_play, preview_stop, preview_speed,
@@ -4876,6 +4919,48 @@ mod output_transport_tests {
     }
 
     #[test]
+    fn resolume_playdirection_sends_the_selected_blocks_int_argument_over_udp() {
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        receiver.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let address = "/composition/layers/4/video/opacity/behaviour/playdirection";
+        let mut project = Project::new("playdirection");
+        project.osc_outputs[0].port = port;
+        project.osc_outputs[0].enabled = true;
+        let mut cue = Cue::new("direction", "Direction");
+        cue.osc_address = address.into();
+        cue.default_args.clear();
+        project.add_cue_to_folder(cue, "main").unwrap();
+        for value in 0..=2 {
+            let mut block = showcore::model::CueInstance::from_cue(
+                format!("direction-{value}"), &project.cues["direction"], 30 * value as u64, "v1",
+            );
+            block.args = vec![OscArg::Int(value)];
+            project.add_instance(block).unwrap();
+        }
+
+        let mut engine = PlaybackEngine::new(project, 0);
+        engine.enable_osc_destination("127.0.0.1", port);
+        engine.set_mode(OutputMode::Live);
+        let mut sink = OscSink::new(Arc::new(Mutex::new(Vec::new())));
+        let check = |expected| {
+            let mut bytes = [0; 512];
+            let count = receiver.recv(&mut bytes).unwrap();
+            let (_, packet) = rosc::decoder::decode_udp(&bytes[..count]).unwrap();
+            assert_eq!(packet, rosc::OscPacket::Message(rosc::OscMessage {
+                addr: address.into(), args: expected,
+            }));
+        };
+        assert_eq!(engine.send_cue_now("direction", None, &mut sink), 1);
+        check(vec![]);
+        for value in 0..=2 {
+            let id = format!("direction-{value}");
+            assert_eq!(engine.send_cue_now("direction", Some(&id), &mut sink), 1);
+            check(vec![rosc::OscType::Int(value)]);
+        }
+    }
+
+    #[test]
     fn b02_pause_and_stop_release_the_original_hold_over_udp() {
         for stop in [false, true] {
             let original = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
@@ -5083,5 +5168,73 @@ mod project_replacement_tests {
         touch(&mut g);
         assert!(replace_with_new_project(&mut g, "Replacement".into(), Some(&confirmed)).is_err());
         assert_eq!(g.project.name, "Current");
+    }
+
+    #[test]
+    fn f02_new_ids_are_random_and_never_reuse_a_loaded_document_id() {
+        use std::collections::HashSet;
+        // A document opened from disk already owns inst-1…inst-12 and cue-1…cue-12.
+        let mut project = Project::new("Loaded");
+        let folder = project.active_folder_id.clone();
+        for n in 1..=12u64 {
+            project.add_cue_to_folder(Cue::new(format!("cue-{n}"), format!("Cue {n}")), &folder).unwrap();
+        }
+        for n in 1..=12u64 {
+            let cue = project.cues.get(&format!("cue-{n}")).cloned().unwrap();
+            let inst = showcore::model::CueInstance::from_cue(&format!("inst-{n}"), &cue, n, "v1");
+            project.add_instance(inst).unwrap();
+        }
+        let g = initial_inner(project.clone(), PlaybackEngine::new(project.clone(), 0));
+
+        let inst_id = fresh_id("inst", |candidate| g.project.instances.contains_key(candidate));
+        assert!(!g.project.instances.contains_key(&inst_id), "fresh instance id must be free: {inst_id}");
+        let cue_id = fresh_id("cue", |candidate| g.project.cues.contains_key(candidate));
+        assert!(!g.project.cues.contains_key(&cue_id), "fresh cue id must be free: {cue_id}");
+
+        let tokens: HashSet<String> = (0..512).map(|_| fresh_token()).collect();
+        assert_eq!(tokens.len(), 512, "tokens must not repeat");
+        assert!(tokens.iter().all(|t| t.len() == 12 && t.chars().all(|c| c.is_ascii_hexdigit())));
+        assert_eq!(CUE_DEFAULT_NAME, "Cue mới");
+    }
+
+    #[test]
+    fn f03_add_cue_at_never_collides_on_a_document_that_already_owns_ids() {
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+        // The document the operator opened already owns inst-1…inst-12 and cue-1…cue-12.
+        let mut project = Project::new("Loaded");
+        let folder = project.active_folder_id.clone();
+        for n in 1..=12u64 {
+            project.add_cue_to_folder(Cue::new(format!("cue-{n}"), format!("Cue {n}")), &folder).unwrap();
+        }
+        for n in 1..=12u64 {
+            let cue = project.cues.get(&format!("cue-{n}")).cloned().unwrap();
+            let inst = showcore::model::CueInstance::from_cue(&format!("inst-{n}"), &cue, n, "v1");
+            project.add_instance(inst).unwrap();
+        }
+        let state = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        let app = mock_builder()
+            .manage(AppState {
+                audio_lifecycle: Mutex::new(()), save_operation: Mutex::new(()),
+                inner: Arc::new(Mutex::new(state)), sink_log: Arc::new(Mutex::new(Vec::new())),
+                t0: std::time::Instant::now(),
+            })
+            .invoke_handler(tauri::generate_handler![add_cue_at])
+            .build(mock_context(noop_assets())).unwrap();
+        let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+
+        let mut ids = std::collections::HashSet::new();
+        for frame in 0..14u64 {
+            let result: serde_json::Value = get_ipc_response(&view, tauri::webview::InvokeRequest {
+                cmd: "add_cue_at".into(), callback: tauri::ipc::CallbackFn(0), error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(), headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({"frame": frame, "track": "v1"})),
+            }).expect("right-click add must work on a document that already owns inst-1…inst-12")
+              .deserialize::<serde_json::Value>().unwrap();
+            let inst = result["instance_id"].as_str().unwrap().to_string();
+            assert!(inst.starts_with("inst-"), "unexpected instance id {inst}");
+            assert!(ids.insert(inst), "instance ids must never repeat");
+        }
     }
 }

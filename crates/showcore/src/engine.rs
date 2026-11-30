@@ -199,6 +199,7 @@ pub struct PlaybackEngine {
     /// Remembering what we sent lets the host tell its own traffic from a real
     /// action.
     own_sends: Vec<(String, std::time::Instant)>,
+    own_opacity_sends: std::collections::VecDeque<(String, u16, std::time::Instant)>,
 }
 
 /// What the OSC tab shows for one destination.
@@ -244,6 +245,7 @@ impl PlaybackEngine {
             midi_recording: false,
             recorder: crate::record::MidiRecorder::new(),
             own_sends: Vec::new(),
+            own_opacity_sends: Default::default(),
         }
     }
 
@@ -262,6 +264,7 @@ impl PlaybackEngine {
         let address = address.trim();
         if !address.ends_with("/connect")
             && !crate::model::project::is_command_address(address)
+            && crate::resolume_shortcuts::EffectControl::from_address(address).is_none()
         {
             return;
         }
@@ -284,11 +287,27 @@ impl PlaybackEngine {
 
     /// Forget what was sent: a stop or a seek must not leave a stale send behind
     /// to swallow the operator's next press.
-    pub fn clear_own_sends(&mut self) { self.own_sends.clear(); }
+    pub fn clear_own_sends(&mut self) {
+        self.own_sends.clear();
+        self.own_opacity_sends.clear();
+    }
+
+    pub fn is_own_opacity_echo(&self, address: &str, value: u16) -> bool {
+        self.own_opacity_sends.iter().rev()
+            .take_while(|(_, _, sent)| sent.elapsed() <= OWN_ECHO_WINDOW)
+            .any(|(sent_address, sent_value, _)| sent_address == address && *sent_value == value)
+    }
 
     // ---- per-song playback ------------------------------------------------
 
     pub fn playing_song(&self) -> Option<&str> { self.playing_song.as_deref() }
+
+    /// An operator's incoming effect press has already run on the device.
+    pub fn acknowledge_recorded_trigger(&mut self, song: &str, block: String) {
+        if self.playing_song() == Some(song) && self.clock.state().is_running() {
+            self.scheduler.acknowledge_trigger(block);
+        }
+    }
 
     /// The editing playhead remembered for a song.
     ///
@@ -550,9 +569,15 @@ impl PlaybackEngine {
         if !song.osc_in_enabled || !song.auto_trigger { return 0; }
         let mut hits = Vec::new();
         for ev in events {
+            // Captured parameter changes already ran on the device. Sending a
+            // default value back during REC can overwrite a move or repeat a press.
+            let opacity = crate::osc_in::ResolumeOpacity::from_address(&ev.address).is_some();
+            let effect = crate::resolume_shortcuts::EffectControl::from_address(&ev.address).is_some();
+            if (opacity || effect) && self.midi_recording { continue; }
             for cue in project.cues.values() {
                 if cue.folder_id.as_deref() != Some(song.id.as_str()) { continue; }
                 if cue.osc_address.trim() != ev.address.trim() || cue.osc_address.trim().is_empty() { continue; }
+                if cue.auto_created && (effect || (opacity && cue.default_mode == crate::model::cue::CueMode::Float)) { continue; }
                 hits.push((cue.id.clone(), None));
             }
         }
@@ -1014,6 +1039,21 @@ impl PlaybackEngine {
 
     fn record_delivery(&mut self, emission: &Emission) {
         self.note_own_send(&emission.osc_address);
+        if self.midi_recording
+            && crate::osc_in::ResolumeOpacity::from_address(&emission.osc_address).is_some()
+        {
+            let value = match emission.args.first() {
+                Some(crate::model::cue::OscArg::Float(value)) => crate::osc_in::opacity_milli(*value),
+                Some(crate::model::cue::OscArg::Int(value @ (0 | 1))) => Some(*value as u16 * 1000),
+                _ => None,
+            };
+            if let Some(value) = value {
+                if self.own_opacity_sends.len() == 512 { self.own_opacity_sends.pop_front(); }
+                self.own_opacity_sends.push_back((
+                    emission.osc_address.trim().to_owned(), value, std::time::Instant::now(),
+                ));
+            }
+        }
         self.osc_stats.entry(emission.output_id.clone()).or_default().sent += 1;
         self.stats.lock().unwrap().0 += 1;
     }

@@ -172,8 +172,8 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   color:#9fc0ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   display:flex;align-items:center;gap:calc(4px * var(--u, 1))}
 .m2-card.now .lbl{width:0;min-width:100%}
-.m2-now-tag{color:#7cf0ae;font-weight:800;letter-spacing:calc(.4px * var(--u, 1));
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.m2-now-tag{display:block;max-width:0;min-width:100%;color:#7cf0ae;font-weight:800;
+  letter-spacing:calc(.4px * var(--u, 1));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .m2-card .big{font:800 calc(34px * var(--u, 1))/1 ui-monospace;color:#8fb4ff;
   letter-spacing:-0.5px;white-space:nowrap;overflow:hidden;
   font-variant-numeric:tabular-nums}
@@ -1059,6 +1059,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   font:700 10px var(--font-sans,sans-serif);letter-spacing:1px;cursor:pointer;flex:0 0 auto}
 .mini2 .sqm{width:12px;height:9px;border:1.5px solid #c2c9d2;border-radius:1px;position:relative}
 .mini2 .sqm::after{content:"";position:absolute;left:2px;top:2px;width:4px;height:3px;background:#c2c9d2}
+.main-pin{width:34px;height:32px}
 .ic2{width:32px;height:32px;display:flex;align-items:center;justify-content:center;
   background:#171a20;border:1px solid #2a2e36;border-radius:3px;color:#9aa2ad;
   font-size:12.5px;cursor:pointer;flex:0 0 auto}
@@ -1136,7 +1137,6 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   .topbars .logo span{font-size:12px;letter-spacing:1px}
   .topbars .mtop{padding:9px 6px;font-size:12px}
   .topbars .row1r{gap:5px;padding:0 6px}
-  .topbars .opt-tc{display:none}
   .topbars .row2{gap:4px;padding-inline:7px}
   .topbars .row2 .track2{width:48px;flex-basis:48px}
   .topbars .row2 .track2.vol{width:52px;flex-basis:52px}

@@ -31,6 +31,8 @@ pub enum OscArgValue {
     Str(String),
     Bool(bool),
     Nil,
+    /// An argument was present, but the recorder cannot replay its OSC type.
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +261,50 @@ pub fn is_telemetry(address: &str) -> bool {
     address.starts_with("/composition/") && address.ends_with("/position")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolumeOpacity {
+    Composition,
+    Group(u32),
+    Layer(u32),
+    Clip { layer: u32, clip: u32 },
+}
+
+impl ResolumeOpacity {
+    /// Resolume can broadcast absolute and selected-target addresses together.
+    /// Keep the absolute address, which also points at the same fader on replay.
+    pub fn from_address(address: &str) -> Option<Self> {
+        let target = address.trim().strip_prefix("/composition/")?;
+        if target == "video/opacity" { return Some(Self::Composition); }
+        let scope = target.strip_suffix("/video/opacity")?;
+        if let Some(group) = scope.strip_prefix("groups/") {
+            return Some(Self::Group(opacity_index(group)?));
+        }
+        let target = scope.strip_prefix("layers/")?;
+        if let Some((layer, clip)) = target.split_once("/clips/") {
+            return Some(Self::Clip { layer: opacity_index(layer)?, clip: opacity_index(clip)? });
+        }
+        Some(Self::Layer(opacity_index(target)?))
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Composition => "Composition · Opacity".into(),
+            Self::Group(group) => format!("Group {group} · Opacity"),
+            Self::Layer(layer) => format!("Layer {layer} · Opacity"),
+            Self::Clip { layer, clip } => format!("Layer {layer} · Clip {clip} · Opacity"),
+        }
+    }
+}
+
+fn opacity_index(segment: &str) -> Option<u32> {
+    if !segment.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    segment.parse().ok().filter(|index| *index != 0)
+}
+
+pub fn opacity_milli(value: f32) -> Option<u16> {
+    (0.0..=1.0).contains(&value).then(|| (value * 1000.0).round() as u16)
+}
+
 /// Minimal OSC 1.0 decoder: address, type tags, and the four argument types the
 /// app models (plus nil). Returns None when the packet is not parseable OSC.
 pub fn decode(buf: &[u8]) -> Option<(String, Vec<OscArgValue>)> {
@@ -275,7 +321,7 @@ pub fn decode(buf: &[u8]) -> Option<(String, Vec<OscArgValue>)> {
     }
     let (tags, mut i2) = read_padded_string(buf, i)?;
     if !tags.starts_with(',') {
-        return Some((address, Vec::new()));
+        return Some((address, vec![OscArgValue::Unsupported]));
     }
     i = i2;
     let mut args = Vec::new();
@@ -303,18 +349,29 @@ pub fn decode(buf: &[u8]) -> Option<(String, Vec<OscArgValue>)> {
             'T' => args.push(OscArgValue::Bool(true)),
             'F' => args.push(OscArgValue::Bool(false)),
             'N' => args.push(OscArgValue::Nil),
-            // Timetag / double / blob are not modelled; skip them safely.
-            'd' | 't' => {
+            // Preserve the presence of an argument so a color or other
+            // unsupported control cannot look like a no-argument event button.
+            'd' | 't' | 'h' => {
                 if i + 8 > buf.len() { return None; }
                 i += 8;
+                args.push(OscArgValue::Unsupported);
+            }
+            'r' | 'm' | 'c' => {
+                if i + 4 > buf.len() { return None; }
+                i += 4;
+                args.push(OscArgValue::Unsupported);
             }
             'b' => {
                 if i + 4 > buf.len() { return None; }
                 let n = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
                 i += 4 + n + ((4 - n % 4) % 4);
                 if i > buf.len() { return None; }
+                args.push(OscArgValue::Unsupported);
             }
-            _ => {}
+            _ => {
+                args.push(OscArgValue::Unsupported);
+                break;
+            }
         }
     }
     let _ = i2;
@@ -343,7 +400,7 @@ pub fn encode(address: &str, args: &[OscArgValue]) -> Vec<u8> {
             OscArgValue::Str(_) => 's',
             OscArgValue::Bool(true) => 'T',
             OscArgValue::Bool(false) => 'F',
-            OscArgValue::Nil => 'N',
+            OscArgValue::Nil | OscArgValue::Unsupported => 'N',
         });
     }
     push_padded_string(&mut out, &tags);
@@ -352,7 +409,7 @@ pub fn encode(address: &str, args: &[OscArgValue]) -> Vec<u8> {
             OscArgValue::Int(v) => out.extend_from_slice(&v.to_be_bytes()),
             OscArgValue::Float(v) => out.extend_from_slice(&v.to_be_bytes()),
             OscArgValue::Str(s) => push_padded_string(&mut out, s),
-            OscArgValue::Bool(_) | OscArgValue::Nil => {}
+            OscArgValue::Bool(_) | OscArgValue::Nil | OscArgValue::Unsupported => {}
         }
     }
     out

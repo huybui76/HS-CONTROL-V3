@@ -5,9 +5,7 @@
 // watches the block land on its own row, and only then decides whether the address
 // is bound. Putting the record button in a tab meant the row it created was hidden.
 //
-// Every button is derived from the document and the live status; the only local
-// state is a transient "armed" highlight, so a second window or a reload cannot
-// disagree about what is recording.
+// Recording comes from live status. Follow belongs to the timeline viewport.
 import { useEffect, useState } from 'react';
 import { api, type ResolumeMapDto, type Snapshot } from './api';
 
@@ -16,19 +14,21 @@ interface Props {
   /** Armed MIDI port names, from the engine's live status. */
   armedPorts: string[];
   recording: boolean;
+  follow: boolean;
   /** The cue currently learning, if any. */
   learning: string | null;
   /** The cue selected in the list, for `MAP` / `Bấm = bản OSC`. */
   selectedCueId: string | null;
   onRecord: (on: boolean) => void;
+  onFollow: () => void;
   onLearn: (cueId: string | null) => void;
   onScanResolume: () => void;
   onStatus: (s: string) => void;
 }
 
 export default function MidiRecBar({
-  snap, armedPorts, recording, learning, selectedCueId,
-  onRecord, onLearn, onScanResolume, onStatus,
+  snap, armedPorts, recording, follow, learning, selectedCueId,
+  onRecord, onFollow, onLearn, onScanResolume, onStatus,
 }: Props) {
   const [map, setMap] = useState<ResolumeMapDto | null>(null);
   const [busy, setBusy] = useState(false);
@@ -55,7 +55,7 @@ export default function MidiRecBar({
         data-testid="rec-toggle"
         title={recording
           ? 'dừng ghi'
-          : 'ghi phím MIDI và click clip/OSC từ Resolume vào làn R (không cần cổng MIDI)'}
+          : 'Ghi phím MIDI, bấm clip, bấm nút effect và kéo Opacity trong Resolume vào làn R'}
         onClick={() => onRecord(!recording)}
       >{recording ? '■ DỪNG' : '● REC BẬT'}</button>
 
@@ -101,6 +101,15 @@ export default function MidiRecBar({
             .catch((e) => onStatus(`không học được: ${e}`));
         }}
       >Bấm = bản OSC</button>
+
+      <button
+        type="button"
+        className={`mr-btn${follow ? ' on' : ''}`}
+        data-testid="timeline-follow"
+        aria-pressed={follow}
+        title="Tự cuộn timeline theo playhead khi phát bài đang xem"
+        onClick={onFollow}
+      >FOLLOW</button>
 
       <span className="mr-spacer" />
       <span className="mr-read" data-testid="midi-rec-readout">

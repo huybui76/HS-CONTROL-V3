@@ -1,8 +1,120 @@
 use super::Inner;
-use showcore::model::cue::{Cue, CueMode, ModeSource};
+use showcore::model::cue::{Cue, CueMode, ModeSource, OscArg};
 use showcore::model::{LengthSource, MidiControlKey, MidiControlKind, Project};
+use showcore::osc_in::{opacity_milli, OscArgValue, OscEvent, ResolumeOpacity};
 use showcore::press_classify::{self, PressClass, PressObservation, UnknownReason};
 use showcore::resolume_map::{clip_for_address, ResolumeClip, TriggerStyle};
+use showcore::resolume_shortcuts::EffectControl;
+
+const OPACITY_IDLE_SECS: f64 = 1.0;
+
+pub(super) struct OpacityTake {
+    block: String,
+    start: u64,
+    epoch: u64,
+    last_at: f64,
+}
+
+pub(super) fn record_opacity_events(g: &mut Inner, events: &[OscEvent], now: f64) -> bool {
+    if !g.engine.midi_recording() { return false; }
+    let mut changed = false;
+    for event in events {
+        changed |= record_opacity(g, event, now);
+    }
+    if changed { g.touch_performance(); }
+    changed
+}
+
+fn record_opacity(g: &mut Inner, event: &OscEvent, now: f64) -> bool {
+    let address = event.address.trim();
+    if ResolumeOpacity::from_address(address).is_none() { return false; }
+    let value = match event.args.first() {
+        Some(OscArgValue::Float(value)) => opacity_milli(*value),
+        Some(OscArgValue::Int(value @ (0 | 1))) => Some(*value as u16 * 1000),
+        _ => None,
+    };
+    let Some(value) = value else { return false };
+    if g.engine.is_own_opacity_echo(address, value) { return false; }
+
+    let song = &g.project.active_folder_id;
+    let existing = g.project.cue_for_address_in(song, address);
+    // A controller routed to both apps already captured the same movement via MIDI.
+    let midi_value = existing.and_then(|cue| cue.midi_key.as_ref())
+        .and_then(|key| g.engine.recorder().fader_value(key));
+    if midi_value.is_some_and(|sample| (u32::from(value) * 127 + 500) / 1000 == u32::from(sample)) {
+        return false;
+    }
+
+    let received = g.engine.osc_received_at(event);
+    let frame = super::midi_capture_frame(&g.engine, song, received);
+    let epoch = g.engine.clock().epoch();
+    let cue_id = existing.map(|cue| cue.id.clone());
+    g.opacity_takes.retain(|_, take| now - take.last_at < OPACITY_IDLE_SECS);
+    if let Some(take) = g.opacity_takes.get_mut(address) {
+        if let Some(block) = g.project.instances.get_mut(&take.block).filter(|block| {
+            take.epoch == epoch && block.start_frame == take.start && block.folder_id == *song
+                && block.mode == CueMode::Float && Some(&block.cue_id) == cue_id.as_ref()
+                && block.envelope.last().is_some_and(|point| {
+                    frame >= block.start_frame.saturating_add(point.at)
+                        && block.duration_frames == point.at.saturating_add(1)
+                })
+        }) {
+            take.last_at = now;
+            return showcore::midi_record::write_float_point(block, frame - take.start, value);
+        }
+    }
+
+    let song = song.clone();
+    let Some(cue_id) = cue_id.or_else(|| g.project.cue_for_inbound_opacity(&song, address, value)) else {
+        return false;
+    };
+    let Ok(block) = showcore::midi_record::begin_float_take(&mut g.project, &cue_id, frame, value) else {
+        return false;
+    };
+    g.opacity_takes.insert(address.to_owned(), OpacityTake { block, start: frame, epoch, last_at: now });
+    true
+}
+
+pub(super) fn record_effect_buttons(g: &mut Inner, events: &[OscEvent], now: f64) -> bool {
+    if !g.engine.midi_recording() { return false; }
+    let mut changed = false;
+    for event in events {
+        let address = event.address.trim();
+        let Some(control) = EffectControl::from_address(address) else { continue };
+        if !g.effect_buttons.is_button(&control, event.args.is_empty()) || g.engine.is_own_echo(address) {
+            continue;
+        }
+        let Some(args) = effect_press_args(&event.args) else { continue };
+        let song = g.project.active_folder_id.clone();
+        let Some(cue) = g.project.cue_for_inbound_effect_button(&song, address, &args) else { continue };
+        let frame = super::midi_capture_frame(&g.engine, &song, g.engine.osc_received_at(event));
+        let captured = g.capture_echoes.take(address, now);
+        if let Ok(block) = showcore::midi_record::record_effect_button(
+            &mut g.project, &cue, frame, args, captured.as_deref(),
+        ) {
+            g.engine.acknowledge_recorded_trigger(&song, block);
+            changed = true;
+        }
+    }
+    if changed { g.touch_performance(); }
+    changed
+}
+
+fn effect_press_args(args: &[OscArgValue]) -> Option<Vec<OscArg>> {
+    match args.first() {
+        None | Some(OscArgValue::Bool(true)) => {}
+        Some(OscArgValue::Int(value)) if *value != 0 => {}
+        Some(OscArgValue::Float(value)) if value.is_finite() && *value != 0.0 => {}
+        _ => return None,
+    }
+    args.iter().map(|arg| match arg {
+        OscArgValue::Int(value) => Some(OscArg::Int(*value)),
+        OscArgValue::Float(value) if value.is_finite() => Some(OscArg::Float(*value)),
+        OscArgValue::Bool(value) => Some(OscArg::Bool(*value)),
+        OscArgValue::Str(value) => Some(OscArg::Str(value.clone())),
+        _ => None,
+    }).collect()
+}
 
 pub(super) fn clip_base(address: &str) -> Option<&str> {
     let base = address.trim().strip_suffix("/connect")?;
@@ -527,6 +639,212 @@ mod tests {
 
     const ADDRESS: &str = "/composition/layers/3/clips/2/connect";
     const CONNECTED: &str = "/composition/layers/3/clips/2/connected";
+
+    #[test]
+    fn effect_buttons_record_and_replay_the_original_osc_arguments() {
+        use crate::OscSink;
+        use showcore::model::cue::OscArg;
+        use showcore::osc_in::encode;
+        use std::net::UdpSocket;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let up = "/composition/layers/20/clips/2/video/effects/hswipepro/effect/up";
+        let layer = "/composition/layers/4/video/effects/cubetiles/effect/randomize";
+        let layer_metadata = "/composition/selectedlayer/video/effects/cubetiles/effect/randomize";
+        let choice = "/composition/layers/4/video/effects/cubetiles/effect/arrangement";
+        let plain_event = "/composition/layers/4/video/effects/custompatch/effect/fire";
+        let color = "/composition/layers/4/video/effects/custompatch/effect/color";
+        let relative = "/composition/selectedclip/video/effects/hswipepro/effect/up";
+        let files = tempfile::tempdir().unwrap();
+        let shortcuts = files.path().join("Shortcuts/MIDI");
+        fs::create_dir_all(&shortcuts).unwrap();
+        fs::write(shortcuts.join("Existing.xml"), format!(r#"
+            <Shortcuts>
+                <Shortcut paramNodeName="ParamEvent"><ShortcutPath name="InputPath" path="{layer_metadata}"/></Shortcut>
+                <Shortcut paramNodeName="ParamChoice"><ShortcutPath name="InputPath" path="{choice}"/></Shortcut>
+            </Shortcuts>"#)).unwrap();
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut project = Project::new("Effect recording");
+        project.osc_outputs[0].port = receiver.local_addr().unwrap().port();
+        project.osc_outputs[0].enabled = true;
+        let song = project.active_folder_id.clone();
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        g.effect_buttons = showcore::resolume_shortcuts::EffectButtons::load(Some(files.path()));
+        g.engine.start_osc_listener("127.0.0.1", 0).unwrap();
+        let destination = g.engine.osc_listener_status().unwrap().bind_addr.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = |g: &mut Inner, frame, address, args: &[OscArgValue]| {
+            g.engine.set_playhead(&song, frame);
+            sender.send_to(&encode(address, args), destination).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let events = g.engine.pump_osc_events(1);
+                if !events.is_empty() {
+                    let now = g.now_secs();
+                    return record_effect_buttons(g, &events, now);
+                }
+                assert!(Instant::now() < deadline, "OSC datagram did not reach the listener");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        assert!(!send(&mut g, 10, up, &[OscArgValue::Int(1)]));
+        g.engine.set_midi_recording(true);
+        assert!(send(&mut g, 10, up, &[OscArgValue::Int(1)]));
+        assert!(!send(&mut g, 11, relative, &[OscArgValue::Int(1)]));
+        assert!(!send(&mut g, 12, up, &[OscArgValue::Int(0)]));
+        assert!(!send(&mut g, 15, choice, &[OscArgValue::Int(1)]));
+        assert!(!send(&mut g, 15, plain_event, &[OscArgValue::Int(1)]));
+        assert!(!send(&mut g, 15, color, &[OscArgValue::Unsupported]));
+        assert!(send(&mut g, 16, up, &[OscArgValue::Int(2)]));
+        assert!(send(&mut g, 20, layer, &[OscArgValue::Bool(true)]));
+        assert_eq!(g.project.cues.len(), 2);
+        let cue_id = g.project.cue_for_address_in(&song, up).unwrap().id.clone();
+        let blocks = g.project.instances_of_cue(&cue_id);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!((blocks[0].start_frame, blocks[0].duration_frames), (10, 6));
+        assert!(blocks.iter().all(|block| block.recorded && block.mode == CueMode::Trigger
+            && block.track.starts_with('r')));
+        assert_eq!(blocks[0].args, [OscArg::Int(1)]);
+        assert_eq!(blocks[1].args, [OscArg::Int(2)]);
+        let block_id = blocks[1].id.clone();
+
+        g.engine.enable_osc_destination("127.0.0.1", receiver.local_addr().unwrap().port());
+        g.engine.set_mode(showcore::router::OutputMode::Live);
+        let mut sink = OscSink::new(Arc::new(Mutex::new(Vec::new())));
+        assert_eq!(g.engine.send_cue_now(&cue_id, Some(&block_id), &mut sink), 1);
+        let mut bytes = [0; 256];
+        let n = receiver.recv(&mut bytes).unwrap();
+        assert_eq!(showcore::osc_in::decode(&bytes[..n]).unwrap(), (up.into(), vec![OscArgValue::Int(2)]));
+        assert!(!send(&mut g, 17, up, &[OscArgValue::Int(2)]), "output echo must not make a third block");
+        assert_eq!(g.project.instances.len(), 3);
+        assert!(send(&mut g, 23, plain_event, &[]));
+        let cue = g.project.cue_for_address_in(&song, plain_event).unwrap();
+        assert!(g.project.instances_of_cue(&cue.id)[0].args.is_empty());
+    }
+
+    #[test]
+    fn an_effect_press_already_executed_in_resolume_replays_only_on_the_next_pass() {
+        use showcore::engine::NullSink;
+        use showcore::time::Rate;
+
+        let mut project = Project::new("Recording during a show");
+        project.rate = Rate::new(1, 1);
+        project.osc_outputs[0].enabled = true;
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        g.engine.enable_osc_destination("127.0.0.1", 7001);
+        g.engine.set_mode(showcore::router::OutputMode::Live);
+        g.engine.set_midi_recording(true);
+        g.engine.play_selected_song();
+        let address = "/composition/layers/20/video/effects/hswipepro/effect/up";
+        let event = OscEvent { address: address.into(), args: vec![OscArgValue::Int(1)], at_secs: 0.0, from: None };
+        assert!(record_effect_buttons(&mut g, &[event], 0.0));
+        assert_eq!(g.project.instances.len(), 1);
+        assert!(g.engine.tick(&mut NullSink).is_empty());
+        g.engine.pause_playing();
+        g.engine.set_midi_recording(false);
+        g.engine.seek(0);
+        let replay = g.engine.tick(&mut NullSink);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].osc_address, address);
+        assert_eq!(replay[0].args, [OscArg::Int(1)]);
+    }
+
+    #[test]
+    fn osc_opacity_datagrams_record_float_keyframes_only_during_rec() {
+        use showcore::model::instance::EnvPoint;
+        use showcore::osc_in::{encode, OscArgValue};
+        use std::net::UdpSocket;
+        use std::time::{Duration, Instant};
+
+        let mut project = Project::new("Opacity test");
+        project.osc_outputs[0].enabled = true;
+        let song = project.active_folder_id.clone();
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        g.engine.start_osc_listener("127.0.0.1", 0).unwrap();
+        let destination = g.engine.osc_listener_status().unwrap().bind_addr.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let opacity = "/composition/layers/2/video/opacity";
+        let send = |g: &mut Inner, frame, address, value, now| {
+            g.engine.set_playhead(&song, frame);
+            sender.send_to(&encode(address, &[OscArgValue::Float(value)]), destination).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let event = loop {
+                if let Some(event) = g.engine.pump_osc_events(1).pop() { break event; }
+                assert!(Instant::now() < deadline, "OSC datagram did not reach the listener");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            record_opacity_events(g, &[event], now)
+        };
+
+        assert!(!send(&mut g, 20, opacity, 0.42, 0.0));
+        assert!(g.project.cues.is_empty());
+        g.engine.set_midi_recording(true);
+        assert!(send(&mut g, 20, opacity, 0.0, 0.1));
+        assert!(send(&mut g, 24, opacity, 0.413, 0.2));
+        assert!(send(&mut g, 24, opacity, 0.417, 0.21));
+        assert!(!send(&mut g, 24, "/composition/selectedlayer/video/opacity", 0.9, 0.22));
+        assert!(!send(&mut g, 25, opacity, f32::NAN, 0.24));
+        assert!(send(&mut g, 28, opacity, 1.0, 0.4));
+        assert!(send(&mut g, 90, opacity, 0.623, 2.0));
+
+        let cue = g.project.cue_for_address_in(&song, opacity).unwrap();
+        assert_eq!(cue.default_mode, CueMode::Float);
+        assert!(cue.midi_key.is_none());
+        assert_eq!(g.project.cues.len(), 1);
+        assert_eq!(g.project.instances.len(), 2);
+        let blocks = g.project.instances_of_cue(&cue.id);
+        let first = blocks[0];
+        assert_eq!((first.start_frame, first.duration_frames, first.mode), (20, 9, CueMode::Float));
+        assert!(first.recorded && first.track.starts_with('r'));
+        assert_eq!(first.envelope, [EnvPoint::clamped(0, 0), EnvPoint::clamped(4, 417), EnvPoint::clamped(8, 1000)]);
+        assert_eq!(blocks[1].envelope, [EnvPoint::clamped(0, 623)]);
+        assert!(g.dirty);
+        let timeline = super::super::instance_dtos(&g);
+        let values: Vec<_> = timeline[0].envelope.iter().map(|point| (point.at, point.value_milli)).collect();
+        assert_eq!(values, [(0, 0), (4, 417), (8, 1000)]);
+
+        g.engine.set_midi_recording(false);
+        assert!(!send(&mut g, 91, opacity, 0.9, 2.1));
+        g.engine.play_selected_song();
+        g.engine.pause_playing();
+        g.engine.seek(24);
+        g.engine.set_mode(showcore::router::OutputMode::Live);
+        g.engine.enable_osc_destination("127.0.0.1", 7001);
+        let values = g.engine.tick(&mut showcore::engine::NullSink);
+        assert!(values.iter().any(|emission| emission.osc_address == opacity
+            && emission.args == [showcore::model::cue::OscArg::Float(0.417)]));
+    }
+
+    #[test]
+    fn osc_opacity_ignores_echoes_but_records_a_new_value_at_the_same_address() {
+        use showcore::engine::NullSink;
+        use showcore::osc_in::{OscArgValue, OscEvent};
+
+        let mut project = Project::new("Opacity feedback test");
+        project.osc_outputs[0].enabled = true;
+        project.folders[0].osc_in_enabled = true;
+        project.folders[0].auto_trigger = true;
+        let song = project.active_folder_id.clone();
+        let address = "/composition/layers/2/clips/3/video/opacity";
+        let cue = project.cue_for_inbound_opacity(&song, address, 350).unwrap();
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        let event = |value| OscEvent {
+            address: address.into(), args: vec![OscArgValue::Float(value)], at_secs: 0.0, from: None,
+        };
+        assert_eq!(g.engine.apply_osc_events(&[event(0.35)]), 0, "a recorded cue cannot trigger itself");
+        g.engine.set_midi_recording(true);
+        g.engine.set_mode(showcore::router::OutputMode::Live);
+        g.engine.enable_osc_destination("127.0.0.1", 7001);
+        assert_eq!(g.engine.send_cue_now(&cue, None, &mut NullSink), 1);
+        assert!(!record_opacity_events(&mut g, &[event(0.35)], 0.01));
+        assert!(record_opacity_events(&mut g, &[event(0.427)], 0.02));
+        assert_eq!(g.project.instances.len(), 1);
+        assert_eq!(g.project.instances_of_cue(&cue)[0].envelope[0].value_milli, 427);
+    }
 
     fn fixture(style: u8) -> (tempfile::TempDir, Inner, String) {
         let files = tempfile::tempdir().unwrap();

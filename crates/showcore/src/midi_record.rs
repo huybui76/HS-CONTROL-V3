@@ -16,7 +16,7 @@
 //! Nothing here reads or writes anything outside `Project`, so every rule is
 //! testable without a MIDI port, a window or a router.
 
-use crate::model::cue::{Cue, CueMode, ModeObservation, ModeSource};
+use crate::model::cue::{Cue, CueMode, ModeObservation, ModeSource, OscArg};
 use crate::model::instance::{CueInstance, EnvPoint};
 use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
 use crate::model::project::{Project, ProjectError};
@@ -175,6 +175,39 @@ fn float_take_index(inst: &CueInstance, cue_id: &str, start: u64) -> Option<usiz
     inst.id.strip_prefix("midi-inst-")?.parse().ok()
 }
 
+pub fn begin_float_take(
+    project: &mut Project, cue_id: &str, start: u64, value: u16,
+) -> Result<String, ProjectError> {
+    // If both takes start on the same frame, keep the newer one last even if
+    // deleting unrelated blocks freed smaller IDs.
+    let previous = project.instances.values()
+        .filter_map(|inst| float_take_index(inst, cue_id, start))
+        .max().unwrap_or(0);
+    let id = new_instance(project, cue_id, start, MIN_CAPTURE_FRAMES, previous)?;
+    if let Some(inst) = project.instances.get_mut(&id) {
+        inst.mode = CueMode::Float;
+        inst.envelope = vec![EnvPoint::clamped(0, value)];
+    }
+    project.revision += 1;
+    Ok(id)
+}
+
+/// Write one value per frame and include the last sample in the block's range.
+pub fn write_float_point(inst: &mut CueInstance, at: u64, value: u16) -> bool {
+    let point = EnvPoint::clamped(at, value);
+    let duration = at.saturating_add(1);
+    if inst.envelope.last() == Some(&point) && inst.duration_frames == duration {
+        return false;
+    }
+    if let Some(last) = inst.envelope.last_mut().filter(|last| last.at == at) {
+        *last = point;
+    } else {
+        inst.envelope.push(point);
+    }
+    inst.duration_frames = duration;
+    true
+}
+
 /// Write one gesture to one cue. Split out so a key bound to several cues can fan
 /// out without duplicating the phase logic.
 fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
@@ -187,18 +220,7 @@ fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
     match g.phase {
         GesturePhase::Press | GesturePhase::Point => {
             if continuous {
-                // A second take at the same frame must sort after the first even
-                // when deleting other blocks freed smaller IDs.
-                let previous = project.instances.values()
-                    .filter_map(|i| float_take_index(i, &cue_id, g.start_frame))
-                    .max().unwrap_or(0);
-                let id = new_instance(project, &cue_id, g.start_frame, MIN_CAPTURE_FRAMES, previous)?;
-                if let Some(inst) = project.instances.get_mut(&id) {
-                    inst.mode = CueMode::Float;
-                    inst.envelope = vec![EnvPoint::clamped(0, milli_of(g.value_start))];
-                }
-                project.revision += 1;
-                Ok(Some(id))
+                begin_float_take(project, &cue_id, g.start_frame, milli_of(g.value_start)).map(Some)
             } else {
                 // Trigger: retriggering cuts the block it lands inside, so blocks
                 // never overlap on a row. Piano keeps both, because its block ends
@@ -220,15 +242,7 @@ fn apply_to_cue(project: &mut Project, cue_id: &str, g: &Gesture)
                 .filter_map(|i| float_take_index(i, &cue_id, start).map(|index| (index, i)))
                 .max_by_key(|(index, _)| *index).map(|(_, i)| i)
             else { return Ok(None) };
-            let point = EnvPoint::clamped(at, milli_of(g.value_end));
-            if let Some(last) = inst.envelope.last_mut().filter(|last| last.at == at) {
-                *last = point;
-            } else {
-                inst.envelope.push(point);
-            }
-            // The scheduler stops at the exclusive end, so include the packet's
-            // frame itself. There is no additional hold after it.
-            inst.duration_frames = at.saturating_add(1);
+            write_float_point(inst, at, milli_of(g.value_end));
             project.revision += 1;
             Ok(Some(inst.id.clone()))
         }
@@ -331,15 +345,41 @@ fn ensure_cue(
 pub fn record_connect_report(
     project: &mut Project, cue_id: &str, frame: u64, captured_id: Option<&str>,
 ) -> Result<String, ProjectError> {
+    if let Some(id) = matching_capture(project, cue_id, captured_id) { return Ok(id); }
+    record_connect_block(project, cue_id, frame)
+}
+
+pub fn record_effect_button(
+    project: &mut Project, cue_id: &str, frame: u64, args: Vec<OscArg>, captured_id: Option<&str>,
+) -> Result<String, ProjectError> {
+    let id = match matching_capture(project, cue_id, captured_id) {
+        Some(id) => id,
+        None => {
+            trim_at(project, cue_id, frame);
+            let duration = project.rate.nominal().max(1) as u64;
+            new_instance(project, cue_id, frame, duration, 0)?
+        }
+    };
+    if let Some(block) = project.instances.get_mut(&id) {
+        block.mode = CueMode::Trigger;
+        block.protocol = crate::model::cue::Protocol::Osc;
+        block.args = args;
+        block.envelope.clear();
+    }
+    project.revision += 1;
+    Ok(id)
+}
+
+fn matching_capture(project: &Project, cue_id: &str, captured_id: Option<&str>) -> Option<String> {
     if let Some(inst) = captured_id.and_then(|id| project.instances.get(id)) {
         let matching_source = project.cues.get(cue_id).is_some_and(|cue| {
             cue.folder_id.as_deref() == Some(inst.folder_id.as_str())
                 && project.cues.get(&inst.cue_id)
                     .is_some_and(|captured| captured.osc_address == cue.osc_address)
         });
-        if matching_source && inst.recorded { return Ok(inst.id.clone()); }
+        if matching_source && inst.recorded { return Some(inst.id.clone()); }
     }
-    record_connect_block(project, cue_id, frame)
+    None
 }
 
 /// A MIDI capture expects at most one Resolume report for its address. Each

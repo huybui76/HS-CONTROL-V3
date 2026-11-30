@@ -8,6 +8,7 @@ import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from 'react';
 import type { Cue, CueInstance, AudioClipDto, LaneInfo, EnvPointDto } from './api';
+import { followScroll } from './miniTimecode';
 import { TRACKS, ITEM_DRAG_SENSITIVITY, isCueLane, laneIndexOf, peakBinForClip, rulerLabel, rulerStepFrames } from './uiFormat';
 import { overlapSpans, wheelScroll } from './timelineInteraction';
 import { envelopeCurve, moveEnvelopePoint, normaliseEnvelope, trackEnvelopeDrag } from './envelope';
@@ -92,6 +93,7 @@ interface Props {
   fps: number;
   /** True when the song being drawn is the one actually playing. */
   isPlayingSong?: boolean;
+  followPlayhead?: boolean;
   selected: Set<string>;
   onSelect: (s: Set<string>) => void;
   onSeek: (frame: number) => void;
@@ -142,7 +144,8 @@ interface Props {
 }
 
 export default function Timeline({
-  cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, selected, onSelect, onSeek, onEnvelopeChange,
+  cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, followPlayhead = false,
+  selected, onSelect, onSeek, onEnvelopeChange,
 
 
   clipboardCount = 0, pxPerFrame: pxProp, onPxPerFrame, rowHeight: rowProp, onTrim,
@@ -773,6 +776,14 @@ export default function Timeline({
   }, [size, scrollFrames, pxPerFrame, view, frame, selected, fps, xOf, ordered, cueById, linkedCues, ghosts, cutHint, clips, peaks, tracks, lanes, isPlayingSong, dropHint, envelopeDraft]);
 
 
+  useLayoutEffect(() => {
+    if (!followPlayhead || pan.current || phDrag.current || drag.current || trim.current
+      || groupDrag.current || marquee.current || envelopeDragCleanup.current) return;
+    const windowFrames = (size.w - HEADER_W) / pxPerFrame;
+    // The main timeline can pan past the last cue, including during a live take.
+    setScrollFrames((scroll) => followScroll(scroll, frame, windowFrames, Infinity));
+  }, [followPlayhead, frame, size.w, pxPerFrame]);
+
   // The canvas backing store must match its CSS height BEFORE the browser paints.
   // As a passive effect the browser painted one frame that stretched the previous
   // bitmap over the new height — a one-frame jerk on every lane add/remove.
@@ -869,12 +880,6 @@ export default function Timeline({
       document.removeEventListener('pointerdown', onDown);
     };
   }, [menu]);
-
-  // The playhead deliberately does NOT scroll the view.
-  //
-  // Following it made the timeline jump while the operator was reading a later
-  // part of the song, and fought any pan done during playback. If the playhead
-  // leaves the viewport it simply goes off-screen until the operator pans back.
 
   /** Lane descriptor for predicates that care about kind or lock state. */
   const laneAt = (lane: number) => (lane >= 0 && lane < tracks.length ? tracks[lane] : null);

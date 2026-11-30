@@ -606,6 +606,7 @@ export const api = {
   diagnostics: () => call<Record<string, unknown>>('diagnostics'),
   canUndo: () => call<{ undo: boolean; redo: boolean; depth: number }>('can_undo'),
   undo: () => call<boolean>('undo'),
+  mainSetPinned: (pinned: boolean) => call<void>('main_set_pinned', { pinned }),
   miniToggle: (show?: boolean) => call<boolean>('mini_toggle', { show }),
   miniSetPinned: (pinned: boolean) => call<void>('mini_set_pinned', { pinned }),
   /** Open (or hide) the separate OSC/MIDI monitor window. */

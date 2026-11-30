@@ -34,6 +34,10 @@ function convertMock(finishBeforeReply, scenario) {
   const songStatus = scenario === 'song-status';
   let viewedSong = 'b';
   let songState = 'playing';
+  let playingSong = 'a';
+  let songFrame = 25;
+  let songTimecode = '00:00:00:25';
+  if (songStatus) window.setSongFrame = (frame, timecode) => { songFrame = frame; songTimecode = timecode; };
   const songFolders = [
     { id: 'a', name: 'Mở Màn', color: '#bd95fa', tracks: [], children: ['intro'] },
     { id: 'b', name: 'Tiết Mục Chính Với Tên Dài', color: '#75d6c0', tracks: [], children: ['lights'] },
@@ -93,6 +97,7 @@ function convertMock(finishBeforeReply, scenario) {
     async invoke(command,args={}){
       if (command.startsWith('convert_')) calls.push(command);
       switch(command){
+        case 'main_set_pinned': (window.mainPinCalls ??= []).push(args.pinned); return;
         case 'plugin:event|listen': { const id=next++; listeners.set(id,args); return id; }
         case 'plugin:dialog|open': if (anchorAudit) return '/fixtures/anchored.showproj';
           return args.options.directory ? '/fixtures/result' : ['/fixtures/one.pdf'];
@@ -154,19 +159,20 @@ function convertMock(finishBeforeReply, scenario) {
           return;
         }
         case 'select_folder': if (songStatus) viewedSong = args.id; return;
+        case 'transport_play': if (songStatus) { playingSong = viewedSong; songState = 'playing'; } return;
         case 'transport_pause': if (songStatus) songState = 'paused'; return;
         case 'transport_stop': if (songStatus) songState = 'stopped'; return;
         case 'transport_nudge': (window.nudges ??= []).push(args.seconds); return;
         case 'add_lane': window.addedLaneKind = args.kind; return 'r1';
         case "full_snapshot": return songStatus
-          ? {active_folder:viewedSong,playing_song:'a',folders:songFolders,instances:[],clips:[],cues}
+          ? {active_folder:viewedSong,playing_song:playingSong,folders:songFolders,instances:[],clips:[],cues}
           : audio
           ? {active_folder:"b",playing_song:"a",folders:[{id:"a",name:"A",tracks:[]},{id:"b",name:"B",tracks:[]}],instances:[],clips:[],cues:[]}
           : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:envelope ? [{id:"v1",name:"V1",kind:"video"}] : []}],instances,clips:[],cues};
         case 'dedupe_cues': window.pressFrames.pop(); return 1;
         case 'clips_paste': window.pasteFrame = args.frame; return [];
         case 'transport': return songStatus
-          ? {frame:25,state:songState,rate:'30',revision:0,active_folder:viewedSong,playing_song:'a',playhead:0}
+          ? {frame:songFrame,timecode:songTimecode,state:songState,rate:'30',revision:0,active_folder:viewedSong,playing_song:playingSong,playhead:0}
           : audio
           ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
           : pasteSingle ? {frame:135,state:'playing',rate:'30',revision:0,active_folder:'main',playing_song:'main',playhead:41}
@@ -318,6 +324,48 @@ test('song sidebar distinguishes viewing, live playback and pause at minimum wid
     assert.doesNotMatch(await js(`${card('a')}.textContent`), /Đang phát|Tạm dừng/);
     assert.equal((await appearance('a'))[0], 'rgb(42, 41, 48)');
     assert.match(await js(`${card('b')}.textContent`), /Đang xem/);
+  },1280,720,`(${convertMock})(false,"song-status")`));
+
+test('timeline Follow scrolls during playback of the viewed song only', () =>
+  withBrowser(async browser => {
+    const { js, until } = browser;
+    const follow = '[data-testid="timeline-follow"]';
+    const pressed = `document.querySelector('${follow}')?.getAttribute('aria-pressed')`;
+    const scroll = 'Number(document.querySelector(".tlhud").dataset.scroll)';
+    const frame = async (value, timecode) => {
+      await js(`window.setSongFrame(${value}, '${timecode}')`);
+      await until(`document.querySelector('[data-testid=tc-big]').textContent === '${timecode}'`);
+    };
+
+    assert.equal(await js(pressed), 'false');
+    await click(browser, '[data-testid="folder-name-a"]');
+    await until('!!document.querySelector("[data-testid=folder-viewing-a]")');
+    await frame(600, '00:00:20:00');
+    assert.equal(await js(scroll), 0);
+
+    await click(browser, follow);
+    await until(`${pressed} === 'true' && ${scroll} > 0`);
+    const beforeSwitch = await js(scroll);
+    await click(browser, '[data-testid="folder-name-b"]');
+    await until('!!document.querySelector("[data-testid=folder-viewing-b]")');
+    await frame(1200, '00:00:40:00');
+    assert.equal(await js(scroll), beforeSwitch);
+
+    await click(browser, '.tb2.play');
+    await until(`${scroll} > ${beforeSwitch}`);
+    await frame(1800, '00:01:00:00');
+    const beforePause = await js(scroll);
+    assert.ok(beforePause > beforeSwitch);
+    await click(browser, '.tb2.pause');
+    await until('!!document.querySelector("[data-testid=folder-paused-b]")');
+    await frame(2400, '00:01:20:00');
+    assert.equal(await js(scroll), beforePause);
+
+    await click(browser, follow);
+    await click(browser, '.tb2.play');
+    await frame(3000, '00:01:40:00');
+    assert.equal(await js(pressed), 'false');
+    assert.equal(await js(scroll), beforePause);
   },1280,720,`(${convertMock})(false,"song-status")`));
 
 test('song sidebar bulk Cue button folds every song and preserves individual toggles', () =>
@@ -516,6 +564,7 @@ for (const [width,height] of [[900,560],[1280,720],[1440,850]]) {
         const selectors = {
           Play: '.tb2.play', Stop: '.tb2.stop', connection: '[data-testid=status]',
           MIDI: '[data-testid=rec-toggle]', Save: '[data-testid=toolbar-save]',
+          Pin: '[data-testid=main-pin]',
           nudge: '[data-testid=playhead-nudge-plus-1]', gain: '[data-testid=master-gain]',
         };
         const boxes = Object.fromEntries(Object.entries(selectors).map(([name,selector]) =>
@@ -530,6 +579,22 @@ for (const [width,height] of [[900,560],[1280,720],[1440,850]]) {
       }
     },width,height));
 }
+
+test('the main toolbar pin replaces its timecode and toggles the main window', () =>
+  withBrowser(async browser => {
+    const { js, until } = browser;
+    const pin = '[data-testid="main-pin"]';
+    const pressed = `document.querySelector('${pin}')?.getAttribute('aria-pressed')`;
+    assert.equal(await js(pressed), 'false');
+    assert.equal(await js('!!document.querySelector(".topbars .opt-tc")'), false);
+    assert.equal(await js(`document.querySelector('${pin}').nextElementSibling.dataset.testid`), 'mini-toggle');
+    await click(browser, pin);
+    await until(`${pressed} === 'true'`);
+    await click(browser, pin);
+    await until(`${pressed} === 'false'`);
+    assert.deepEqual(await js('window.mainPinCalls'), [true, false]);
+    assert.equal(await js('!!document.querySelector("[data-testid=tc-big]")'), true);
+  },900,560,`(${convertMock})(false,"song-status")`));
 
 test('LINE nudges by signed seconds without toggling playback', () =>
   withBrowser(async browser => {
@@ -912,6 +977,21 @@ test('Mini keeps non-playing timeline still, plays viewed song after stop, and h
     assert.equal(await js('!!document.querySelector("[data-testid=mini-song-playing-a]")'), true);
     assert.equal(await js('!!document.querySelector("[data-testid=mini-song-viewing-b]")'), true);
     assert.equal(await js('!!document.querySelector("[data-testid=mini-song-viewing-c]")'), false);
+
+    // The "ĐANG PHÁT" tag must not widen the left clock: its border stays sized
+    // by the timecode, so the two side clocks hug their counters.
+    const tagGeom = await js(`(() => {
+      const card = document.querySelector('.m2-card.now');
+      const big = card.querySelector('.big').getBoundingClientRect();
+      const tag = card.querySelector('.m2-now-tag')?.getBoundingClientRect();
+      return {
+        gap: tag ? tag.top - big.bottom : null,
+        growth: card.getBoundingClientRect().width - big.width,
+      };
+    })()`);
+    assert.ok(tagGeom.gap !== null, 'playing tag should be rendered when another song plays');
+    assert.ok(tagGeom.gap >= -1, `tag must sit on its own line under the counter, gap ${tagGeom.gap}`);
+    assert.ok(tagGeom.growth <= 26, `left border must hug the counter, grew ${tagGeom.growth}px`);
 
     const ph1 = await js('document.querySelector("[data-testid=mini-playhead]").style.left');
     const viewTc1 = await js('document.querySelector("[data-testid=mini-view-tc]").textContent');

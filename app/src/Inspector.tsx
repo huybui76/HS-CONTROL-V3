@@ -473,7 +473,7 @@ export default function Inspector({
             <div className="cueinsp-field cueinsp-grow-osc">
               <span className="cueinsp-lbl">
                 Địa chỉ OSC
-                <i className="cueinsp-q" title="Chỉ dùng cho cue bật clip Resolume (.../clips/N/connect) hoặc bật cột (.../columns/N/connect).">?</i>
+                <i className="cueinsp-q" title="Nhập đường dẫn OSC ở đây. Kiểu và giá trị (ví dụ Int 2) nằm trong nút ⚙.">?</i>
               </span>
               <input data-testid="cue-address" value={addr} spellCheck={false}
                      placeholder="/composition/layers/1/clips/1/connect"
@@ -682,7 +682,7 @@ export default function Inspector({
                 {hidden ? '◨' : '⊘'}
               </button>
               <button className={`cueinsp-ico ${argsOpen ? 'on' : ''}`} data-testid="cue-args-toggle"
-                      title={`${args.length} tham số OSC`}
+                      title={`${args.length} tham số OSC · ${hasInstance ? 'Khối trên timeline' : 'Cue gốc'}`}
                       onClick={() => setArgsOpen((v) => !v)}>
                 ⚙<sup>{args.length}</sup>
               </button>

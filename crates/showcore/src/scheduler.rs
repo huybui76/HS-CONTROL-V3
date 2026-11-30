@@ -199,6 +199,10 @@ impl CueScheduler {
 
     pub fn epoch(&self) -> u64 { self.epoch }
 
+    pub(crate) fn acknowledge_trigger(&mut self, instance_id: String) {
+        self.fired.insert(instance_id);
+    }
+
     /// Skip to the new position without cutting sustained cues still under the playhead.
     pub(crate) fn nudge_to(&mut self, project: &Project, frame: u64, epoch: u64) -> Vec<SchedAction> {
         self.set_epoch(epoch);

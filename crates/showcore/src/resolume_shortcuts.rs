@@ -18,6 +18,108 @@ use std::collections::HashMap;
 
 use crate::model::midi_capture::{MidiControlKey, MidiControlKind};
 
+/// An absolute Layer or Clip address, stable even after changing the selection.
+pub struct EffectControl<'a> {
+    layer: u32,
+    clip: Option<u32>,
+    effect: &'a str,
+    parameter: &'a str,
+    key: &'a str,
+}
+
+impl<'a> EffectControl<'a> {
+    pub fn from_address(address: &'a str) -> Option<Self> {
+        let path = address.trim().strip_prefix("/composition/layers/")?;
+        let (layer, rest) = path.split_once('/')?;
+        let layer = effect_index(layer)?;
+        let (clip, key) = if let Some(rest) = rest.strip_prefix("clips/") {
+            let (clip, key) = rest.split_once('/')?;
+            (Some(effect_index(clip)?), key)
+        } else {
+            (None, rest)
+        };
+        let (effect, parameter) = effect_parts(key)?;
+        Some(Self { layer, clip, effect, parameter, key })
+    }
+
+    pub fn label(&self) -> String {
+        let mut scope = format!("Layer {}", self.layer);
+        if let Some(clip) = self.clip { scope.push_str(&format!(" · Clip {clip}")); }
+        let effect = if self.effect == "hswipepro" { "HS Wipe Pro" } else { self.effect };
+        format!("{scope} · {effect} · {}", self.parameter.to_uppercase())
+    }
+}
+
+fn effect_index(number: &str) -> Option<u32> {
+    if !number.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    number.parse().ok().filter(|index| *index != 0)
+}
+
+fn effect_parts(key: &str) -> Option<(&str, &str)> {
+    let (media, path) = key.split_once("/effects/")?;
+    if !matches!(media, "video" | "audio") { return None; }
+    let (effect, parameter) = path.split_once("/effect/")?;
+    (!effect.is_empty() && !parameter.is_empty() && !effect.contains(['/', '*'])
+        && !parameter.contains(['/', '*'])).then_some((effect, parameter))
+}
+
+/// Parameter types Resolume has already exported in its shortcut presets.
+#[derive(Default)]
+pub struct EffectButtons(HashMap<String, bool>);
+
+impl EffectButtons {
+    pub fn load(settings: Option<&std::path::Path>) -> Self {
+        let mut types = Self::default();
+        let Some(settings) = settings else { return types };
+        for kind in ["MIDI", "OSC", "Keyboard"] {
+            let Ok(entries) = std::fs::read_dir(settings.join("Shortcuts").join(kind)) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "xml")
+                    || entry.metadata().map_or(true, |meta| !meta.is_file() || meta.len() > 2 * 1024 * 1024)
+                { continue; }
+                if let Ok(xml) = std::fs::read_to_string(path) { types.read_shortcut_types(&xml); }
+            }
+        }
+        types
+    }
+
+    fn read_shortcut_types(&mut self, xml: &str) {
+        use quick_xml::events::Event;
+        use crate::resolume_map::xml_attr;
+        let mut reader = quick_xml::Reader::from_str(xml);
+        let mut button = None;
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) if e.local_name().as_ref() == "Shortcut" => {
+                    button = xml_attr(&e, "paramNodeName").filter(|kind| !kind.is_empty())
+                        .map(|kind| matches!(kind.as_str(), "ParamEvent" | "ParamTrigger"));
+                }
+                Ok(Event::End(e)) if e.local_name().as_ref() == "Shortcut" => button = None,
+                Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "ShortcutPath" => {
+                    let Some(button) = button else { continue };
+                    if xml_attr(&e, "name").as_deref() != Some("InputPath") { continue; }
+                    let Some(path) = xml_attr(&e, "path") else { continue };
+                    let Some(start) = path.rfind("/video/effects/").or_else(|| path.rfind("/audio/effects/")) else { continue };
+                    let key = &path[start + 1..];
+                    if effect_parts(key).is_some() {
+                        self.0.entry(key.to_owned()).and_modify(|prior| *prior &= button).or_insert(button);
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn is_button(&self, control: &EffectControl<'_>, no_arguments: bool) -> bool {
+        self.0.get(control.key).copied().unwrap_or_else(|| {
+            no_arguments || (control.effect == "hswipepro" && matches!(control.parameter,
+                "up" | "down" | "left" | "right" | "shapewipe" | "all" | "random" | "stop"))
+        })
+    }
+}
+
 /// One `<Shortcut>` that maps a MIDI message to an OSC address.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MidiShortcut {
