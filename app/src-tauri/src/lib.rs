@@ -116,6 +116,7 @@ pub struct Inner {
     pub ltc_capture: Option<showcore::ltc_capture::LtcCapture>,
     /// True when incoming timecode is allowed to drive the transport.
     pub chase_enabled: bool,
+    end_music: bool,
     last_ltc_sequence: Option<u64>,
     /// Monotonic document revision; the UI refetches the cue list when it changes.
     pub revision: u64,
@@ -271,6 +272,24 @@ impl AppState {
 }
 
 impl Inner {
+    fn tick_playback(&mut self, sink: &mut impl Sink) {
+        if self.end_music && !self.chase_enabled {
+            if let Some(song) = self.engine.playing_song() {
+                let end = self.project.clips.values()
+                    .filter(|clip| clip.is_audio() && clip.duration_frames > 0
+                        && clip.folder_id.as_deref() == Some(song))
+                    .map(|clip| clip.end_frame())
+                    .max();
+                if let Some(frame) = end.filter(|end| self.engine.clock().frame() >= *end) {
+                    self.engine.finish_playing_at(frame, sink);
+                    self.set_audible_now();
+                    return;
+                }
+            }
+        }
+        self.engine.tick(sink);
+    }
+
     fn nudge_active_playhead(&mut self, seconds: f64) -> bool {
         let selected = self.project.active_folder_id.clone();
         let epoch = self.engine.clock().epoch();
@@ -906,7 +925,7 @@ fn spawn_tick_thread(
 
                     if can_tick && g.engine.clock().state() == showcore::TransportState::Playing
                     {
-                        let _ = g.engine.tick(&mut pending);
+                        g.tick_playback(&mut pending);
                     }
                     // Manual sends ("Phát ngay", auto-triggered cues) are queued by
                     // commands and inbound OSC because neither owns a sink. Draining
@@ -1443,6 +1462,7 @@ fn transport(st: State<AppState>) -> serde_json::Value {
         "epoch": snap.epoch,
         "timecode": tc,
         "rate": format!("{}", g.project.rate),
+        "end_music": g.end_music,
         "forwarded": snap.forwarded,
         "dropped_safe": snap.dropped_safe,
         "held": g.engine.active_holds(),
@@ -1494,6 +1514,11 @@ fn transport_play(st: State<AppState>) {
     let mut g = st.lock();
     g.engine.play_selected_song();
     g.publish_transport_start();
+}
+
+#[tauri::command]
+fn set_end_music(st: State<AppState>, enabled: bool) {
+    st.lock().end_music = enabled;
 }
 
 /// Pause whatever is actually playing, even if another song is selected.
@@ -4561,7 +4586,7 @@ fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool
 
 
 fn initial_inner(project: Project, engine: PlaybackEngine) -> Inner {
-    Inner { engine, project, package: None, saved_hash: None, session: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, live_styles: Default::default(), mode_learn: None, mode_learn_status: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default(), opacity_takes: Default::default(), effect_buttons: Default::default() }
+    Inner { engine, project, package: None, saved_hash: None, session: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, end_music: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, live_styles: Default::default(), mode_learn: None, mode_learn_status: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default(), opacity_takes: Default::default(), effect_buttons: Default::default() }
 }
 
 pub fn run() {
@@ -4604,7 +4629,7 @@ pub fn run() {
 
 
         .invoke_handler(tauri::generate_handler![
-            full_snapshot, transport_play, transport_pause, transport_stop,
+            full_snapshot, transport_play, transport_pause, transport_stop, set_end_music,
             transport_seek, transport_nudge, set_output_mode,
             add_cue, add_cue_at, add_instance, remove_instance, move_instance, set_instance_field,
             select_folder, remove_folder, set_folder_color, copy_cue_to_folder, rename_folder,
@@ -4710,6 +4735,75 @@ pub fn run() {
 #[cfg(test)]
 mod output_transport_tests {
     use super::*;
+
+    #[test]
+    fn end_music_pauses_at_the_final_audio_clip_of_the_playing_song() {
+        let mut project = Project::new("END NHẠC");
+        project.add_folder("other", "Bài khác").unwrap();
+        project.add_folder("empty", "Không có nhạc").unwrap();
+        for (id, song, start, duration) in [
+            ("first", "main", 0, 60),
+            ("last", "main", 90, 30),
+            ("later", "other", 180, 60),
+        ] {
+            let mut clip = showcore::model::Clip::new(id, "a1", start, duration);
+            clip.folder_id = Some(song.into());
+            clip.media_id = Some("media".into());
+            project.clips.insert(id.into(), clip);
+        }
+        let mut cue_clip = showcore::model::Clip::new("legacy-cue", "v1", 280, 30);
+        cue_clip.folder_id = Some("main".into());
+        cue_clip.cue_id = Some("cue".into());
+        project.clips.insert(cue_clip.id.clone(), cue_clip);
+        project.osc_outputs[0].enabled = true;
+        let port = project.osc_outputs[0].port;
+        for (id, frame) in [("at-end", 120), ("after-end", 121)] {
+            let mut cue = Cue::new(id, id);
+            cue.osc_address = format!("/{id}");
+            project.add_cue_to_folder(cue, "main").unwrap();
+            let instance = showcore::model::CueInstance::from_cue(id, &project.cues[id], frame, "v1");
+            project.add_instance(instance).unwrap();
+        }
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        g.engine.set_mode(OutputMode::Live);
+        g.engine.enable_osc_destination("127.0.0.1", port);
+        let mut pending = PendingOsc::default();
+        assert!(!g.end_music);
+        g.engine.play_song_now("main");
+        g.engine.set_frame_for_test(122);
+        g.tick_playback(&mut pending);
+        assert!(g.engine.clock().state().is_running());
+
+        g.end_music = true;
+        g.project.active_folder_id = "other".into();
+        g.tick_playback(&mut pending);
+        assert_eq!(g.engine.clock().state(), showcore::TransportState::Paused);
+        assert_eq!(g.engine.playhead("main"), 120);
+        assert_eq!(g.engine.playhead("other"), 0);
+
+        // Switching the limit off can continue from the boundary.
+        g.end_music = false;
+        g.engine.play_song_now("main");
+        g.tick_playback(&mut pending);
+        assert!(g.engine.clock().state().is_running());
+
+        g.engine.stop_playing();
+        g.end_music = true;
+        g.engine.play_song_now("main");
+        g.engine.set_frame_for_test(70);
+        g.tick_playback(&mut pending);
+        assert!(g.engine.clock().state().is_running(), "there is another audio clip after the gap");
+        pending.0.clear();
+        g.engine.set_frame_for_test(123);
+        g.tick_playback(&mut pending);
+        assert_eq!(g.engine.playhead("main"), 120);
+        assert_eq!(pending.0.iter().map(|emission| emission.cue_id.as_str()).collect::<Vec<_>>(), ["at-end"]);
+
+        g.engine.play_song_now("empty");
+        g.engine.set_frame_for_test(600);
+        g.tick_playback(&mut pending);
+        assert!(g.engine.clock().state().is_running());
+    }
 
     #[test]
     fn ltc_one_decoded_sequence_does_not_pull_the_transport_back() {

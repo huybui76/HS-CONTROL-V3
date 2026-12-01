@@ -20,16 +20,18 @@ function positionText(seconds: number): string {
   return `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
 }
 
-function phaseText(meter: AudioFollowStatus, range: number, locked: boolean): string {
+function phaseText(meter: AudioFollowStatus, range: number, locked: boolean): [string, string] {
   const bounds = range === 0 ? 'tại playhead' : `trong ±${range} giây`;
   switch (meter.phase) {
-    case 'preparing': return 'Đang đọc nhạc…';
-    case 'waiting': return 'Chờ Play';
-    case 'listening': return `Đang dò ${bounds}`;
-    case 'no_signal': return 'Tín hiệu yếu';
-    case 'uncertain': return `Chưa khớp ${bounds}`;
-    case 'error': return meter.message;
-    case 'locked': return locked ? (meter.last_match?.synchronized ? 'Đã đồng bộ' : 'Khớp') : `Đang dò ${bounds}`;
+    case 'preparing': return ['Đọc nhạc…', 'Đang đọc nhạc tham chiếu'];
+    case 'waiting': return ['Chờ Play', 'Chờ phát bài này'];
+    case 'listening': return ['Đang dò', `Đang dò ${bounds}`];
+    case 'no_signal': return ['Tín hiệu yếu', 'Tín hiệu yếu'];
+    case 'uncertain': return ['Chưa khớp', `Chưa khớp ${bounds}`];
+    case 'error': return ['Lỗi', meter.message];
+    case 'locked':
+      if (!locked) return ['Đang dò', `Đang dò ${bounds}`];
+      return meter.last_match?.synchronized ? ['Đồng bộ', 'Đã đồng bộ dưới một frame'] : ['', 'Khớp'];
   }
 }
 
@@ -184,37 +186,44 @@ export default function AudioFollowControls({ snap, children }: {
   </button>;
 
   const controls = <>
-    {sources.map((source) => {
-      const meter = meters[source];
-      const locked = meter?.phase === 'locked' && meter.last_match?.range_seconds === rangeSeconds
-        && meter.last_match.epoch === snap.epoch;
-      const phaseClass = meter?.phase === 'locked' && !locked ? 'listening' : meter?.phase;
-      const phase = meter ? phaseText(meter, rangeSeconds, locked) : '';
-      return <span className="mr-audio-source" key={source}>
-        <button type="button" className={`mr-btn${meter ? ' on' : ''}`} disabled={pending[source] || rangePending}
-          data-testid={`audio-follow-${source}`} aria-pressed={!!meter}
+    <div className="mr-audio-buttons">
+      <button type="button" className={`mr-btn${auto ? ' on' : ''}`} data-testid="audio-follow-auto"
+        aria-pressed={auto} disabled={!api.isTauri || autoPending}
+        title="Tự dịch playhead theo số đo mới, ưu tiên AUX"
+        onKeyDown={(event) => { if (event.code === 'Space') event.stopPropagation(); }}
+        onClick={() => void toggleAuto()}>Auto Bám</button>
+      {sources.map((source) => (
+        <button key={source} type="button" className={`mr-btn${meters[source] ? ' on' : ''}`}
+          disabled={pending[source] || rangePending} data-testid={`audio-follow-${source}`} aria-pressed={!!meters[source]}
           title={`Đo vị trí nhạc qua ${labels[source]} ${rangeSeconds === 0 ? 'tại playhead' : `trong phạm vi ±${rangeSeconds} giây quanh playhead`}`}
           onClick={() => void toggle(source)}>BÁM {source === 'mic' ? 'MIC' : 'AUX'}</button>
-        {meter?.last_match && <span className={`mr-audio-reading${locked ? ' locked' : ''}`}
-          data-testid={`audio-follow-last-${source}`} title={`${labels[source]} · Vị trí và độ lệch của lần khớp gần nhất`}>
-          {!locked && 'Gần nhất · '}
-          {positionText(meter.last_match.position_seconds)} · {offsetText(meter.last_match.offset_ms)}
-        </span>}
-        {meter && <output className={`mr-audio-meter ${phaseClass}`}
-          data-testid={`audio-follow-status-${source}`} title={phase}>{phase}</output>}
-      </span>;
+      ))}
+      <button type="button" className="mr-btn" aria-expanded={settings} aria-controls="audio-follow-settings"
+        aria-label="Cài đặt bám nhạc" data-testid="audio-follow-settings-toggle" title="Cài ngõ vào, nhạc tham chiếu và phạm vi dò"
+        onClick={() => {
+          setSettings(!settings);
+          if (!settings && !sourcesInfo && api.isTauri) void loadInputs().catch((failure) => setError(String(failure)));
+        }}>⚙</button>
+    </div>
+    {sources.map((source) => {
+      const meter = meters[source];
+      if (!meter) return null;
+      const reading = meter.last_match;
+      const locked = meter.phase === 'locked' && reading?.range_seconds === rangeSeconds && reading.epoch === snap.epoch;
+      const phaseClass = meter.phase === 'locked' && !locked ? 'listening' : meter.phase;
+      const [brief, detail] = phaseText(meter, rangeSeconds, locked);
+      const offset = reading ? offsetText(reading.offset_ms) : '';
+      const caption = reading && !locked && meter.phase !== 'error' ? 'Gần nhất' : brief;
+      const title = reading
+        ? `${labels[source]} · ${detail} · ${locked ? 'Vị trí' : 'Vị trí gần nhất'} ${positionText(reading.position_seconds)} · ${offset}`
+        : `${labels[source]} · ${detail}`;
+      return <output key={source} className={`mr-audio-meter ${phaseClass}`}
+        data-testid={`audio-follow-status-${source}`} aria-label={title} aria-live="off" title={title}>
+        {labels[source]}{' '}
+        {reading && <span className="mr-audio-reading" data-testid={`audio-follow-last-${source}`}>{offset}</span>}
+        {reading && caption && ' · '}{caption}
+      </output>;
     })}
-    <button type="button" className={`mr-btn${auto ? ' on' : ''}`} data-testid="audio-follow-auto"
-      aria-pressed={auto} disabled={!api.isTauri || autoPending}
-      title="Tự dịch playhead theo số đo mới, ưu tiên AUX"
-      onKeyDown={(event) => { if (event.code === 'Space') event.stopPropagation(); }}
-      onClick={() => void toggleAuto()}>Auto Bám</button>
-    <button type="button" className="mr-btn" aria-expanded={settings} aria-controls="audio-follow-settings"
-      aria-label="Cài đặt bám nhạc" data-testid="audio-follow-settings-toggle" title="Cài ngõ vào, nhạc tham chiếu và phạm vi dò"
-      onClick={() => {
-        setSettings(!settings);
-        if (!settings && !sourcesInfo && api.isTauri) void loadInputs().catch((failure) => setError(String(failure)));
-      }}>⚙</button>
     {settings && <div className="mr-audio-settings" id="audio-follow-settings">
       <label title="0 giây chỉ kiểm tra độ khớp tại playhead">Phạm vi dò
         <select value={rangeSeconds} data-testid="audio-follow-range" disabled={changing || rangePending}

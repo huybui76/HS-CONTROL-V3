@@ -864,6 +864,19 @@ impl PlaybackEngine {
         sent
     }
 
+    /// Finish local playback on the end frame, keeping the playhead there.
+    pub fn finish_playing_at<S: Sink>(&mut self, frame: u64, sink: &mut S) {
+        self.clock.pause();
+        self.clock.seek_silent(frame);
+        // A late tick can still deliver the last frame. If the operator enabled
+        // the limit after passing it, leave cues already processed alone.
+        if self.scheduler.prepare_playback_end(frame) {
+            self.tick(sink);
+        }
+        self.pause();
+        self.drain_hold_releases(sink);
+    }
+
     fn drain_hold_releases<S: Sink>(&mut self, sink: &mut S) -> Vec<Emission> {
         let queued = std::mem::take(&mut self.pending_releases);
         self.emit_actions(queued, sink)

@@ -39,6 +39,8 @@ function convertMock(finishBeforeReply, scenario) {
   const followRequests = window.followRequests = [];
   const followSyncRequests = window.followSyncRequests = [];
   const followRangeRequests = window.followRangeRequests = [];
+  const endMusicRequests = window.endMusicRequests = [];
+  let endMusic = false;
   let followEpoch = 42;
   let followRange = 10;
   if (followSync) window.setMicReading = (offset_ms, synchronized) => {
@@ -139,6 +141,10 @@ function convertMock(finishBeforeReply, scenario) {
           followRangeRequests.push(args.seconds);
           followRange = args.seconds;
           return;
+        case 'set_end_music':
+          endMusicRequests.push(args.enabled);
+          endMusic = args.enabled;
+          return;
         case 'main_set_pinned': (window.mainPinCalls ??= []).push(args.pinned); return;
         case 'plugin:event|listen': { const id=next++; listeners.set(id,args); return id; }
         case 'plugin:dialog|open': if (anchorAudit) return '/fixtures/anchored.showproj';
@@ -219,7 +225,7 @@ function convertMock(finishBeforeReply, scenario) {
           ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
           : pasteSingle ? {frame:135,state:'playing',rate:'30',revision:0,active_folder:'main',playing_song:'main',playhead:41}
           : followSync ? {frame:300,state:'playing',epoch:followEpoch,rate:'30',active_folder:'main',playing_song:'main',timecode:'00:00:10:00',revision:0}
-          : {frame:0,state:'stopped',rate:smpte ? '29.97' : '30',timecode:smpte ? '00:00:00;00' : '00:00:00:00',revision:0};
+          : {frame:0,state:'stopped',rate:smpte ? '29.97' : '30',timecode:smpte ? '00:00:00;00' : '00:00:00:00',revision:0,end_music:endMusic};
         case 'cues': return {revision:envelopeCommits.length+smpteCommits.length,cues,instances:structuredClone(instances),clips:audioFollow ? [followClip] : []};
         case 'set_instance_field':
           if (args.field === 'smpte_frame') {
@@ -700,11 +706,16 @@ test('Bám nhạc starts and stops AUX and Mic separately and only reports a dif
     const requests = await js('window.followRequests');
     assert.deepEqual(requests.map(({source,device,channel,clipId}) => [source,device,channel,clipId]),
       [['aux','USB AUX',1,'reference'], ['mic','MacBook Microphone',1,'reference']]);
-    assert.match(await js('document.querySelector("[data-testid=audio-follow-last-aux]")?.textContent'), /12.420.*−2.300/);
-    assert.match(await js('document.querySelector("[data-testid=audio-follow-last-mic]")?.textContent'), /12.420.*\+1.750/);
+    const order = await js(`Array.from(document.querySelectorAll('.midirecbar [data-testid^="audio-follow-"]'))
+      .map(element => element.dataset.testid)`);
+    assert.deepEqual(order.slice(0, 4), [
+      'audio-follow-auto', 'audio-follow-aux', 'audio-follow-mic', 'audio-follow-settings-toggle',
+    ]);
+    assert.equal(await js('document.querySelector("[data-testid=audio-follow-last-aux]")?.textContent'), '−2.300 s');
+    assert.equal(await js('document.querySelector("[data-testid=audio-follow-last-mic]")?.textContent'), '+1.750 s');
     await js('window.loseMicMatch()');
-    await until('document.querySelector("[data-testid=audio-follow-status-mic]")?.textContent.includes("±10 giây")');
-    assert.match(await js('document.querySelector("[data-testid=audio-follow-last-mic]").textContent'), /Gần nhất.*12.420.*\+1.750/);
+    await until('document.querySelector("[data-testid=audio-follow-status-mic]")?.title.includes("Chưa khớp trong ±10 giây")');
+    assert.match(await js('document.querySelector("[data-testid=audio-follow-status-mic]").title'), /12.420.*\+1.750/);
     assert.equal(await js('document.querySelector(".tb2.play").classList.contains("on")'), false);
     await click(browser, aux);
     await until(pressed(aux, false));
@@ -758,15 +769,15 @@ test('Bám nhạc changes the search range while measuring and reports subframe 
     await choose(20);
     await until(`${apply}.disabled`);
     await js('window.loseMicMatch()');
-    await until(`${meter}.textContent.includes("±20 giây")`);
+    await until(`${meter}.title.includes("Chưa khớp trong ±20 giây")`);
     await js('window.setMicReading(32, true)');
-    await until(`${meter}.textContent === "Đã đồng bộ"`);
+    await until(`${meter}.textContent.includes("Đồng bộ")`);
     assert.equal(await js(`${apply}.disabled`), true);
     await js('window.setMicReading(34, false)');
     await until(`!${apply}.disabled`);
     await choose(0);
     await js('window.setMicReading(1, true)');
-    await until(`${meter}.textContent === "Đã đồng bộ"`);
+    await until(`${meter}.textContent.includes("Đồng bộ")`);
     assert.equal(await js(`${apply}.disabled`), true);
     assert.deepEqual(await js('window.followRangeRequests'), [20, 0]);
   }, 1280, 800, `(${convertMock})(false,"audio-follow-sync")`));
@@ -774,6 +785,7 @@ test('Bám nhạc changes the search range while measuring and reports subframe 
 test('FOLLOW and Bám nhạc buttons only change their border on hover', () =>
   withBrowser(async browser => {
     const { js, call, until } = browser;
+    await until('document.querySelector("[data-testid=who]")?.textContent.includes("Fixture")');
     const move = (x, y) => call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
     for (const name of ['timeline-follow', 'audio-follow-aux', 'audio-follow-mic']) {
       const selector = `document.querySelector('[data-testid="${name}"]')`;
@@ -813,6 +825,18 @@ test('MIDI REC and LINE controls remain within the center at minimum window widt
     }).filter(id => id !== null)`);
     assert.deepEqual(clipped, []);
   },900,560,`localStorage.setItem('hs.sidebarWidth', JSON.stringify({left:280,right:280}));`));
+
+test('END NHẠC replaces the OSC-only button and starts off', () =>
+  withBrowser(async ({ js, until }) => {
+    const control = 'document.querySelector("[data-testid=end-music]")';
+    assert.equal(await js(`${control}?.getAttribute('aria-pressed')`), 'false');
+    assert.equal(await js('document.querySelector("[data-testid=learn-osc-only]") === null'), true);
+    await js(`${control}.click()`);
+    await until(`${control}.getAttribute('aria-pressed') === 'true'`);
+    await js(`${control}.click()`);
+    await until(`${control}.getAttribute('aria-pressed') === 'false'`);
+    assert.deepEqual(await js('window.endMusicRequests'), [true, false]);
+  }, 900, 560, `(${convertMock})(false,"audio-follow")`));
 
 test('the Record lane button is only in LINE and still adds a Record lane', () =>
   withBrowser(async browser => {

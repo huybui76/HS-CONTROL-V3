@@ -1021,6 +1021,14 @@ export default function App() {
             follow={followTimeline}
             audioFollow={audioControls}
             onFollow={() => setFollowTimeline((on) => !on)}
+            onEndMusic={(enabled) => {
+              if (!api.isTauri) {
+                setSnap((prev) => ({ ...prev, end_music: enabled }));
+                return;
+              }
+              void api.setEndMusic(enabled)
+                .catch((error) => setStatus(`END NHẠC: ${error}`));
+            }}
             learning={midiLive.learning}
             selectedCueId={selectedCueId(selected, snap.cues, instances)}
             onRecord={(on) => {
@@ -1043,7 +1051,6 @@ export default function App() {
                 .catch((e) => setStatus(`không học được: ${e}`));
             }}
             onScanResolume={() => { /* the bar re-reads the map itself */ }}
-            onStatus={setStatus}
           />
 
           {/* Lane toolbar: create lanes, and show which song they belong to. */}

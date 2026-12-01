@@ -143,6 +143,7 @@ export interface TransportSnap {
   forwarded: number; dropped_safe: number; held: number;
   transport_mode: 'safe' | 'live'; revision: number;
   playing_song?: string | null;
+  end_music?: boolean;
 }
 
 export interface LtcDevice { name: string; channels: number; sample_rate: number; }
@@ -208,6 +209,7 @@ export interface Snapshot {
   epoch: number; timecode: string; rate: string;
   forwarded: number; dropped_safe: number; held: number;
   transport_mode: 'safe' | 'live';
+  end_music?: boolean;
   cues: Cue[]; instances: CueInstance[]; clips: AudioClipDto[];
   media_revision?: number;
   active_folder: string; playing_song?: string | null; playhead?: number;
@@ -470,6 +472,7 @@ export const api = {
   play: () => call<void>('transport_play'),
   pause: () => call<void>('transport_pause'),
   stop: () => call<void>('transport_stop'),
+  setEndMusic: (enabled: boolean) => call<void>('set_end_music', { enabled }),
   seek: (frame: number) => call<void>('transport_seek', { frame }),
   nudge: (seconds: number) => call<void>('transport_nudge', { seconds }),
   setMode: (mode: 'safe' | 'live') => call<void>('set_output_mode', { mode }),

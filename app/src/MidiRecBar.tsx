@@ -18,18 +18,18 @@ interface Props {
   audioFollow: ReactNode;
   /** The cue currently learning, if any. */
   learning: string | null;
-  /** The cue selected in the list, for `MAP` / `Bấm = bản OSC`. */
+  /** The cue selected in the list, for `MAP`. */
   selectedCueId: string | null;
   onRecord: (on: boolean) => void;
   onFollow: () => void;
+  onEndMusic: (enabled: boolean) => void;
   onLearn: (cueId: string | null) => void;
   onScanResolume: () => void;
-  onStatus: (s: string) => void;
 }
 
 export default function MidiRecBar({
   snap, armedPorts, recording, follow, audioFollow, learning, selectedCueId,
-  onRecord, onFollow, onLearn, onScanResolume, onStatus,
+  onRecord, onFollow, onEndMusic, onLearn, onScanResolume,
 }: Props) {
   const [map, setMap] = useState<ResolumeMapDto | null>(null);
   const [busy, setBusy] = useState(false);
@@ -91,17 +91,14 @@ export default function MidiRecBar({
       >{learning && learning === selectedCueId ? '● ĐANG HỌC' : 'MAP'}</button>
 
       <button
-        className="mr-btn"
-        data-testid="learn-osc-only"
-        disabled={!selectedCueId}
-        title="Bấm = bản OSC: không cần bấm phím, chỉ bấm clip trong Resolume"
-        onClick={() => {
-          if (!selectedCueId) return;
-          void api.midiLearnArm(selectedCueId, true, true)
-            .then(() => onStatus('đang chờ OSC — bấm clip trong Resolume'))
-            .catch((e) => onStatus(`không học được: ${e}`));
-        }}
-      >Bấm = bản OSC</button>
+        type="button"
+        className={`mr-btn${snap.end_music ? ' on' : ''}`}
+        data-testid="end-music"
+        aria-pressed={!!snap.end_music}
+        title="Dừng playhead ở cuối đoạn audio cuối cùng của bài đang phát"
+        onKeyDown={(event) => { if (event.code === 'Space') event.stopPropagation(); }}
+        onClick={() => onEndMusic(!snap.end_music)}
+      >END NHẠC</button>
 
       <button
         type="button"

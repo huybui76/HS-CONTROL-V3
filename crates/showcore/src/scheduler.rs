@@ -280,6 +280,17 @@ impl CueScheduler {
 
     pub fn song(&self) -> Option<&str> { self.song.as_deref() }
 
+    /// Keep the fire ledger if a playback limit is enabled behind the playhead.
+    /// Return whether the end frame still needs a scheduler pass.
+    pub(crate) fn prepare_playback_end(&mut self, frame: u64) -> bool {
+        if self.last_frame.is_some_and(|last| last >= frame) {
+            self.last_frame = Some(frame);
+            false
+        } else {
+            true
+        }
+    }
+
     /// Advance to `frame` and emit the actions that must happen now.
     pub fn advance(&mut self, project: &Project, frame: u64) -> Vec<SchedAction> {
         let mut actions = Vec::new();
