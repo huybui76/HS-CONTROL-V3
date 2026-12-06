@@ -932,11 +932,9 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .mtop:hover{background:#22252c}
 .mtop.open{background:#2c3038;color:#fff}
 .mtop.tool{color:#7ee0c0}
-.mtop.khac{color:#c9a2ff}
 .mtop .cnt{display:inline-block;margin-left:5px;font-size:9px;font-weight:800;
   color:#0c0e12;background:#7a8290;border-radius:8px;padding:1px 4px}
 .mtop.tool .cnt{background:#2b6b57;color:#c9ffe9}
-.mtop.khac .cnt{background:#4a3a66;color:#e7d6ff}
 .topbars .grow{flex:1}
 .topbars .row1r{display:flex;align-items:center;gap:8px;padding:0 14px}
 .chip2{display:flex;align-items:center;gap:6px;background:#171a20;border:1px solid #2a2e36;

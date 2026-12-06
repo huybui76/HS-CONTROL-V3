@@ -76,13 +76,21 @@ function convertMock(finishBeforeReply, scenario) {
   const smpte = scenario === 'smpte';
   const rapidPresses = scenario === 'rapid-presses';
   const envelopeDirect = scenario === 'envelope-direct';
-  const envelope = scenario === 'envelope' || envelopeDirect || smpte || rapidPresses;
+  const contextEdit = scenario === 'context-edit';
+  const envelope = scenario === 'envelope' || envelopeDirect || smpte || rapidPresses || contextEdit;
   const cues = envelope ? [{id:'float-cue',name:'Fader',mode:'float',osc_address:'/fader',args:[],enabled:true,duration_frames:30,color:'#aa66ee',folder_id:'main'}] : [];
   if (songStatus) cues.push(
     {id:'intro',name:'Intro sân khấu',mode:'trigger',osc_address:'/intro',args:[],enabled:true,duration_frames:1,folder_id:'a'},
     {id:'lights',name:'Ánh sáng sân khấu',mode:'trigger',osc_address:'/lights',args:[],enabled:true,duration_frames:1,folder_id:'b'},
   );
   const instances = envelope ? [{id:'env-block',cue_id:'float-cue',folder_id:'main',track:'v1',start_frame:10,duration_frames:30,mode:'float',enabled:true,envelope:[{at:0,value_milli:100},{at:20,value_milli:600}]}] : [];
+  const contextCalls = window.contextCalls = [];
+  let contextClipboard = 0;
+  const videoLanes = contextEdit ? ['v4', 'v2'] : ['v1'];
+  if (contextEdit) {
+    instances[0].track = 'v2';
+    instances.push({ ...instances[0], id:'other-block', start_frame:56 });
+  }
   if (envelopeDirect) instances[0].envelope.push({at:29,value_milli:820});
   if (rapidPresses) {
     instances[0].mode = 'trigger';
@@ -216,9 +224,18 @@ function convertMock(finishBeforeReply, scenario) {
           ? {active_folder:viewedSong,playing_song:playingSong,folders:songFolders,instances:[],clips:[],cues}
           : audio
           ? {active_folder:"b",playing_song:"a",folders:[{id:"a",name:"A",tracks:[]},{id:"b",name:"B",tracks:[]}],instances:[],clips:[],cues:[]}
-          : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:envelope ? [{id:"v1",name:"V1",kind:"video"}] : []}],instances,clips:audioFollow ? [followClip] : [],cues};
+          : {active_folder:"main",folders:[{id:"main",name:"Fixture",tracks:envelope ? videoLanes.map(id=>({id,name:id.toUpperCase(),kind:"video"})) : []}],instances,clips:audioFollow ? [followClip] : [],cues};
         case 'dedupe_cues': window.pressFrames.pop(); return 1;
-        case 'clips_paste': window.pasteFrame = args.frame; return [];
+        case 'clips_copy':
+        case 'clips_cut': contextCalls.push([command, args]); return ++contextClipboard;
+        case 'clipboard_size': return contextClipboard;
+        case 'clips_duplicate': contextCalls.push([command, args]); return [];
+        case 'clips_delete': contextCalls.push([command, args]); return;
+        case 'clips_paste':
+          window.pasteFrame = args.frame;
+          if (contextEdit) contextCalls.push([command, args]);
+          if (contextEdit && window.lockContextLane) throw 'Làn V4 đang khóa.';
+          return [];
         case 'transport': return songStatus
           ? {frame:songFrame,timecode:songTimecode,state:songState,rate:'30',revision:0,active_folder:viewedSong,playing_song:playingSong,playhead:0}
           : audio
@@ -583,6 +600,84 @@ test('F08 double-click removes a point and the next empty click adds one', () =>
     await wait(200);
     assert.equal(await js('window.envelopeCommits.at(-1).length'),2);
   },1280,720,`(${convertMock})(false,"envelope")`));
+
+test('timeline context actions target the clicked cue and paste at the clicked V4 frame', () =>
+  withBrowser(async ({js,call,until}) => {
+    await until('document.querySelector(".tlhud span")?.textContent.startsWith("2 lần")');
+    const spot = (frame, lane) => js(`(() => {
+      const hud = document.querySelector('.tlhud');
+      const zoom = Number(hud.dataset.zoom);
+      const canvas = document.querySelector('[data-testid=timeline-canvas]').getBoundingClientRect();
+      return {x:canvas.left+74+(${frame}-Number(hud.dataset.scroll))*zoom,
+        y:canvas.top+26+${lane}*Number(hud.dataset.rowh)+10};
+    })()`);
+    const press = async (point, button) => {
+      await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...point});
+      await call('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button, clickCount:1});
+      await call('Input.dispatchMouseEvent', {type:'mouseReleased', ...point, button, clickCount:1});
+    };
+    const menu = async (frame, lane, action) => {
+      await press(await spot(frame, lane), 'right');
+      await until(`document.querySelector("[data-testid=menu-${action}]")?.disabled === false`);
+      const point = await js(`(() => {
+        const r = document.querySelector('[data-testid=menu-${action}]').getBoundingClientRect();
+        return { x:r.left+r.width/2, y:r.top+r.height/2 };
+      })()`);
+      await press(point, 'left');
+    };
+    await press(await spot(20, 1), 'left');
+    await menu(65, 1, 'copy');
+    await until('window.contextCalls.length === 1');
+    await menu(123, 0, 'paste');
+    await until('window.contextCalls.length === 2');
+    await js('window.lockContextLane = true');
+    await menu(130, 0, 'paste');
+    await until('document.querySelector("[data-testid=status]").textContent.includes("Làn V4 đang khóa")');
+    for (const [index, action] of ['duplicate', 'cut', 'delete'].entries()) {
+      await menu(65, 1, action);
+      await until(`window.contextCalls.length === ${index + 4}`);
+    }
+    assert.deepEqual(await js('window.contextCalls'), [
+      ['clips_copy',{ids:['other-block']}],
+      ['clips_paste',{frame:123,track:'v4',song:'main'}],
+      ['clips_paste',{frame:130,track:'v4',song:'main'}],
+      ['clips_duplicate',{ids:['other-block']}],
+      ['clips_cut',{ids:['other-block']}],
+      ['clips_delete',{ids:['other-block']}],
+    ]);
+  },1440,840,`(${convertMock})(false,"context-edit")`));
+
+test('the simplified menu can select audio and cues in the viewed song together', () =>
+  withBrowser(async (browser) => {
+    const { js, until } = browser;
+    await until('document.querySelector(".tlhud")?.dataset.audio === "1"');
+    const menus = await js('Array.from(document.querySelectorAll(".menus .mtop"), button => button.firstChild.textContent)');
+    assert.deepEqual(menus, ['File', 'Chỉnh sửa', 'Xem', 'Công cụ']);
+    assert.equal(await js('!!document.querySelector("[data-testid=mini-toggle]")'), true);
+    const chooseEdit = async (label) => {
+      await js('document.querySelector("[data-testid=edit-menu]").previousElementSibling.click()');
+      await js(`Array.from(document.querySelectorAll('[data-testid=edit-menu] button'))
+        .find(button => button.querySelector('.lbl').firstChild.textContent === ${JSON.stringify(label)}).click()`);
+    };
+    await chooseEdit('Chọn tất cả');
+    await chooseEdit('Sao chép clip');
+    await until('window.contextCalls.length === 1');
+    assert.deepEqual(await js('window.contextCalls'), [['clips_copy', {ids:['env-block', 'audio-main']}]]);
+  }, 1280, 800, `(() => {
+    (${convertMock})(false, "envelope");
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (command === 'full_snapshot' || command === 'cues') {
+        result.clips = ['main', 'other'].map(folder => ({
+          id: 'audio-' + folder, folder_id: folder, media_id: 'song', track: 'a1',
+          start_frame: 30, duration_frames: 90, source_in_secs: 0, name: 'Nhạc thử',
+        }));
+        result.instances = [...result.instances, {...result.instances[0], id:'cue-other', folder_id:'other'}];
+      }
+      return result;
+    };
+  })()`));
 
 test('U03 keeps a timeline menu inside the right and bottom edges', () =>
   withBrowser(async ({js,call,until}) => {

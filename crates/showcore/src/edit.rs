@@ -10,6 +10,7 @@
 //!   3. a cue is an instant event and is never given clip semantics.
 
 use crate::model::cue::Cue;
+use crate::model::instance::CueInstance;
 use crate::model::project::Project;
 use crate::model::timeline::Clip;
 
@@ -430,6 +431,8 @@ mod tests {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Clipboard {
     pub clips: Vec<Clip>,
+    pub instances: std::collections::BTreeMap<String, CueInstance>,
+    pub cues: std::collections::BTreeMap<String, Cue>,
     /// Lowest `start_frame` among the copied clips, used to keep relative timing.
     pub anchor_frame: u64,
 }
@@ -439,27 +442,30 @@ impl Clipboard {
 
     /// Capture the given objects, preserving their relative offsets.
     ///
-    /// An id may name a clip OR a cue. A bare cue has no clip entry (the UI creates
-    /// cues directly), so one is synthesised for the clipboard. Without this the
-    /// timeline showed cue bars that no editing operation could reach.
+    /// Capture audio clips and cue appearances, including per-appearance values.
     pub fn capture(p: &Project, ids: &[String]) -> Result<Clipboard, EditError> {
         if ids.is_empty() { return Err(EditError::EmptySelection); }
         let mut clips = Vec::with_capacity(ids.len());
+        let mut instances = std::collections::BTreeMap::new();
+        let mut cues = std::collections::BTreeMap::new();
         for id in ids {
-            if let Some(c) = p.clips.get(id) {
-                clips.push(c.clone());
+            let clip = if let Some(c) = p.clips.get(id) {
+                c.clone()
             } else if let Some(inst) = p.instances.get(id) {
-                // A cue appearance is a timeline object in its own right; copying
-                // it copies where it sits, never the cue definition.
                 let mut c = Clip::new(id.clone(), &inst.track, inst.start_frame, inst.duration_frames);
                 c.cue_id = Some(inst.cue_id.clone());
-                clips.push(c);
+                instances.insert(id.clone(), inst.clone());
+                c
             } else {
                 return Err(EditError::UnknownClip(id.clone()));
+            };
+            if let Some(cue) = clip.cue_id.as_ref().and_then(|cue_id| p.cues.get(cue_id)) {
+                cues.insert(cue.id.clone(), cue.clone());
             }
+            clips.push(clip);
         }
         let anchor = clips.iter().map(|c| c.start_frame).min().unwrap_or(0);
-        Ok(Clipboard { clips, anchor_frame: anchor })
+        Ok(Clipboard { clips, instances, cues, anchor_frame: anchor })
     }
 
     /// Resolve an id to the clip that represents it, if the document has one.
@@ -488,7 +494,8 @@ fn fresh_ids(p: &Project, n: usize) -> Vec<String> {
     let mut k = 0usize;
     while out.len() < n {
         let id = format!("clip-{}", p.clips.len() + k + 1);
-        if !p.clips.contains_key(&id) {
+        if !p.clips.contains_key(&id) && !p.instances.contains_key(&id)
+            && !p.cues.contains_key(&format!("{id}-cue")) {
             out.push(id);
         }
         k += 1;

@@ -414,9 +414,10 @@ export function contextMenuTarget(
   lanes: readonly LaneArg[],
   rulerH: number = RULER_H,
 ): ContextTarget {
-  const t = dropTarget(x, y, v, lanes.map((l) => l.id), rowHOf(v), rulerH);
-  const lane = t.lane >= 0 ? lanes[t.lane] : null;
-  return { ...t, canAddCue: acceptsDrop('cue', lane) };
+  const frame = Math.max(0, Math.round(fOf(x, v)));
+  const index = x >= HEADER_W ? laneOf(y - rulerH + RULER_H, v) : -1;
+  const lane = lanes[index];
+  return { frame, lane: lane ? index : -1, track: lane?.id ?? null, canAddCue: acceptsDrop('cue', lane ?? null) };
 }
 
 /**

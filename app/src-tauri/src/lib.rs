@@ -1715,13 +1715,14 @@ fn add_instance(st: State<AppState>, cue_id: String, frame: u64, track: String) 
 }
 
 #[tauri::command]
-fn remove_instance(st: State<AppState>, id: String) {
+fn remove_instance(st: State<AppState>, id: String) -> Result<(), String> {
     let mut g = st.lock();
-    let _ = edit(&mut g, |p| {
-        if !p.can_edit_instance(&id) { return Err("lane is locked".into()); }
+    edit(&mut g, |p| {
+        let instance = p.instances.get(&id).ok_or("Không tìm thấy cue trên timeline.")?;
+        check_unlocked(p, &instance.folder_id, &instance.track)?;
         p.remove_instance(&id);
         Ok(())
-    });
+    })
 }
 
 /// Move one appearance. Its siblings and its cue are untouched.
@@ -2739,44 +2740,57 @@ fn clips_copy(st: State<AppState>, ids: Vec<String>) -> Result<usize, String> {
     Ok(n)
 }
 
-/// Paste the clipboard at `frame`, keeping relative spacing.
+/// Paste at the requested frame. A context-menu paste also supplies the destination lane.
 #[tauri::command]
-fn clips_paste(st: State<AppState>, frame: u64) -> Result<Vec<String>, String> {
+fn clips_paste(st: State<AppState>, frame: u64, track: Option<String>, song: Option<String>) -> Result<Vec<String>, String> {
     let mut g = st.lock();
+    if song.as_deref().is_some_and(|song| song != g.project.active_folder_id) {
+        return Err("Bài đích đã đổi.".into());
+    }
     let mut staged = g.project.clone();
-    let ids = paste_into_active_song(&mut staged, &g.clipboard, frame)?;
-    edit(&mut g, move |project| {
+    let ids = paste_into_active_song(&mut staged, &g.clipboard, frame, track.as_deref())?;
+    edit(&mut g, |project| {
         *project = staged;
         Ok(())
     })?;
     Ok(ids)
 }
 
+fn check_unlocked(project: &Project, song: &str, track: &str) -> Result<(), String> {
+    if project.lane_locked_in(song, track) {
+        return Err(format!("Làn {} đang khóa.", track.to_uppercase()));
+    }
+    Ok(())
+}
+
 fn paste_into_active_song(
-    project: &mut Project, clipboard: &showcore::edit::Clipboard, frame: u64,
+    project: &mut Project, clipboard: &showcore::edit::Clipboard, frame: u64, track: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let song = project.active_folder_id.clone();
-    let paste = showcore::edit::paste_clips(project, clipboard, frame).map_err(|e| e.to_string())?;
-    let mut ids = Vec::with_capacity(paste.clips.len());
+    let folder = project.folders.iter().find(|folder| folder.id == song).ok_or("Không tìm thấy bài đích.")?;
+    let mut placed = clipboard.clone();
+    for clip in &mut placed.clips {
+        let requested = track.unwrap_or(&clip.track);
+        let lane = folder.tracks.iter().find(|lane| lane.id.eq_ignore_ascii_case(requested))
+            .ok_or_else(|| format!("Làn {} không có trong bài đích.", requested.to_uppercase()))?;
+        check_unlocked(project, &song, &lane.id)?;
+        let accepts_cues = lane.kind != showcore::model::TrackKind::Audio;
+        if accepts_cues != clip.is_cue() {
+            return Err(format!("Làn {} không nhận loại clip này.", lane.name));
+        }
+        clip.track.clone_from(&lane.id);
+    }
+    let paste = showcore::edit::paste_clips(project, &placed, frame).map_err(|e| e.to_string())?;
     for (mut clip, source) in paste.clips.into_iter().zip(&clipboard.clips) {
-        if !project.lane_accepts_in(&song, &clip.track) {
-            return Err(format!("Làn {} đã khóa hoặc không có trong bài đích.", clip.track));
-        }
-        while project.instances.contains_key(&clip.id)
-            || project.cues.contains_key(&format!("{}-cue", clip.id)) {
-            clip.id.push('-');
-        }
-        ids.push(clip.id.clone());
         if let Some(cue_id) = &clip.cue_id {
             let new_cue_id = format!("{}-cue", clip.id);
-            project.copy_cue_to_folder(cue_id, &song, &new_cue_id).map_err(|e| e.to_string())?;
-            let new_cue = project.cues.get_mut(&new_cue_id).ok_or("Thiếu cue vừa sao chép.")?;
-            // A pasted appearance has a new timeline position. The independent
-            // SMPTE output belongs to the original cue definition.
-            new_cue.smpte_frame = None;
-            let mut instance = project.instances.get(&source.id).cloned().unwrap_or_else(|| {
-                showcore::model::instance::CueInstance::from_cue(
-                    &clip.id, new_cue, clip.start_frame, &clip.track,
+            let mut cue = clipboard.cues.get(cue_id).cloned().ok_or("Thiếu cue trong clipboard.")?;
+            // The independent SMPTE trigger belongs to the original cue definition.
+            cue.smpte_frame = None;
+            project.add_cue_copy(cue, &song, &new_cue_id).map_err(|e| e.to_string())?;
+            let mut instance = clipboard.instances.get(&source.id).cloned().unwrap_or_else(|| {
+                showcore::model::CueInstance::from_cue(
+                    &clip.id, &project.cues[&new_cue_id], clip.start_frame, &clip.track,
                 )
             });
             instance.id = clip.id;
@@ -2784,6 +2798,7 @@ fn paste_into_active_song(
             instance.folder_id = song.clone();
             instance.start_frame = clip.start_frame;
             instance.duration_frames = clip.duration_frames;
+            instance.track = clip.track;
             instance.recorded = false;
             project.add_instance(instance).map_err(|e| e.to_string())?;
         } else {
@@ -2791,110 +2806,78 @@ fn paste_into_active_song(
             project.clips.insert(clip.id.clone(), clip);
         }
     }
-    Ok(ids)
+    Ok(paste.ids)
 }
 
-/// Cut: copy then remove.
+/// Cut removes the selected appearances only after saving their complete payload.
 #[tauri::command]
 fn clips_cut(st: State<AppState>, ids: Vec<String>) -> Result<usize, String> {
     let mut g = st.lock();
-    let cb = showcore::edit::Clipboard::capture(&g.project, &ids).map_err(|e| e.to_string())?;
-    let n = cb.clips.len();
-    g.clipboard = cb;
-    // A cue-shaped object must have its cue removed too, or the timeline keeps
-    // drawing a bar for a cue that no longer has a clip.
-    let cue_ids: Vec<String> = ids.iter()
-        .filter(|id| g.project.cues.contains_key(*id))
-        .cloned()
-        .collect();
-    let clip_ids: Vec<String> = ids.iter()
-        .filter(|id| g.project.clips.contains_key(*id))
-        .cloned()
-        .collect();
-    edit(&mut g, |p| {
-        if !clip_ids.is_empty() {
-            let _ = showcore::edit::cut_clips(p, &clip_ids);
-        }
-        for cid in &cue_ids { p.remove_cue(cid); }
-        Ok(())
-    })?;
+    let clipboard = showcore::edit::Clipboard::capture(&g.project, &ids).map_err(|e| e.to_string())?;
+    remove_timeline_items(&mut g, &ids)?;
+    let n = clipboard.clips.len();
+    g.clipboard = clipboard;
     Ok(n)
 }
 
-/// Duplicate in place, immediately after the original block.
 #[tauri::command]
 fn clips_duplicate(st: State<AppState>, ids: Vec<String>) -> Result<Vec<String>, String> {
     let mut g = st.lock();
-    // Duplicate through the clipboard so cue-shaped objects get their cue recreated,
-    // exactly like paste does.
-    let cb = showcore::edit::Clipboard::capture(&g.project, &ids).map_err(|e| e.to_string())?;
-    let span = cb.clips.iter()
-        .map(|c| c.start_frame.saturating_sub(cb.anchor_frame) + c.duration_frames.max(1))
-        .max().unwrap_or(1);
-    let at = cb.anchor_frame.saturating_add(span);
-    let r = showcore::edit::paste_clips(&g.project, &cb, at).map_err(|e| e.to_string())?;
-    let out = r.ids.clone();
-    let mut new_cues: Vec<Cue> = Vec::new();
-    for c in &r.clips {
-        if let Some(src_cue_id) = &c.cue_id {
-            if let Some(src) = g.project.cues.get(src_cue_id).cloned() {
-                let mut nc = src;
-                nc.id = format!("{}-cue", c.id);
-                new_cues.push(nc);
-            }
-        }
-    }
-    edit(&mut g, |p| {
-        for nc in &new_cues { p.add_cue(nc.clone()).map_err(|e| e.to_string())?; }
-        for c in &r.clips {
-            let mut cc = c.clone();
-            if cc.cue_id.is_some() { cc.cue_id = Some(format!("{}-cue", c.id)); }
-            p.clips.insert(cc.id.clone(), cc);
-        }
+    let clipboard = showcore::edit::Clipboard::capture(&g.project, &ids).map_err(|e| e.to_string())?;
+    let at = clipboard.clips.iter().map(|clip| clip.end_frame().max(clip.start_frame.saturating_add(1)))
+        .max().unwrap_or(clipboard.anchor_frame);
+    let mut staged = g.project.clone();
+    let out = paste_into_active_song(&mut staged, &clipboard, at, None)?;
+    edit(&mut g, |project| {
+        *project = staged;
         Ok(())
     })?;
     Ok(out)
 }
 
-/// Delete clips (used by the context menu and the Delete key).
+fn delete_timeline_items(project: &mut Project, ids: &[String]) -> Result<(), String> {
+    let mut cue_ids = std::collections::BTreeSet::new();
+    for id in ids {
+        if let Some(clip) = project.clips.get(id) {
+            let song = clip.folder_id.as_deref().unwrap_or(&project.active_folder_id);
+            check_unlocked(project, song, &clip.track)?;
+            cue_ids.extend(clip.cue_id.iter().cloned());
+        } else if let Some(instance) = project.instances.get(id) {
+            check_unlocked(project, &instance.folder_id, &instance.track)?;
+        } else if project.cues.contains_key(id) {
+            cue_ids.insert(id.clone());
+        } else {
+            return Err(format!("Không tìm thấy clip hoặc cue {id}."));
+        }
+    }
+    for instance in project.instances.values().filter(|instance| cue_ids.contains(&instance.cue_id)) {
+        check_unlocked(project, &instance.folder_id, &instance.track)?;
+    }
+    for clip in project.clips.values().filter(|clip| clip.cue_id.as_ref().is_some_and(|id| cue_ids.contains(id))) {
+        let song = clip.folder_id.as_deref().unwrap_or(&project.active_folder_id);
+        check_unlocked(project, song, &clip.track)?;
+    }
+    for id in ids {
+        if project.instances.contains_key(id) { project.remove_instance(id); }
+        project.clips.remove(id);
+    }
+    for cue_id in cue_ids { project.remove_cue(&cue_id); }
+    Ok(())
+}
+
+/// Delete clips, cue appearances, or explicitly selected cue definitions.
 #[tauri::command]
 fn clips_delete(st: State<AppState>, ids: Vec<String>) -> Result<(), String> {
-    let mut g = st.lock();
-    // An id may name a clip or a bare cue. Remove whichever exists, and remove the
-    // cue behind a cue-shaped clip so the timeline stops drawing it.
-    let clip_ids: Vec<String> = ids.iter()
-        .filter(|id| g.project.clips.contains_key(*id)).cloned().collect();
-    let mut cue_ids: Vec<String> = ids.iter()
-        .filter(|id| g.project.cues.contains_key(*id)).cloned().collect();
-    // A locked lane is read-only: deleting from it would be an edit the operator
-    // explicitly forbade.
-    for id in &clip_ids {
-        if let Some(c) = g.project.clips.get(id) {
-            let song = c.folder_id.as_deref().unwrap_or(g.project.active_folder_id.as_str());
-            if g.project.lane_locked_in(song, &c.track) { return Err("lane is locked".into()); }
-        }
-    }
-    for id in &cue_ids {
-        // A cue may be the definition behind instances on several lanes; deleting
-        // it removes all of them, so one locked lane is enough to refuse.
-        if g.project.instances.values()
-            .any(|i| (&i.cue_id == id) && g.project.lane_locked_in(&i.folder_id, &i.track)) {
-            return Err("lane is locked".into());
-        }
-    }
-    for id in &clip_ids {
-        if let Some(cl) = g.project.clips.get(id) {
-            if let Some(cid) = &cl.cue_id {
-                if !cue_ids.contains(cid) { cue_ids.push(cid.clone()); }
-            }
-        }
-    }
-    edit(&mut g, |p| {
-        if !clip_ids.is_empty() { let _ = showcore::edit::cut_clips(p, &clip_ids); }
-        for cid in &cue_ids { p.remove_cue(cid); }
+    remove_timeline_items(&mut st.lock(), &ids)
+}
+
+fn remove_timeline_items(g: &mut Inner, ids: &[String]) -> Result<(), String> {
+    let mut staged = g.project.clone();
+    delete_timeline_items(&mut staged, ids)?;
+    edit(g, |project| {
+        *project = staged;
         Ok(())
-    })?;
-    Ok(())
+    })
 }
 
 /// How many clips the clipboard holds, so the UI can enable/disable Paste.
@@ -4982,7 +4965,7 @@ mod output_transport_tests {
 
         for (song, frame) in [("main", 135), ("b", 87)] {
             project.active_folder_id = song.into();
-            let ids = paste_into_active_song(&mut project, &clipboard, frame).unwrap();
+            let ids = paste_into_active_song(&mut project, &clipboard, frame, None).unwrap();
             let pasted_audio = &project.clips[&ids[0]];
             assert_eq!(pasted_audio.folder_id.as_deref(), Some(song));
             assert_eq!(pasted_audio.start_frame, frame);
@@ -4993,6 +4976,63 @@ mod output_transport_tests {
             assert_eq!(project.cues[&pasted_cue.cue_id].smpte_frame, None);
         }
         assert_eq!(project.cues["cue"].smpte_frame, Some(1800));
+    }
+
+    #[test]
+    fn timeline_clipboard_uses_the_requested_lane_and_frame_without_losing_cue_data() {
+        use showcore::model::{CueInstance, EnvPoint, Track, TrackKind};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+        let mut project = Project::new("Timeline clipboard");
+        project.folders[0].tracks.push(Track::new("v4", "V4", TrackKind::Video));
+        let mut cue = Cue::new("cue", "Effect");
+        cue.osc_address = "/effect".into();
+        project.add_cue_to_folder(cue, "main").unwrap();
+        let mut block = CueInstance::from_cue("block", &project.cues["cue"], 90, "v2");
+        block.mode = showcore::model::cue::CueMode::Float;
+        block.envelope = vec![EnvPoint::clamped(0, 100), EnvPoint::clamped(10, 400)];
+        project.add_instance(block.clone()).unwrap();
+        project.add_instance(CueInstance::from_cue("sibling", &project.cues["cue"], 10, "v1")).unwrap();
+        let inner = Arc::new(Mutex::new(initial_inner(project.clone(), PlaybackEngine::new(project, 0))));
+        let app = mock_builder().manage(AppState {
+            audio_lifecycle: Mutex::new(()), save_operation: Mutex::new(()),
+            inner: inner.clone(), sink_log: Arc::new(Mutex::new(Vec::new())), t0: std::time::Instant::now(),
+        }).invoke_handler(tauri::generate_handler![clips_copy, clips_cut, clips_paste, clips_duplicate, clips_delete])
+            .build(mock_context(noop_assets())).unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let invoke = |cmd: &str, args| get_ipc_response(&window, tauri::webview::InvokeRequest {
+            cmd: cmd.into(), callback: tauri::ipc::CallbackFn(0), error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(), headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(), body: tauri::ipc::InvokeBody::Json(args),
+        }).map(|r| r.deserialize::<serde_json::Value>().unwrap());
+        let ids = serde_json::json!({"ids":["block"]});
+        assert_eq!(invoke("clips_copy", ids.clone()).unwrap(), 1);
+        let pasted = invoke("clips_paste", serde_json::json!({"frame":377,"track":"V4","song":"main"})).unwrap();
+        let pasted_id = pasted[0].as_str().unwrap();
+        {
+            let mut g = inner.lock().unwrap();
+            let instance = &g.project.instances[pasted_id];
+            assert_eq!((instance.start_frame, instance.track.as_str()), (377, "v4"));
+            assert_eq!(instance.envelope, block.envelope);
+            g.project.folders[0].tracks.iter_mut().find(|lane| lane.id == "v4").unwrap().locked = true;
+        }
+        for command in ["clips_cut", "clips_duplicate", "clips_delete"] {
+            let result = invoke(command, serde_json::json!({"ids":[pasted_id]}));
+            assert_eq!(result.unwrap_err(), "Làn V4 đang khóa.");
+        }
+        assert_eq!(invoke("clips_paste", serde_json::json!({"frame":400,"track":"v4"})).unwrap_err(),
+            "Làn V4 đang khóa.");
+        let duplicate = invoke("clips_duplicate", ids.clone()).unwrap();
+        assert!(inner.lock().unwrap().project.instances.contains_key(duplicate[0].as_str().unwrap()));
+        assert_eq!(invoke("clips_cut", ids).unwrap(), 1);
+        assert!(!inner.lock().unwrap().project.instances.contains_key("block"));
+        let restored = invoke("clips_paste", serde_json::json!({"frame":200,"track":"v3"})).unwrap();
+        let restored_id = restored[0].as_str().unwrap();
+        assert_eq!(inner.lock().unwrap().project.instances[restored_id].envelope, block.envelope);
+        invoke("clips_delete", serde_json::json!({"ids":[restored_id]})).unwrap();
+        let g = inner.lock().unwrap();
+        assert!(!g.project.instances.contains_key(restored_id));
+        assert!(g.project.instances.contains_key("sibling"));
     }
 
     #[test]

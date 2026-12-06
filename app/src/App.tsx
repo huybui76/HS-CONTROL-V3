@@ -377,65 +377,52 @@ export default function App() {
   }, []);
 
   // --- editing operations ---------------------------------------------------
-  const doCopy = async () => {
-    if (!api.isTauri || selected.size === 0) return;
-    const n = await api.clipsCopy([...selected]);
-    setStatus(`copied ${n}`);
-    setClipboardCount(await api.clipboardSize());
+  const doCopy = async (ids = [...selected]) => {
+    if (!api.isTauri || ids.length === 0) return;
+    try {
+      const n = await api.clipsCopy(ids);
+      setClipboardCount(await api.clipboardSize());
+      setStatus(`Đã sao chép ${n}`);
+    } catch (e) { setStatus(`Sao chép thất bại · ${e}`); }
   };
-  const doCut = async () => {
-    if (!api.isTauri || selected.size === 0) return;
-    const n = await api.clipsCut([...selected]);
-    setStatus(`cut ${n}`);
-    setClipboardCount(await api.clipboardSize());
-    setSelected(new Set());
-    await refreshCues();
+  const doCut = async (ids = [...selected]) => {
+    if (!api.isTauri || ids.length === 0) return;
+    try {
+      const n = await api.clipsCut(ids);
+      setClipboardCount(await api.clipboardSize());
+      setStatus(`Đã cắt ${n}`);
+      setSelected(new Set());
+      await refreshCues();
+    } catch (e) { setStatus(`Cắt thất bại · ${e}`); }
   };
-  const doPaste = async () => {
+  const doPaste = async (target?: { frame: number; track: string; song: string }) => {
     if (!api.isTauri) return;
     try {
       const snap = snapRef.current;
-      const at = viewedFrame(snap.frame, snap.active_folder, snap.playing_song, snap.playhead);
-      const ids = await api.clipsPaste(at);
-      setStatus(`pasted ${ids.length}`);
+      const at = target?.frame ?? viewedFrame(snap.frame, snap.active_folder, snap.playing_song, snap.playhead);
+      const ids = await api.clipsPaste(at, target?.track, target?.song);
+      setStatus(`Đã dán ${ids.length}`);
       setSelected(new Set(ids));
       await refreshCues();
-    } catch (e) { setStatus(`paste failed: ${e}`); }
+    } catch (e) { setStatus(`Dán thất bại · ${e}`); }
   };
-  const doDuplicate = async () => {
-    if (!api.isTauri || selected.size === 0) return;
+  const doDuplicate = async (ids = [...selected]) => {
+    if (!api.isTauri || ids.length === 0) return;
     try {
-      const ids = await api.clipsDuplicate([...selected]);
-      setStatus(`duplicated ${ids.length}`);
-      setSelected(new Set(ids));
+      const copies = await api.clipsDuplicate(ids);
+      setStatus(`Đã nhân bản ${copies.length}`);
+      setSelected(new Set(copies));
       await refreshCues();
-    } catch (e) { setStatus(`duplicate failed: ${e}`); }
+    } catch (e) { setStatus(`Nhân bản thất bại · ${e}`); }
   };
-  /**
-   * Delete whatever is selected.
-   *
-   * Three different objects can be selected and each has its own command:
-   * an audio clip (its voice disappears with it, via the edit resync), a cue
-   * appearance (only that appearance), and a cue definition (every appearance).
-   * The previous version silently ignored selected audio clips.
-   */
-  const deleteSelection = async () => {
-    if (!api.isTauri || selected.size === 0) return;
-    const ids = [...selected];
-    const clipIds = ids.filter((id) => clips.some((c) => c.id === id));
-    const rest = ids.filter((id) => !clipIds.includes(id));
-    const isInst = new Set(instances.map((i) => i.id));
-    const isCue = new Set(snap.cues.map((c) => c.id));
+  const deleteSelection = async (ids = [...selected]) => {
+    if (!api.isTauri || ids.length === 0) return;
     try {
-      if (clipIds.length) await api.clipsDelete(clipIds);
-      for (const id of rest) {
-        if (isInst.has(id)) await api.removeInstance(id);
-        else if (isCue.has(id)) await api.removeCue(id);
-      }
-      setStatus(`đã xoá ${ids.length}`);
+      await api.clipsDelete(ids);
+      setStatus(`Đã xóa ${ids.length}`);
       setSelected(new Set());
       await refreshCues();
-    } catch (e) { setStatus(`xoá thất bại: ${e}`); }
+    } catch (e) { setStatus(`Xóa thất bại · ${e}`); }
   };
 
   /** "+ Cue": definition only. It never lands on a timeline by itself. */
@@ -911,7 +898,10 @@ export default function App() {
         onPaste={() => void doPaste()}
         onDuplicate={() => void doDuplicate()}
         onDelete={() => void deleteSelection()}
-        onSelectAll={() => setSelected(new Set(songInstances.map((i) => i.id)))}
+        onSelectAll={() => setSelected(new Set([
+          ...songInstances.map((instance) => instance.id),
+          ...songClips.map((clip) => clip.id),
+        ]))}
         onPlay={play}
         onPause={pause}
         onStop={stop}
@@ -1009,7 +999,7 @@ export default function App() {
             </span>
             <span className="hint">{songCues.length} cue · {songInstances.length} lần · {songClips.length} clip · {fps} fps</span>
             <span className="spacer" />
-            <span className="hint" data-testid="status">{status}</span>
+            <span className="hint" data-testid="status" title={status}>{status}</span>
           </div>
 
           <AudioFollowControls snap={snap}>
@@ -1126,12 +1116,17 @@ export default function App() {
                   await refreshCues();
                 } catch (e2) { setStatus(`cut failed: ${e2}`); }
               }}
-              onContextAction={(a) => {
-                if (a === 'copy') void doCopy();
-                else if (a === 'paste') void doPaste();
-                else if (a === 'cut') void doCut();
-                else if (a === 'duplicate') void doDuplicate();
-                else if (a === 'delete') void deleteSelection();
+              onContextAction={(action, target) => {
+                if (action === 'paste') {
+                  if (target.track) void doPaste({ frame: target.frame, track: target.track, song: activeSong });
+                  return;
+                }
+                if (!target.id) return;
+                const ids = [target.id];
+                if (action === 'copy') void doCopy(ids);
+                else if (action === 'cut') void doCut(ids);
+                else if (action === 'duplicate') void doDuplicate(ids);
+                else void deleteSelection(ids);
               }}
               onAddCueAt={(frame, track) => void addCueAt(frame, track)}
               onDropCue={(cueId, frame, track) => void dropCueOnTimeline(cueId, frame, track)}

@@ -1229,16 +1229,19 @@ impl Project {
     /// appears in the target song's list and **nothing** is placed on any
     /// timeline. Editing either copy afterwards cannot affect the other.
     pub fn copy_cue_to_folder(&mut self, cue_id: &str, target: &str, new_id: &str) -> Result<String, ProjectError> {
-        let src = self.cues.get(cue_id)
+        let copy = self.cues.get(cue_id)
             .ok_or_else(|| ProjectError::UnknownCue(cue_id.to_string()))?
             .clone();
+        self.add_cue_copy(copy, target, new_id)
+    }
+
+    pub fn add_cue_copy(&mut self, mut copy: Cue, target: &str, new_id: &str) -> Result<String, ProjectError> {
         if self.cues.contains_key(new_id) {
             return Err(ProjectError::DuplicateCue(new_id.to_string()));
         }
         if !self.folders.iter().any(|f| f.id == target) {
             return Err(ProjectError::UnknownFolder(target.to_string()));
         }
-        let mut copy = src;
         copy.id = new_id.to_string();
         copy.folder_id = Some(target.to_string());
         // A copy is a plain cue. Keeping `midi_key` would make it co-own the

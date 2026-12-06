@@ -190,7 +190,7 @@ export default function MenuBar(p: Props) {
               {rowItem('Nhân bản', 'Ctrl+D', () => pick(p.onDuplicate), 'dup')}
               {rowItem('Xóa clip', 'Del', () => pick(p.onDelete), 'del')}
               <div className="msep" />
-              {rowItem('Chọn tất cả', 'mọi item của bài đang sửa', () => pick(p.onSelectAll), 'all')}
+              {rowItem('Chọn tất cả', 'cue và clip audio của bài đang xem', () => pick(p.onSelectAll), 'all')}
             </div>
           </div>
 
@@ -205,66 +205,14 @@ export default function MenuBar(p: Props) {
           </div>
 
           <div className="mwrap">
-            <button className={`mtop${open === 'win' ? ' open' : ''}`} onClick={() => toggle('win')}>Cửa sổ</button>
-            <div className={`drop${open === 'win' ? ' show' : ''}`} data-testid="win-menu">
-              {rowItem('Bảng điều khiển nhỏ (luôn trên cùng)', 'cửa sổ phụ, chung clock',
-                () => pick(() => { if (api.isTauri) void api.miniToggle(true); }), 'w-mini')}
-              <div className="msep" />
-              {rowItem('Thu nhỏ', 'chưa có chức năng', null, 'w-min')}
-              {rowItem('Phóng to / Tối đa hóa', 'chưa có chức năng', null, 'w-max')}
-              {rowItem('Căn giữa', 'chưa có chức năng', null, 'w-center')}
-              {rowItem('Xếp toàn màn hình', 'chưa có chức năng', null, 'w-full')}
-              <div className="msep" />
-              <div className="mhead">Bố cục màn hình</div>
-              {rowItem('Lưới', 'chưa có chức năng', null, 'w-grid')}
-              {rowItem('Màn hình phụ', 'chưa có chức năng', null, 'w-second')}
-              {rowItem('Dạng sóng', 'chưa có chức năng', null, 'w-wave')}
-              {rowItem('Màn hình chính', 'chưa có chức năng', null, 'w-main')}
-              {rowItem('Mixer', 'chưa có chức năng', null, 'w-mixer')}
-            </div>
-          </div>
-
-          <div className="mwrap">
-            <button className={`mtop${open === 'lang' ? ' open' : ''}`} onClick={() => toggle('lang')}>Ngôn ngữ</button>
-            <div className={`drop${open === 'lang' ? ' show' : ''}`} data-testid="lang-menu">
-              {rowItem('Tiếng Việt', 'chưa có bảng chuỗi', null, 'l-vi')}
-              {rowItem('English', 'chưa có bảng chuỗi', null, 'l-en')}
-            </div>
-          </div>
-
-          <div className="mwrap">
             <button className={`mtop tool${open === 'tool' ? ' open' : ''}`} onClick={() => toggle('tool')}>
               Công cụ<span className="cnt">3</span>
             </button>
             <div className={`drop${open === 'tool' ? ' show' : ''}`} data-testid="tool-menu">
               <div className="mhead">Mở</div>
               {rowItem('Cửa sổ giám sát', 'MIDI + OSC — cửa sổ riêng, ghim được sang màn hình 2', () => pick(() => p.onOpenMonitor()), 't-mon')}
-              {rowItem('Convert nhạc', 'panel trống — chuyển định dạng audio', () => pick(() => p.onOpenPanel('conv')), 't-conv')}
+              {rowItem('Convert nhạc', 'chuyển định dạng audio', () => pick(() => p.onOpenPanel('conv')), 't-conv')}
               {rowItem('Tài liệu thành ảnh', 'PDF, Word, PowerPoint → ảnh dùng trong Resolume', () => pick(() => p.onOpenPanel('document-images')), 't-document-images')}
-            </div>
-          </div>
-
-          <div className="mwrap">
-            <button className={`mtop khac${open === 'khac' ? ' open' : ''}`} onClick={() => toggle('khac')}>
-              Khác<span className="cnt">6</span>
-            </button>
-            <div className={`drop${open === 'khac' ? ' show' : ''}`} data-testid="khac-menu">
-              <div className="mhead">Không còn trên thanh</div>
-              {rowItem('Auto trigger', 'chưa có chức năng', null, 'k-auto')}
-              {rowItem('Bật / tắt LTC', 'điều khiển ở panel TIME CODE bên phải', null, 'k-ltc')}
-              {rowItem('OFFSET bài', 'sửa trong danh sách Bài', null, 'k-offset')}
-              {rowItem('Chọn FPS / RATE', 'đổi trong menu File', null, 'k-rate')}
-              {rowItem('Thu phóng timeline', 'hai thanh trượt trên thanh công cụ', null, 'k-zoom')}
-              <div className="msep" />
-              <div className="mhead">Kiểm thử</div>
-              {rowItem('Lưu / mở theo đường dẫn, clipboard, probe, autosave', 'nằm trong menu File', () => pick(() => setOpen('file')), 'k-file')}
-              <div className="msep" />
-              <div className="mhead">Chưa làm</div>
-              {rowItem('Bảng Web Remote', '', null, 'k-web')}
-              {rowItem('Backup (2–3 máy)', '', null, 'k-backup')}
-              {rowItem('Mini TouchOSC', '', null, 'k-touch')}
-              {rowItem('Dạng sóng LTC', '', null, 'k-wave')}
-              {rowItem('Màu giao diện', '', null, 'k-theme')}
             </div>
           </div>
         </div>

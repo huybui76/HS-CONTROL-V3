@@ -517,7 +517,8 @@ export const api = {
     call<number>('set_instances_color', { ids, color }),
   moveFolderTo: (id: string, index: number) => call<void>('move_folder_to', { id, index }),
   clipsCopy: (ids: string[]) => call<number>('clips_copy', { ids }),
-  clipsPaste: (frame: number) => call<string[]>('clips_paste', { frame }),
+  clipsPaste: (frame: number, track?: string, song?: string) =>
+    call<string[]>('clips_paste', { frame, track, song }),
   clipsCut: (ids: string[]) => call<number>('clips_cut', { ids }),
   /** Trim a cue appearance or an audio clip from one edge. */
   /** Set a numeric field on an audio clip (source in/out). */

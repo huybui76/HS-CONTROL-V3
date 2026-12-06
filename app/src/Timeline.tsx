@@ -109,7 +109,8 @@ interface Props {
    * for the last one, so a whole gesture is a single undo entry.
    */
   onTrim?: (id: string, edge: 'left' | 'right', frame: number, commit?: boolean) => void;
-  onContextAction?: (action: 'copy' | 'paste' | 'cut' | 'duplicate' | 'delete') => void;
+  onContextAction?: (action: 'copy' | 'paste' | 'cut' | 'duplicate' | 'delete',
+    target: { id: string | null; frame: number; track: string | null }) => void;
   /** Create a cue and place it at the clicked frame and lane. */
   onAddCueAt?: (frame: number, track: string) => void;
   onMoveInstance?: (id: string, frame: number, track?: string) => void;
@@ -233,8 +234,8 @@ export default function Timeline({
   } | null>(null);
   const trimIsCue = useRef(false);
   const [menu, setMenu] = useState<{
-    x: number; y: number; lane: number; frame: number;
-    canAddCue: boolean; hasSel: boolean;
+    x: number; y: number; track: string | null; frame: number;
+    canAddCue: boolean; id: string | null;
   } | null>(null);
   // Where a drag would land, so the lane under the pointer can be highlighted and
   // the drop can be refused before the operator releases the mouse.
@@ -1046,13 +1047,15 @@ export default function Timeline({
             v, false, laneOfCue,
           );
           const onItem = act.kind === 'select' || act.kind === 'move' || act.kind === 'trim';
+          const id = onItem ? act.id : null;
+          if (id) onSelect(new Set([id]));
           setMenu({
             x: e.clientX - wr.left,
             y: e.clientY - wr.top,
-            lane: target.lane,
+            track: target.track,
             frame: target.frame,
             canAddCue: target.canAddCue && !onItem,
-            hasSel: selected.size > 0,
+            id,
           });
         }}
         onDragOver={(e) => {
@@ -1538,27 +1541,22 @@ export default function Timeline({
       </div>
 
       {menu && (
-        <div ref={menuRef} className="ctxmenu"
-             data-testid="timeline-menu"
-             onMouseLeave={() => setMenu(null)}>
+        <div ref={menuRef} className="ctxmenu" data-testid="timeline-menu">
           {/* Add Cue is offered on cue lanes only. A1 is audio and R1 accepts cues
               as well, so both are tested rather than assumed. */}
-          {menu.canAddCue && menu.lane >= 0 && (
+          {menu.canAddCue && menu.track && (
             <button data-testid="menu-add-cue"
-                    onClick={() => { onAddCueAt?.(menu.frame, tracks[menu.lane].id); setMenu(null); }}>
+                    onClick={() => { if (menu.track) onAddCueAt?.(menu.frame, menu.track); setMenu(null); }}>
               Add Cue
             </button>
           )}
-          <button data-testid="menu-copy" disabled={!menu.hasSel}
-                  onClick={() => { onContextAction?.('copy'); setMenu(null); }}>Copy</button>
-          <button data-testid="menu-cut" disabled={!menu.hasSel}
-                  onClick={() => { onContextAction?.('cut'); setMenu(null); }}>Cut</button>
-          <button data-testid="menu-paste" disabled={clipboardCount === 0}
-                  onClick={() => { onContextAction?.('paste'); setMenu(null); }}>Paste</button>
-          <button data-testid="menu-duplicate" disabled={!menu.hasSel}
-                  onClick={() => { onContextAction?.('duplicate'); setMenu(null); }}>Duplicate</button>
-          <button data-testid="menu-delete" disabled={!menu.hasSel} className="danger"
-                  onClick={() => { onContextAction?.('delete'); setMenu(null); }}>Delete</button>
+          {(['copy', 'cut', 'paste', 'duplicate', 'delete'] as const).map((action) => (
+            <button key={action} data-testid={`menu-${action}`} className={action === 'delete' ? 'danger' : undefined}
+              disabled={action === 'paste' ? clipboardCount === 0 || !menu.track : !menu.id}
+              onClick={() => { onContextAction?.(action, menu); setMenu(null); }}>
+              {action[0].toUpperCase() + action.slice(1)}
+            </button>
+          ))}
         </div>
       )}
       <span ref={drawMetric} data-testid="draw-ms" hidden />

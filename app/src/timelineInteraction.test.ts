@@ -572,6 +572,17 @@ test('right-click resolves the same lane and frame as a drop', () => {
   assert.deepEqual({ ...menu, canAddCue: undefined }, { ...drop, canAddCue: undefined });
 });
 
+test('context paste finds the clicked lane after a taller audio lane and scrolling', () => {
+  const view = { pxPerFrame: 4, scrollFrames: 80, scrollY: 10, rowH: 30, rowHs: [48, 30, 30] };
+  const lanes = [
+    { id: 'a1', kind: 'audio' as const },
+    { id: 'v4', kind: 'video' as const },
+    { id: 'v2', kind: 'video' as const },
+  ];
+  const target = contextMenuTarget(HEADER_W + 172, RULER_H + 64, view, lanes);
+  assert.deepEqual(target, { frame: 123, lane: 1, track: 'v4', canAddCue: true });
+});
+
 // ---- lanes added at runtime ------------------------------------------------
 
 test('lanes created at runtime accept the same payloads as the defaults', () => {
