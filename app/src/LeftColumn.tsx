@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import type { Cue, Snapshot } from './api';
+import type { Cue, FolderInfo, Snapshot } from './api';
+import { formatSmpte, parseSmpte } from './timecode';
 import MediaLibrary from './MediaLibrary';
 import { SONG_COLORS } from './uiFormat';
 import { beginDrag, beginGesture, endedGesture, endGesture, finishDrag } from './dragPayload';
@@ -24,13 +25,64 @@ function measureSortRows(list: HTMLElement, selector: string) {
   });
 }
 
-/** Format a frame count as HH:MM:SS.FF for the song OFFSET box. */
-function offsetTC(frames: number, fps: number): string {
-  const n = Math.max(1, Math.round(fps));
-  const f = Math.max(0, Math.floor(frames));
-  const s = Math.floor(f / n);
-  const p = (x: number) => String(x).padStart(2, '0');
-  return `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}.${p(f % n)}`;
+function SongOffset({ song, fps, dropFrame, onSave }: {
+  song: FolderInfo;
+  fps: number;
+  dropFrame: boolean;
+  onSave: (id: string, timecode: string, frames: number) => Promise<void>;
+}) {
+  const saved = formatSmpte(song.offset_frames ?? 0, fps, dropFrame);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const format = dropFrame ? 'HH:MM:SS;FF' : 'HH:MM:SS:FF';
+
+  const commit = async () => {
+    if (draft === null || saving) return;
+    const timecode = draft.trim().replace(/[:.](?=\d{2}$)/, dropFrame ? ';' : ':');
+    const frames = parseSmpte(timecode, fps);
+    if (frames === null || Number(timecode.slice(0, 2)) >= 24 || (!dropFrame && timecode.includes(';'))) {
+      setError(`Nhập ${format} hợp lệ ở ${fps} fps.`);
+      return;
+    }
+    if (timecode === saved) { setDraft(null); return; }
+    setSaving(true);
+    try {
+      await onSave(song.id, timecode, frames);
+      setDraft(null);
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <>
+    <div className="lc-offset" onClick={(event) => event.stopPropagation()}>
+      <span className="lc-olbl">OFFSET</span>
+      <input
+        className="lc-oval" data-testid={`offset-${song.id}`}
+        aria-label={`OFFSET ${song.name}`} aria-invalid={!!error}
+        aria-describedby={error ? `offset-error-${song.id}` : undefined}
+        title={`Mốc LTC bắt đầu bài · ${format}`}
+        type="text" spellCheck={false} disabled={saving} value={draft ?? saved}
+        onChange={(event) => { setDraft(event.target.value); setError(''); }}
+        onBlur={() => void commit()}
+        onKeyDown={(event) => {
+          event.stopPropagation();
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            event.currentTarget.blur();
+          } else if (event.key === 'Escape') {
+            event.preventDefault();
+            setDraft(null);
+            setError('');
+          }
+        }}
+      />
+    </div>
+    {error && <div className="lc-offset-error" id={`offset-error-${song.id}`} role="alert">{error}</div>}
+  </>;
 }
 
 interface Props {
@@ -51,6 +103,7 @@ interface Props {
   /** Choose the song being edited. Never starts or stops playback. */
   onSelectSong: (id: string) => void;
   onSetSongColor: (id: string, color: string) => void;
+  onSetSongOffset: (id: string, timecode: string, frames: number) => Promise<void>;
   onDeleteSong: (id: string) => void;
   /** Copy a cue into another song's list (no timeline change). */
   /** Rename a song. Duplicate names are allowed. */
@@ -71,7 +124,7 @@ interface Props {
 export default function LeftColumn({
   snap, fps, view, onView, selected, onSelect,
   onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio, audioFrame,
-  onSelectSong, onSetSongColor, onDeleteSong, onRenameSong, onCopyCueToSong, onPlaceCue,
+  onSelectSong, onSetSongColor, onSetSongOffset, onDeleteSong, onRenameSong, onCopyCueToSong, onPlaceCue,
   onOpenCueLists, onDeleteCue, cueListsOpen = false, onReorderSong, onReorderCue,
 }: Props) {
   const [filter, setFilter] = useState('');
@@ -408,12 +461,8 @@ export default function LeftColumn({
                     </div>
                   )}
 
-                  <div className="lc-offset">
-                    <span className="lc-olbl">OFFSET</span>
-                    <span className="lc-oval" data-testid={`offset-${f.id}`}>
-                      {offsetTC(f.offset_frames ?? 0, fps)}
-                    </span>
-                  </div>
+                  <SongOffset song={f} fps={fps} dropFrame={snap.timecode?.includes(';') ?? false}
+                    onSave={onSetSongOffset} />
 
                   {!collapsed.has(f.id) && (
                     cues.length === 0

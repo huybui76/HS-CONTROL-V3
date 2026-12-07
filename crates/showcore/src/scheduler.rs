@@ -227,9 +227,10 @@ impl CueScheduler {
             *last = (*last).min(frame.saturating_sub(FLOAT_PERIOD_FRAMES));
             true
         });
+        let offset = song.as_deref().map_or(project.offset_frames, |id| project.song_offset(id));
         let active_smpte = |id: &str, end: u64| {
             frame < end && project.cues.get(id).is_some_and(|cue| {
-                cue.smpte_frame.and_then(|at| at.checked_sub(project.offset_frames))
+                cue.smpte_frame.and_then(|at| at.checked_sub(offset))
                     .is_some_and(|start| start <= frame)
             })
         };
@@ -502,9 +503,10 @@ impl CueScheduler {
         self.index.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         self.smpte_index.clear();
         if let Some(song) = song.as_deref() {
+            let offset = project.song_offset(song);
             self.smpte_index.extend(project.cues.values().filter_map(|cue| {
                 if cue.folder_id.as_deref() != Some(song) { return None; }
-                let at = cue.smpte_frame?.checked_sub(project.offset_frames)?;
+                let at = cue.smpte_frame?.checked_sub(offset)?;
                 Some((at, cue.id.clone()))
             }));
             self.smpte_index.sort_unstable();

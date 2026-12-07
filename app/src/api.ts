@@ -169,7 +169,7 @@ export interface AudioFollowRequest {
 export interface LtcStatus {
   running: boolean; chase: boolean; device?: string; sample_rate?: number;
   channels?: number; timecode?: string | null; frames: number; rejected: number;
-  live: boolean; peak: number; chase_state: string;
+  live: boolean; peak: number; waveform?: number[]; chase_state: string;
 }
 
 export interface SaveAsProgress {
@@ -491,6 +491,7 @@ export const api = {
   removeFolder: (id: string) => call<void>('remove_folder', { id }),
   setFolderColor: (id: string, color: string) =>
     call<void>('set_folder_color', { id, color }),
+  setFolderOffset: (id: string, timecode: string) => call<void>('set_folder_offset', { id, timecode }),
   renameFolder: (id: string, name: string) =>
     call<void>('rename_folder', { id, name }),
   addLane: (kind: 'video' | 'audio' | 'record') => call<string>('add_lane', { kind }),

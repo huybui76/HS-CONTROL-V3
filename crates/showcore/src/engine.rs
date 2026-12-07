@@ -787,18 +787,42 @@ impl PlaybackEngine {
     /// It intentionally does NOT seek on every frame: see `chase` for why.
     pub fn chase_from_timecode(&mut self, incoming_frame: u64, now_ms: u64) -> crate::chase::ChaseAction {
         use crate::chase::ChaseAction;
-        if !self.clock.state().is_running() && self.project.lock().is_ok_and(|project| {
-            self.playing_song.as_deref() != Some(project.active_folder_id.as_str())
-        }) {
-            self.chase_nudge_frames = 0;
-        }
-        let incoming_frame = incoming_frame.saturating_add_signed(self.chase_nudge_frames);
-        let local = self.clock.frame();
-        let playing = self.clock.state() == TransportState::Playing;
-        let action = self.chaser.on_frame(local, incoming_frame, playing);
+        let playing = self.clock.state().is_running();
+        let target = {
+            let project = self.project.lock().unwrap();
+            let mut best = None;
+            for folder in &project.folders {
+                let offset = folder.timecode_offset(project.offset_frames);
+                if offset > incoming_frame { continue; }
+                // For equal offsets keep the running song, then the viewed song.
+                let priority = if playing && self.playing_song() == Some(folder.id.as_str()) {
+                    2
+                } else {
+                    u8::from(folder.id == project.active_folder_id)
+                };
+                let rank = (offset, priority);
+                if best.is_none_or(|(_, previous)| rank > previous) {
+                    best = Some((folder, rank));
+                }
+            }
+            best.map(|(folder, (offset, _))| (folder.id.clone(), offset))
+        };
+        let Some((song, offset)) = target else {
+            if let Some(action) = self.chase_signal_lost() { return action; }
+            if playing {
+                self.stop_playing();
+                return ChaseAction::Stop;
+            }
+            return ChaseAction::Hold;
+        };
+        let same_song = self.playing_song() == Some(song.as_str());
+        if !same_song { self.chase_nudge_frames = 0; }
+        let incoming_frame = (incoming_frame - offset).saturating_add_signed(self.chase_nudge_frames);
+        let action = self.chaser.on_frame(self.clock.frame(), incoming_frame, playing && same_song);
         match action {
             ChaseAction::Start => {
-                self.play_selected_song();
+                self.play_song_now(&song);
+                self.clock.set_rate_trim_ppm(0);
                 self.seek(incoming_frame);
             }
             ChaseAction::Stop => { self.pause(); }
@@ -1450,6 +1474,20 @@ mod tests {
         engine.enable_osc_destination("127.0.0.1", port);
         engine.set_mode(OutputMode::Live);
         (engine, FloatLoopback(UdpSocket::bind(("127.0.0.1", 0)).unwrap()), receiver)
+    }
+
+    #[test]
+    fn absolute_cue_is_scheduled_relative_to_its_song_offset() {
+        let (mut engine, mut sink, receiver) = float_loopback_fixture(CueMode::Trigger, false);
+        let mut project = engine.project_clone();
+        project.folders[0].offset_frames = 1800;
+        project.cues.get_mut("envelope").unwrap().smpte_frame = Some(1804);
+        engine.replace_project(project);
+
+        advance_at(&mut engine, &mut sink, 3);
+        assert!(read_float_packets(&receiver).is_empty());
+        advance_at(&mut engine, &mut sink, 4);
+        assert_eq!(read_float_packets(&receiver), [0.5]);
     }
 
     #[test]
@@ -2483,6 +2521,32 @@ mod song_playback_tests {
         e.nudge_playhead("main", -0.5, false);
         assert_eq!(e.clock.frame(), 0);
         assert_eq!(e.clock.state(), TransportState::Stopped);
+    }
+
+    #[test]
+    fn ltc_starts_each_song_at_its_offset_and_tracks_local_frames() {
+        use crate::chase::ChaseAction;
+        let mut engine = two_songs();
+        let mut project = engine.project_clone();
+        project.folders[0].offset_frames = 1800;
+        project.folders[1].offset_frames = 3600;
+        engine.replace_project(project);
+        engine.select_song("b2");
+
+        assert_eq!(engine.chase_from_timecode(1799, 0), ChaseAction::Hold);
+        assert!(!engine.clock().state().is_running());
+
+        assert_eq!(engine.chase_from_timecode(1800, 0), ChaseAction::Start);
+        assert_eq!(engine.playing_song(), Some("main"));
+        assert_eq!(engine.clock().frame(), 0);
+        engine.nudge_playhead("main", 0.5, true);
+
+        assert_eq!(engine.chase_from_timecode(3612, 0), ChaseAction::Start);
+        assert_eq!(engine.playing_song(), Some("b2"));
+        assert_eq!(engine.clock().frame(), 12);
+
+        assert_eq!(engine.chase_from_timecode(1799, 0), ChaseAction::Stop);
+        assert!(!engine.clock().state().is_running());
     }
 
     #[test]

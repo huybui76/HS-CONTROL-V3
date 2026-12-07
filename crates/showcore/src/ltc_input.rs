@@ -20,6 +20,33 @@ struct Observation {
     received: Instant,
 }
 
+const WAVEFORM_SAMPLES: usize = 192;
+
+struct InputMeter {
+    waveform: [f32; WAVEFORM_SAMPLES],
+    len: usize,
+    peak: f32,
+    updated: Option<Instant>,
+}
+
+impl InputMeter {
+    fn update(&mut self, samples: &[f32]) {
+        let now = Instant::now();
+        let count = samples.len().min(WAVEFORM_SAMPLES);
+        self.waveform.copy_within(count.., 0);
+        let tail = &samples[samples.len() - count..];
+        for (point, sample) in self.waveform[WAVEFORM_SAMPLES - count..].iter_mut().zip(tail) {
+            *point = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+        }
+        self.len = (self.len + count).min(WAVEFORM_SAMPLES);
+        let block_peak = samples.iter().filter(|sample| sample.is_finite())
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs().min(1.0)));
+        let decay = self.updated.map_or(0.0, |at| (-10.0 * (now - at).as_secs_f32()).exp());
+        self.peak = block_peak.max(self.peak * decay);
+        self.updated = Some(now);
+    }
+}
+
 /// Shared state between the capture callback and the UI/engine.
 pub struct LtcState {
     /// Most recent decoded frame, if any.
@@ -32,20 +59,13 @@ pub struct LtcState {
     total: AtomicU64,
     /// Frames rejected by the decoder.
     rejected: AtomicU64,
-    /// Peak input level, for a "is there a signal at all" indicator.
-    peak: Mutex<f32>,
+    /// Most recent input samples and their level, independently of the decoder.
+    meter: Mutex<InputMeter>,
 }
 
 impl LtcState {
     pub fn new() -> Arc<Self> {
-        Arc::new(LtcState {
-            latest: Mutex::new(None),
-            seq: AtomicU64::new(0),
-            present: AtomicBool::new(false),
-            total: AtomicU64::new(0),
-            rejected: AtomicU64::new(0),
-            peak: Mutex::new(0.0),
-        })
+        Arc::new(Self::default())
     }
 
     pub fn latest(&self) -> Option<LtcFrame> {
@@ -62,7 +82,16 @@ impl LtcState {
     pub fn seq(&self) -> u64 { self.seq.load(Ordering::Relaxed) }
     pub fn total(&self) -> u64 { self.total.load(Ordering::Relaxed) }
     pub fn rejected(&self) -> u64 { self.rejected.load(Ordering::Relaxed) }
-    pub fn peak(&self) -> f32 { *self.peak.lock().unwrap() }
+    pub fn peak(&self) -> f32 { self.meter.lock().unwrap().peak }
+
+    /// One bounded snapshot of the recent input, whether or not LTC decoded.
+    pub fn waveform(&self) -> (f32, Vec<f32>) {
+        let meter = self.meter.lock().unwrap();
+        if !meter.updated.is_some_and(|at| at.elapsed().as_millis() <= 500) {
+            return (0.0, Vec::new());
+        }
+        (meter.peak, meter.waveform[WAVEFORM_SAMPLES - meter.len..].to_vec())
+    }
 
     /// True when a frame was decoded within `stale_ms`.
     pub fn is_live(&self, stale_ms: u64) -> bool {
@@ -72,11 +101,8 @@ impl LtcState {
 
     /// Feed mono samples directly. Used by the capture callback and by tests.
     pub fn feed(&self, dec: &mut LtcDecoder, samples: &[f32]) {
+        if !samples.is_empty() { self.meter.lock().unwrap().update(samples); }
         for s in samples {
-            {
-                let mut p = self.peak.lock().unwrap();
-                if s.abs() > *p { *p = s.abs(); }
-            }
             if let Some(f) = dec.push(*s) {
                 self.total.fetch_add(1, Ordering::Relaxed);
                 let mut latest = self.latest.lock().unwrap();
@@ -85,9 +111,6 @@ impl LtcState {
                 self.present.store(true, Ordering::Relaxed);
             }
         }
-        // decay the peak so the meter falls when the signal stops
-        let mut p = self.peak.lock().unwrap();
-        *p *= 0.999;
     }
 
     /// Reset the "present" flag when no frame has arrived recently.
@@ -100,14 +123,19 @@ impl LtcState {
 
 impl Default for LtcState {
     fn default() -> Self {
-        Arc::try_unwrap(LtcState::new()).unwrap_or_else(|_| LtcState {
+        Self {
             latest: Mutex::new(None),
             seq: AtomicU64::new(0),
             present: AtomicBool::new(false),
             total: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
-            peak: Mutex::new(0.0),
-        })
+            meter: Mutex::new(InputMeter {
+                waveform: [0.0; WAVEFORM_SAMPLES],
+                len: 0,
+                peak: 0.0,
+                updated: None,
+            }),
+        }
     }
 }
 
@@ -170,6 +198,27 @@ mod tests {
         assert!(st.is_live(10_000), "a frame just arrived, so it is live");
         assert_eq!(st.latest().unwrap().seconds, 1);
         assert!(st.peak() > 0.0, "peak must reflect the signal");
+    }
+
+    #[test]
+    fn waveform_keeps_the_latest_input_samples_even_without_decoded_ltc() {
+        let state = LtcState::new();
+        let mut decoder = LtcDecoder::new(48_000, Rate::FPS_30);
+        assert_eq!(state.waveform(), (0.0, Vec::new()));
+        state.feed(&mut decoder, &[0.0, -0.03, 0.02]);
+        state.feed(&mut decoder, &[0.01, -0.02]);
+        let (level, points) = state.waveform();
+        assert!((0.01..=0.03).contains(&level));
+        assert_eq!(points, [0.0, -0.03, 0.02, 0.01, -0.02]);
+        assert!(!state.is_live(500));
+
+        let input: Vec<_> = (0..1024).map(|i| i as f32 / 1024.0).collect();
+        state.feed(&mut decoder, &input);
+        let (_, points) = state.waveform();
+        assert!(!points.is_empty() && points.len() <= 256);
+        assert_eq!(&points, &input[input.len() - points.len()..]);
+        state.meter.lock().unwrap().updated = Some(Instant::now() - std::time::Duration::from_secs(1));
+        assert_eq!(state.waveform(), (0.0, Vec::new()));
     }
 
     #[test]

@@ -77,6 +77,11 @@ impl Folder {
         }
     }
 
+    /// Legacy projects may only have a project-wide timecode offset.
+    pub fn timecode_offset(&self, legacy_offset: u64) -> u64 {
+        if self.offset_frames == 0 { legacy_offset } else { self.offset_frames }
+    }
+
     /// The reference's default layout: three video tracks, one audio track, and
     /// the record lane reserved for MIDI / OSC capture.
     pub fn with_default_tracks(mut self) -> Self {

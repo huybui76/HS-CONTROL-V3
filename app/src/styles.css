@@ -206,7 +206,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   padding:calc(3px * var(--u, 1)) calc(9px * var(--u, 1));overflow:hidden}
 .m2-audio .lbl{font:800 calc(9px * var(--u, 1))/1 -apple-system;
   letter-spacing:calc(1px * var(--u, 1));color:#e0a92e;white-space:nowrap}
-.m2-audio canvas{width:100%;height:calc(26px * var(--u, 1));display:block}
+.m2-audio .ltc-wave-trace{width:100%;height:calc(26px * var(--u, 1));display:block}
 
 .m2-tp{display:flex;gap:calc(6px * var(--u, 1));flex:none}
 .m2-tp button{width:calc(46px * var(--u, 1));border:1px solid #39445a;
@@ -578,9 +578,12 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   border-bottom:1px solid #2a2930}
 .lc-olbl{font-size:6px;letter-spacing:1px;color:#6c6b70;font-weight:800;
   background:#1a1922;border:1px solid #2a2930;border-radius:3px;padding:2px 4px}
-.lc-oval{flex:1;text-align:center;font:700 11px ui-monospace;
+.lc-oval{flex:1;min-width:0;text-align:center;font:700 11px ui-monospace;
   font-variant-numeric:tabular-nums;color:#ff963a;background:#0b0a0f;
   border:1px solid #2a2930;border-radius:4px;padding:1px 3px;cursor:text}
+.lc-oval:focus-visible{outline:1px solid #ff963a;outline-offset:0}
+.lc-oval[aria-invalid="true"]{border-color:#e96c66}
+.lc-offset-error{padding:1px 5px 3px;color:#ff9d97;font-size:9px}
 
 .lc-cues{list-style:none;margin:0;padding:0}
 .lc-cues li{display:flex;gap:4px;padding:3px 5px 3px 2px;cursor:pointer;
@@ -996,6 +999,22 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   border-radius:3px;font-size:11px;font-weight:700;white-space:nowrap;flex:0 0 auto}
 .pill3.auto{background:#46f0b0;color:#06231a}
 .pill3.off{background:#1a1d24;border:1px solid #2c3038;color:#8b949e}
+.auto-trigger-icon{width:26px;height:26px;justify-content:center;padding:0;font-size:12px}
+.ltc-toggle{width:102px;height:27px;justify-content:center;gap:3px;padding:0 4px;font-size:9.5px;cursor:pointer}
+.ltc-waveform{flex:0 0 clamp(90px,10vw,148px);height:32px;display:flex;flex-direction:column;
+  justify-content:space-between;padding:3px 5px;border:1px solid #323442;border-radius:4px;
+  background:#101116;color:#85848e;font:600 8px/1 ui-monospace,monospace}
+.ltc-waveform.on{color:#efb63f}
+.ltc-waveform .ltc-wave-trace{display:block;width:100%;height:15px}
+.ltc-wave-trace line{stroke:#625738;stroke-width:.75}
+.ltc-wave-trace polyline{stroke:#efb63f;stroke-width:1}
+
+.ltc-toggle.waiting{background:#362918;border:1px solid #805d32;color:#ffd299}
+.ltc-toggle.receiving{background:#8d3651;border:1px solid #be5e7a;color:#fff1f6}
+.ltc-toggle:disabled,.transport2 .tb2:disabled{opacity:.55;cursor:default}
+.ltc-setup-dialog{width:min(420px,calc(100vw - 28px));padding:18px 20px}
+.ltc-setup-dialog .ltc-tc{margin:12px 0}
+
 .field3{display:flex;align-items:center;gap:7px;height:32px;padding:0 10px;background:#171a20;
   border:1px solid #2a2e36;border-radius:3px;font-size:11px;color:#9aa2ad;
   white-space:nowrap;flex:0 0 auto}
@@ -1136,8 +1155,11 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   .topbars .mtop{padding:9px 6px;font-size:12px}
   .topbars .row1r{gap:5px;padding:0 6px}
   .topbars .row2{gap:4px;padding-inline:7px}
-  .topbars .row2 .track2{width:48px;flex-basis:48px}
-  .topbars .row2 .track2.vol{width:52px;flex-basis:52px}
+  .topbars .row2 > .tb2{width:30px;height:28px}
+  .topbars .row2 .tvbar{flex:0 1 auto;min-width:0;gap:3px;padding-inline:5px}
+  .topbars .row2 .tv-ico{width:16px}
+  .topbars .row2 .track2{width:48px;flex:0 1 48px;min-width:26px}
+  .topbars .row2 .track2.vol{width:52px;flex-basis:52px;min-width:32px}
 }
 
 

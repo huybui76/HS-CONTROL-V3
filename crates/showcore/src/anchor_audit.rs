@@ -45,7 +45,7 @@ pub fn list(project: &Project) -> Vec<AnchorRow> {
             mode: cue.default_mode.as_str(),
             address: cue.osc_address.clone(),
             active: folder.is_some() && cue.default_enabled && cue.targets_something()
-                && frame >= project.offset_frames && !outputs.is_empty(),
+                && frame >= project.song_offset(cue.folder_id.as_deref().unwrap_or_default()) && !outputs.is_empty(),
             outputs,
         })
     }).collect()

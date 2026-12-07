@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import LtcWave from './LtcWave';
 import { api, type AudioClipDto, type Cue, type CueInstance, type LaneInfo, type LtcStatus, type Snapshot } from './api';
 import { peakBinForClip, viewedFrame } from './uiFormat';
 import { describeOscTarget } from './oscTarget';
@@ -500,7 +501,7 @@ export default function Mini() {
 
         <div className="m2-audio" data-testid="mini-ltc-wave">
           <span className="lbl">{ltc?.live ? 'CÓ TÍN HIỆU' : 'KHÔNG TÍN HIỆU'}</span>
-          <LtcWave live={!!ltc?.live} level={ltc?.peak ?? 0} unit={unit} />
+          <LtcWave samples={ltc?.running ? ltc.waveform : undefined} />
         </div>
 
         <div className="m2-tp">
@@ -850,61 +851,4 @@ function blockWash(hex: string): string {
   const lo = (v: number) => mix(v, 0, 0.1);
   const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
   return `linear-gradient(180deg,#${hi(r)}${hi(g)}${hi(b)},#${lo(r)}${lo(g)}${lo(b)})`;
-}
-
-/**
- * The LTC input as a waveform.
- *
- * It is the inbound timecode signal, not the song's audio: a locked LTC draws a
- * moving trace, no signal draws a flat line. Nothing here is decorative — the
- * operator uses it to see whether the timecode box is actually feeding the app.
- */
-function LtcWave({ live, level, unit }: { live: boolean; level: number; unit: number }) {
-  const ref = useRef<HTMLCanvasElement | null>(null);
-  const phase = useRef(0);
-
-  useEffect(() => {
-    const cv = ref.current;
-    if (!cv) return;
-    let raf = 0;
-    const draw = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = cv.clientWidth || 300;
-      const h = cv.clientHeight || 26;
-      cv.width = Math.floor(w * dpr);
-      cv.height = Math.floor(h * dpr);
-      const ctx = cv.getContext('2d');
-      if (!ctx) return;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
-      const cy = h / 2;
-      const amp = Math.max(0.06, Math.min(1, level)) * (h * 0.42);
-      // A faint centre line, so "no signal" still reads as a signal display rather
-      // than as an empty box.
-      ctx.strokeStyle = live ? 'rgba(90,110,140,.25)' : 'rgba(90,110,140,.35)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(0, cy + 0.5);
-      ctx.lineTo(w, cy + 0.5);
-      ctx.stroke();
-
-      ctx.strokeStyle = live ? 'rgba(224,169,46,.9)' : 'rgba(120,132,150,.45)';
-      ctx.beginPath();
-      for (let x = 0; x < w; x++) {
-        const t = x / w;
-        const v = live
-          ? Math.sin((t * 26 + phase.current) * Math.PI) * Math.sin(t * 97 + phase.current * 2)
-          : 0;
-        ctx.moveTo(x + 0.5, cy - v * amp);
-        ctx.lineTo(x + 0.5, cy + v * amp);
-      }
-      ctx.stroke();
-      if (live) phase.current += 0.14;
-      raf = requestAnimationFrame(draw);
-    };
-    draw();
-    return () => cancelAnimationFrame(raf);
-  }, [live, level, unit]);
-
-  return <canvas ref={ref} />;
 }

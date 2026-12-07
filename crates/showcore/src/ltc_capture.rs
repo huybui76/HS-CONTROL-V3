@@ -101,7 +101,10 @@ impl LtcCapture {
                 stop, handle: Some(handle), state, device_name, sample_rate, channels, error,
             }),
             Ok(Err(e)) => { *error.lock().unwrap() = Some(e.clone()); Err(e) }
-            Err(_) => Err("input device did not open within 5 s".into()),
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                Err("input device did not open within 5 s".into())
+            }
         }
     }
 

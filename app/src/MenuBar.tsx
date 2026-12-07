@@ -4,16 +4,18 @@ import { modalIsOpen } from './Modal';
 // The toolbar row is deliberately thin. Anything that is not needed while the
 // show is running lives in a menu, so a mis-click on the toolbar cannot reach it.
 import { useEffect, useRef, useState } from 'react';
-import { api, type Snapshot } from './api';
+import { api, type LtcStatus, type Snapshot } from './api';
 import ProjectBar from './ProjectBar';
+import LtcWave from './LtcWave';
 import { pressWithFlash } from './pressFlash';
+import { formatSmpte } from './timecode';
 import {
   MAX_PX_PER_FRAME, MAX_ROW_H, MIN_PX_PER_FRAME, MIN_ROW_H,
   ROW_STEP, STEP_FACTOR, clamp, posToPx, posToRowH, pxToPos, round2, rowHToPos,
 } from './viewScale';
 import type { LeftView } from './LeftColumn';
 
-export type ToolPanel = 'conv' | 'document-images' | null;
+export type ToolPanel = 'conv' | 'document-images' | 'ltc' | null;
 
 interface Props {
   snap: Snapshot;
@@ -35,6 +37,9 @@ interface Props {
   onDuplicate: () => void;
   onDelete: () => void;
   onSelectAll: () => void;
+  ltc: LtcStatus | null;
+  ltcBusy: boolean;
+  onToggleLtc: () => void;
   onPlay: () => void;
   onPause: () => void;
   onStop: () => void;
@@ -147,6 +152,15 @@ export default function MenuBar(p: Props) {
     catch (e) { p.onStatus(`redo failed: ${e}`); }
   };
 
+  const followingLtc = !!(p.ltc?.running && p.ltc?.chase);
+  const receivingLtc = followingLtc && !!p.ltc?.live;
+  const transportLocked = followingLtc || p.ltcBusy;
+  const ltcLabel = receivingLtc ? 'ĐANG NHẬN LTC' : followingLtc ? 'CHỜ LTC' : 'LTC TẮT';
+  const inputActive = !!p.ltc?.running;
+  const inputLevel = Math.round((p.ltc?.peak ?? 0) * 100);
+  const waveLabel = inputActive
+    ? `LTC · mức ${inputLevel}% · ${p.ltc?.live ? 'đang nhận timecode' : 'chưa thấy timecode'}`
+    : 'LTC · đầu vào tắt';
   const rate = p.snap.rate;
   const rateSel = doc.df ? `${rate} DF` : rate;
   const songOffset = p.snap.folders.find((f) => f.id === p.snap.active_folder)?.offset_frames ?? 0;
@@ -206,13 +220,14 @@ export default function MenuBar(p: Props) {
 
           <div className="mwrap">
             <button className={`mtop tool${open === 'tool' ? ' open' : ''}`} onClick={() => toggle('tool')}>
-              Công cụ<span className="cnt">3</span>
+              Công cụ<span className="cnt">4</span>
             </button>
             <div className={`drop${open === 'tool' ? ' show' : ''}`} data-testid="tool-menu">
               <div className="mhead">Mở</div>
               {rowItem('Cửa sổ giám sát', 'MIDI + OSC — cửa sổ riêng, ghim được sang màn hình 2', () => pick(() => p.onOpenMonitor()), 't-mon')}
               {rowItem('Convert nhạc', 'chuyển định dạng audio', () => pick(() => p.onOpenPanel('conv')), 't-conv')}
               {rowItem('Tài liệu thành ảnh', 'PDF, Word, PowerPoint → ảnh dùng trong Resolume', () => pick(() => p.onOpenPanel('document-images')), 't-document-images')}
+              {rowItem('Cài đặt LTC', 'chọn ngõ vào timecode', () => pick(() => p.onOpenPanel('ltc')), 't-ltc')}
             </div>
           </div>
         </div>
@@ -270,20 +285,31 @@ export default function MenuBar(p: Props) {
       {/* ---------------- row 2: toolbar ---------------- */}
       <div className="row2">
         <div className="transport2">
-          <button className="tb2 home" title="về đầu (Home)"
+          <button className="tb2 home" disabled={transportLocked} title="về đầu (Home)"
                   onClick={(e) => pressWithFlash(e.currentTarget, 'home', p.onHome)}>⏮</button>
           <button className={`tb2 play${p.snap.state === 'playing' ? ' on' : ''}`}
-                  title="phát (Space)"
+                  disabled={transportLocked} title="phát (Space)"
                   onClick={(e) => pressWithFlash(e.currentTarget, 'play', p.onPlay)}>▶</button>
           <button className={`tb2 pause${p.snap.state === 'paused' ? ' on' : ''}`}
-                  title="tạm dừng"
+                  disabled={transportLocked} title="tạm dừng"
                   onClick={(e) => pressWithFlash(e.currentTarget, 'pause', p.onPause)}>❚❚</button>
-          <button className="tb2 stop" title="dừng"
+          <button className="tb2 stop" disabled={transportLocked} title="dừng"
                   onClick={(e) => pressWithFlash(e.currentTarget, 'stop', p.onStop)}>■</button>
         </div>
 
-        <span className="pill3 off" title="chưa có chức năng">⚡ AUTO TRIGGER</span>
-        <span className="pill3 off" title="LTC hiện điều khiển ở panel bên phải">◪ LTC</span>
+        <span className="pill3 off auto-trigger-icon" data-testid="auto-trigger-icon"
+          role="img" aria-label="Auto Trigger" title="Auto Trigger">⚡</span>
+        <button type="button" className={`pill3 ltc-toggle ${receivingLtc ? 'receiving' : followingLtc ? 'waiting' : 'off'}`}
+          data-testid="ltc-toggle" aria-pressed={followingLtc} aria-busy={p.ltcBusy}
+          disabled={!api.isTauri || p.ltcBusy} onClick={p.onToggleLtc}
+          title={followingLtc ? 'Tắt chạy theo LTC' : 'Bật chạy theo LTC'}>
+          <span aria-hidden="true">{followingLtc ? '●' : '○'}</span> {ltcLabel}
+        </button>
+        <div className={`ltc-waveform${inputActive ? ' on' : ''}`} data-testid="ltc-waveform"
+          role="img" aria-label={waveLabel} title={waveLabel}>
+          <LtcWave samples={inputActive ? p.ltc?.waveform : undefined} />
+          <span>LTC · {inputActive ? `${inputLevel}%` : '—'}</span>
+        </div>
         {/* The two tools, driven from here as well as from the timeline itself.
             V and C are the shortcuts; the buttons show which one is armed. */}
         <button className={`tb2 ${p.tool === 'select' ? 'blue' : 'dark'}`}
@@ -293,7 +319,7 @@ export default function MenuBar(p: Props) {
                 data-testid="tool-cut" title="cắt: bấm vào block để bỏ phần sau (C)"
                 onClick={() => p.onTool('cut')}>✂</button>
         <span className="field3" title="offset của bài đang sửa">
-          OFFSET <b>{frameText(songOffset, p.fps)}</b>
+          OFFSET <b>{formatSmpte(songOffset, p.fps, doc.df)}</b>
         </span>
 
         <div className="tvbar">
@@ -386,12 +412,4 @@ export default function MenuBar(p: Props) {
       </div>
     </div>
   );
-}
-
-function frameText(frames: number, fps: number) {
-  const n = Math.max(1, Math.round(fps));
-  const f = Math.max(0, Math.floor(frames));
-  const s = Math.floor(f / n);
-  const z = (x: number) => String(x).padStart(2, '0');
-  return `${z(Math.floor(s / 3600))}:${z(Math.floor(s / 60) % 60)}:${z(s % 60)}:${z(f % n)}`;
 }

@@ -31,6 +31,14 @@ test('U01 isolates transport and selection while Convert is open', () => withBro
 
 function convertMock(finishBeforeReply, scenario) {
   const audio = scenario === 'audio';
+  const ltcToolbar = scenario === 'ltc-toolbar' || scenario === 'ltc-setup';
+  const ltcCalls = window.ltcCalls = [];
+  window.ltcSignal = false;
+  window.ltcSamples = [];
+  window.ltcManualPlays = 0;
+  let ltcRunning = false;
+  let ltcDevice = scenario === 'ltc-toolbar' ? 'Stage LTC' : '';
+
   const songStatus = scenario === 'song-status';
   const followSync = scenario === 'audio-follow-sync';
   const audioFollow = scenario === 'audio-follow' || followSync;
@@ -55,6 +63,8 @@ function convertMock(finishBeforeReply, scenario) {
   let songState = 'playing';
   let playingSong = 'a';
   let songFrame = 25;
+  let songRevision = 0;
+  const songOffsetEdits = window.songOffsetEdits = [];
   let songTimecode = '00:00:00:25';
   if (songStatus) window.setSongFrame = (frame, timecode) => { songFrame = frame; songTimecode = timecode; };
   const songFolders = [
@@ -214,8 +224,16 @@ function convertMock(finishBeforeReply, scenario) {
           send('convert://finished',finished);
           return;
         }
+        case 'set_folder_offset': {
+          const fields = args.timecode.split(':').map(Number);
+          const offset_frames = ((fields[0] * 60 + fields[1]) * 60 + fields[2]) * 30 + fields[3];
+          songFolders.find((song) => song.id === args.id).offset_frames = offset_frames;
+          songOffsetEdits.push(args);
+          songRevision++;
+          return;
+        }
         case 'select_folder': if (songStatus) viewedSong = args.id; return;
-        case 'transport_play': if (songStatus) { playingSong = viewedSong; songState = 'playing'; } return;
+        case 'transport_play': if (ltcToolbar) window.ltcManualPlays++; if (songStatus) { playingSong = viewedSong; songState = 'playing'; } return;
         case 'transport_pause': if (songStatus) songState = 'paused'; return;
         case 'transport_stop': if (songStatus) songState = 'stopped'; return;
         case 'transport_nudge': (window.nudges ??= []).push(args.seconds); return;
@@ -237,13 +255,14 @@ function convertMock(finishBeforeReply, scenario) {
           if (contextEdit && window.lockContextLane) throw 'Làn V4 đang khóa.';
           return [];
         case 'transport': return songStatus
-          ? {frame:songFrame,timecode:songTimecode,state:songState,rate:'30',revision:0,active_folder:viewedSong,playing_song:playingSong,playhead:0}
+          ? {frame:songFrame,timecode:songTimecode,state:songState,rate:'30',revision:songRevision,active_folder:viewedSong,playing_song:playingSong,playhead:0}
           : audio
           ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
           : pasteSingle ? {frame:135,state:'playing',rate:'30',revision:0,active_folder:'main',playing_song:'main',playhead:41}
           : followSync ? {frame:300,state:'playing',epoch:followEpoch,rate:'30',active_folder:'main',playing_song:'main',timecode:'00:00:10:00',revision:0}
           : {frame:0,state:'stopped',rate:smpte ? '29.97' : '30',timecode:smpte ? '00:00:00;00' : '00:00:00:00',revision:0,end_music:endMusic};
-        case 'cues': return {revision:envelopeCommits.length+smpteCommits.length,cues,instances:structuredClone(instances),clips:audioFollow ? [followClip] : []};
+        case 'cues': if (songStatus) return {revision:songRevision,cues,instances:[],clips:[],folders:songFolders,active_folder:viewedSong,playing_song:playingSong};
+          return {revision:envelopeCommits.length+smpteCommits.length,cues,instances:structuredClone(instances),clips:audioFollow ? [followClip] : []};
         case 'set_instance_field':
           if (args.field === 'smpte_frame') {
             smpteCommits.push(args.value);
@@ -267,8 +286,17 @@ function convertMock(finishBeforeReply, scenario) {
         case "can_undo": return {undo:false,redo:false,depth:0};
         case 'available_rates': return [];
         case "resolume_map": return {clips:[]};
-        case "audio_devices":
-        case "ltc_devices": return [];
+        case "audio_devices": return [];
+        case 'ltc_config': return {device:ltcDevice, chase:false};
+        case 'ltc_devices': return ltcToolbar
+          ? ['Stage LTC','Backup'].map(name => ({name, channels:2, sample_rate:48000})) : [];
+        case 'ltc_status': return {running:ltcRunning, chase:ltcRunning, live:ltcRunning && window.ltcSignal,
+          device:ltcDevice, frames:0, rejected:0,
+          peak:ltcRunning ? Math.max(0, ...window.ltcSamples.map(Math.abs)) : 0,
+          waveform:ltcRunning ? window.ltcSamples : [], chase_state:'Idle'};
+        case 'ltc_start': ltcCalls.push(['start',args]); ltcRunning = true; return {device:args.device};
+        case 'ltc_stop': ltcCalls.push(['stop']); ltcRunning = false; return;
+        case 'ltc_set_device': ltcCalls.push(['device',args]); ltcDevice = args.device; return;
         case "midi_learn_status": return null;
         case "midi_ports": return [];
         case 'library': return audio ? [{id:'media',name:'fixture.wav',sample_rate:48000,duration_secs:1}] : [];
@@ -433,6 +461,99 @@ test('timeline Follow scrolls during playback of the viewed song only', () =>
     assert.equal(await js(pressed), 'false');
     assert.equal(await js(scroll), beforePause);
   },1280,720,`(${convertMock})(false,"song-status")`));
+
+test('each song offset is editable by timecode without selecting that song', () =>
+  withBrowser(async ({js, until, call}) => {
+    const selector = '[data-testid="offset-a"]';
+    await until('!!document.querySelector("[data-testid=folder-viewing-b]")');
+    assert.equal(await js(`document.querySelector('${selector}').tagName`), 'INPUT');
+    const type = async (value, key) => {
+      await js(`(() => {
+        const input = document.querySelector('${selector}');
+        input.focus();
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await call('Input.dispatchKeyEvent', {type:'keyDown',key,code:key,windowsVirtualKeyCode:key==='Enter'?13:27});
+      await call('Input.dispatchKeyEvent', {type:'keyUp',key,code:key,windowsVirtualKeyCode:key==='Enter'?13:27});
+    };
+    await type('00:01:00:00', 'Enter');
+    await until('window.songOffsetEdits.length === 1');
+    assert.deepEqual(await js('window.songOffsetEdits'), [{id:'a',timecode:'00:01:00:00'}]);
+    await until(`document.querySelector('${selector}').value === '00:01:00:00'`);
+    assert.equal(await js('!!document.querySelector("[data-testid=folder-viewing-b]")'), true);
+
+    await type('00:02:00:00', 'Escape');
+    assert.equal(await js(`document.querySelector('${selector}').value`), '00:01:00:00');
+    assert.equal(await js('window.songOffsetEdits.length'), 1);
+
+    await type('00:01:00:30', 'Enter');
+    await until(`document.querySelector('${selector}').getAttribute('aria-invalid') === 'true'`);
+    assert.equal(await js('window.songOffsetEdits.length'), 1);
+  },1280,720,`(${convertMock})(false,"song-status")`));
+
+test('toolbar LTC uses a configured input and returns to manual transport when switched off', () =>
+  withBrowser(async ({js, until, call}) => {
+    const button = '[data-testid="ltc-toggle"]';
+    const label = `document.querySelector('${button}')?.textContent`;
+    await until(`${label}?.includes('LTC TẮT')`);
+    await js(`document.querySelector('${button}').click()`);
+    await until(`${label}?.includes('CHỜ LTC')`);
+    assert.deepEqual(await js('window.ltcCalls'), [['start', {device:'Stage LTC', chase:true}]]);
+    assert.equal(await js('document.querySelector(".tb2.play").disabled'), true);
+
+    await call('Input.dispatchKeyEvent', {type:'keyDown',key:' ',code:'Space',windowsVirtualKeyCode:32});
+    await call('Input.dispatchKeyEvent', {type:'keyUp',key:' ',code:'Space',windowsVirtualKeyCode:32});
+    assert.equal(await js('window.ltcManualPlays'), 0);
+
+    await js('window.ltcSignal = true');
+    await until(`${label}?.includes('ĐANG NHẬN LTC')`);
+    assert.equal(await js('document.querySelector(".tvbar").getBoundingClientRect().right <= innerWidth'), true);
+    await js('window.ltcSignal = false');
+    await until(`${label}?.includes('CHỜ LTC')`);
+
+    await js(`document.querySelector('${button}').click()`);
+    await until(`${label}?.includes('LTC TẮT') && !document.querySelector(".tb2.play").disabled`);
+    assert.deepEqual(await js('window.ltcCalls'), [['start', {device:'Stage LTC', chase:true}], ['stop']]);
+  }, 900, 560, `(${convertMock})(false,"ltc-toolbar")`));
+
+test('toolbar waveform shows the actual LTC input even while waiting for a decoded frame', () =>
+  withBrowser(async ({js, until}) => {
+    const toggle = '[data-testid="ltc-toggle"]';
+    const wave = '[data-testid="ltc-waveform"]';
+    const points = `document.querySelector('${wave} polyline')?.getAttribute('points')`;
+    await until(`!!document.querySelector('${wave}')`);
+    assert.equal(await js(points), undefined);
+    await js(`document.querySelector('${toggle}').click()`);
+    await until(`document.querySelector('${toggle}').textContent.includes('CHỜ LTC')`);
+    await js('window.ltcSamples = [0, -0.03, 0.02, 0]');
+    await until(`!!${points} && document.querySelector('${wave}').textContent.includes('3%')`);
+    const values = (await js(points)).split(' ').map(pair => Number(pair.split(',')[1]));
+    assert.ok(values[1] > values[0] && values[2] < values[0]);
+    assert.equal(await js(`document.querySelector('${toggle}').nextElementSibling.matches('${wave}')`), true);
+    assert.equal(await js('document.querySelector("[data-testid=auto-trigger-icon]").textContent.trim()'), '⚡');
+    assert.equal(await js('document.documentElement.scrollWidth'), 900);
+    await js(`document.querySelector('${toggle}').click()`);
+    await until(`! ${points}`);
+  },900,560,`(${convertMock})(false,"ltc-toolbar")`));
+
+test('toolbar LTC opens input setup when several devices are available and none is selected', () =>
+  withBrowser(async ({js, until}) => {
+    await until('!!document.querySelector("[data-testid=ltc-toggle]")');
+    await js('document.querySelector("[data-testid=ltc-toggle]").click()');
+    await until('!!document.querySelector("[data-testid=ltc-device] option[value=Backup]")');
+    assert.deepEqual(await js('window.ltcCalls'), []);
+    await js(`(() => {
+      const input = document.querySelector('[data-testid="ltc-device"]');
+      input.value = 'Backup';
+      input.dispatchEvent(new Event('change', {bubbles:true}));
+    })()`);
+    await until('!document.querySelector("[data-testid=ltc-start]").disabled');
+    await js('document.querySelector("[data-testid=ltc-start]").click()');
+    await until('document.querySelector("[data-testid=ltc-toggle]").textContent.includes("CHỜ LTC")');
+    assert.deepEqual(await js('window.ltcCalls'),
+      [['device', {device:'Backup'}], ['start', {device:'Backup', chase:true}]]);
+  }, 1280, 720, `(${convertMock})(false,"ltc-setup")`));
 
 test('song sidebar bulk Cue button folds every song and preserves individual toggles', () =>
   withBrowser(async browser => {

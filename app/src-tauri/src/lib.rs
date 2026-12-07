@@ -94,6 +94,7 @@ impl Sink for PendingOsc {
 
 pub struct AppState {
     audio_lifecycle: Mutex<()>,
+    ltc_lifecycle: Arc<Mutex<()>>,
     save_operation: Mutex<()>,
     pub inner: Arc<Mutex<Inner>>,
     pub sink_log: Arc<Mutex<Vec<(f64, String)>>>,
@@ -320,6 +321,47 @@ impl Inner {
             self.engine.set_rate(rate);
         }
         self.publish_audio_position();
+    }
+
+    fn stop_transport(&mut self) {
+        let song = self.engine.playing_song().map(str::to_owned);
+        self.engine.stop_playing();
+        self.engine.clear_own_sends();
+        self.reset_timeline_audio();
+        if let Some(song) = song { self.drop_timeline_voices_for(&song); }
+    }
+
+    fn set_ltc_drive(&mut self, enabled: bool) {
+        if self.chase_enabled || enabled {
+            if let Some(song) = self.engine.playing_song().map(str::to_owned) {
+                let frame = self.engine.playhead(&song);
+                self.stop_transport();
+                self.engine.set_playhead(&song, frame);
+            }
+        }
+        self.chase_enabled = enabled;
+        self.last_ltc_sequence = None;
+        self.engine.reset_chase_tracking();
+    }
+
+    fn select_viewed_song(&mut self, id: &str) {
+        if self.project.active_folder_id == id { return; }
+        self.finish_midi_faders();
+        self.mode_learn = None;
+        self.mode_learn_status = None;
+        self.learn.disarm();
+        self.engine.select_song(id);
+        self.project.active_folder_id = id.to_owned();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// The show clock is song-relative. Convert it to the SMPTE label shown in
+    /// the toolbar using the running song, or the viewed one while stopped.
+    fn transport_timecode(&self, frame: u64) -> String {
+        let song = self.engine.playing_song().unwrap_or(&self.project.active_folder_id);
+        let absolute = frame.saturating_add(self.project.song_offset(song));
+        frames_to_timecode(absolute, self.project.rate, self.project.drop_frame)
+            .map_or_else(|_| "00:00:00:00".into(), |tc| tc.to_string())
     }
 
     fn publish_transport_start(&mut self) {
@@ -908,10 +950,15 @@ fn spawn_tick_thread(
                         (true, None)
                     };
                     match chase_action {
-                        Some(showcore::chase::ChaseAction::Start) => g.publish_transport_start(),
+                        Some(showcore::chase::ChaseAction::Start) => {
+                            if let Some(song) = g.engine.playing_song().map(str::to_owned) {
+                                g.select_viewed_song(&song);
+                            }
+                            g.publish_transport_start();
+                        }
                         Some(showcore::chase::ChaseAction::Stop) => {
                             g.reset_timeline_audio();
-                            ltc_lost = true;
+                            ltc_lost = !can_tick;
                         }
                         _ => {}
                     }
@@ -1033,9 +1080,7 @@ where
 
 fn snapshot_dto(g: &Inner) -> SnapshotDto {
     let snap = g.engine.snapshot();
-    let tc = frames_to_timecode(snap.frame + g.project.offset_frames, g.project.rate, g.project.drop_frame)
-        .map(|t| t.to_string())
-        .unwrap_or_else(|_| "00:00:00:00".into());
+    let tc = g.transport_timecode(snap.frame);
     let cues = cue_dtos(g);
     SnapshotDto {
         frame: snap.frame,
@@ -1153,7 +1198,7 @@ fn clip_dtos(g: &Inner) -> Vec<ClipDto> {
 fn folder_dtos(g: &Inner) -> Vec<FolderDto> {
     g.project.folders.iter().map(|f| FolderDto {
         color: f.color.clone(),
-        offset_frames: f.offset_frames,
+        offset_frames: f.timecode_offset(g.project.offset_frames),
         children: f.children.clone(),
         id: f.id.clone(), name: f.name.clone(), cue_count: f.children.len(),
         // Lanes are per song and created at runtime, so the UI must read them
@@ -1449,9 +1494,7 @@ struct FolderDto {
 fn transport(st: State<AppState>) -> serde_json::Value {
     let g = st.lock();
     let snap = g.engine.snapshot();
-    let tc = frames_to_timecode(snap.frame + g.project.offset_frames, g.project.rate, g.project.drop_frame)
-        .map(|t| t.to_string())
-        .unwrap_or_else(|_| "00:00:00:00".into());
+    let tc = g.transport_timecode(snap.frame);
     serde_json::json!({
         "frame": snap.frame,
         "state": match snap.state {
@@ -1512,6 +1555,7 @@ fn full_snapshot(st: State<AppState>) -> SnapshotDto {
 #[tauri::command]
 fn transport_play(st: State<AppState>) {
     let mut g = st.lock();
+    if g.chase_enabled { return; }
     g.engine.play_selected_song();
     g.publish_transport_start();
 }
@@ -1530,6 +1574,7 @@ fn set_end_music(st: State<AppState>, enabled: bool) {
 #[tauri::command]
 fn transport_pause(st: State<AppState>) {
     let mut g = st.lock();
+    if g.chase_enabled { return; }
     g.engine.pause_playing();
     g.set_audible_now();
 }
@@ -1537,17 +1582,7 @@ fn transport_pause(st: State<AppState>) {
 #[tauri::command]
 fn transport_stop(st: State<AppState>) {
     let mut g = st.lock();
-    let playing = g.engine.playing_song().map(|s| s.to_string());
-    g.engine.stop_playing();
-    // A send remembered before the stop no longer describes anything that can
-    // echo, and keeping it would let it swallow the operator's next press.
-    g.engine.clear_own_sends();
-    // Stop ends the audio context, unlike Pause: release the voices so no
-    // invalid decoder stays in the scheduler. Play rebuilds from the document.
-    g.reset_timeline_audio();
-    if let Some(song) = playing {
-        g.drop_timeline_voices_for(&song);
-    }
+    if !g.chase_enabled { g.stop_transport(); }
 }
 
 /// Seek within the song being *edited*.
@@ -1563,6 +1598,7 @@ fn transport_seek(st: State<AppState>, frame: u64) {
         Some(playing) if playing != selected => {
             g.engine.set_playhead(&selected, frame);
         }
+        Some(_) if g.chase_enabled => return,
         Some(_) => {
             g.engine.set_playhead(&selected, frame);
             g.engine.seek(frame);
@@ -1991,15 +2027,7 @@ fn add_folder(st: State<AppState>) -> Result<String, String> {
 fn select_folder(st: State<AppState>, id: String) {
     let mut g = st.lock();
     if g.project.folders.iter().any(|f| f.id == id) {
-        if g.project.active_folder_id != id {
-            g.finish_midi_faders();
-            g.mode_learn = None;
-            g.mode_learn_status = None;
-            g.learn.disarm();
-        }
-        g.engine.select_song(&id);
-        g.project.active_folder_id = id;
-        g.revision = g.revision.wrapping_add(1);
+        g.select_viewed_song(&id);
     }
 }
 
@@ -2036,6 +2064,38 @@ fn remove_folder(st: State<AppState>, id: String) -> Result<(), String> {
 fn rename_folder(st: State<AppState>, id: String, name: String) -> Result<(), String> {
     let mut g = st.lock();
     edit(&mut g, |p| p.rename_folder(&id, &name).map_err(|e| e.to_string()))
+}
+
+/// Set a song's absolute LTC start, as one undoable document edit.
+#[tauri::command]
+fn set_folder_offset(st: State<AppState>, id: String, timecode: String) -> Result<(), String> {
+    update_folder_offset(&mut st.lock(), &id, &timecode)
+}
+
+fn update_folder_offset(g: &mut Inner, id: &str, timecode: &str) -> Result<(), String> {
+    use showcore::time::{parse_timecode, timecode_to_frames};
+    let rate = g.project.rate;
+    let label = parse_timecode(timecode, rate)
+        .map_err(|_| format!("OFFSET không hợp lệ ở {} fps.", rate))?;
+    if label.hours >= 24 || label.drop_frame != g.project.drop_frame || label.to_string() != timecode.trim() {
+        return Err("OFFSET phải nằm trong 24 giờ và khớp định dạng SMPTE của project.".into());
+    }
+    let frames = timecode_to_frames(label, rate).map_err(|error| error.to_string())?;
+    let index = g.project.folders.iter().position(|folder| folder.id == id)
+        .ok_or("Không tìm thấy bài để đổi OFFSET.")?;
+    if g.project.folders[index].timecode_offset(g.project.offset_frames) == frames { return Ok(()); }
+    edit(g, |project| {
+        // Copy the legacy fallback into each song before changing an offset.
+        // This lets the operator explicitly set a song to zero.
+        if project.offset_frames != 0 {
+            for song in &mut project.folders {
+                song.offset_frames = song.timecode_offset(project.offset_frames);
+            }
+            project.offset_frames = 0;
+        }
+        project.folders[index].offset_frames = frames;
+        Ok(())
+    })
 }
 
 /// Create a lane of the given kind (`video`, `audio`, `record`).
@@ -2920,40 +2980,57 @@ async fn ltc_devices() -> Result<serde_json::Value, String> {
 
 /// Start listening for LTC on an input device.
 #[tauri::command]
-fn ltc_start(st: State<AppState>, device: String, chase: Option<bool>) -> Result<serde_json::Value, String> {
-    let rate = { st.lock().project.rate };
-    let mut g = st.lock();
-    if let Some(mut c) = g.ltc_capture.take() { c.stop(); }
-    let cap = showcore::ltc_capture::LtcCapture::start(&device, rate)?;
-    let info = serde_json::json!({
-        "device": cap.device_name, "sample_rate": cap.sample_rate, "channels": cap.channels,
-    });
-    g.ltc_capture = Some(cap);
-    g.last_ltc_sequence = None;
-    g.engine.reset_chase_tracking();
-    g.chase_enabled = chase.unwrap_or(false);
-    Ok(info)
+async fn ltc_start(st: State<'_, AppState>, device: String, chase: Option<bool>) -> Result<serde_json::Value, String> {
+    let inner = st.inner.clone();
+    let lifecycle = st.ltc_lifecycle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lifecycle = lifecycle.lock().map_err(|error| error.to_string())?;
+        let (rate, media_revision) = {
+            let g = inner.lock().unwrap();
+            (g.project.rate, g.media_revision)
+        };
+        let cap = showcore::ltc_capture::LtcCapture::start(&device, rate)?;
+        let info = serde_json::json!({
+            "device": cap.device_name, "sample_rate": cap.sample_rate, "channels": cap.channels,
+        });
+        let previous = {
+            let mut g = inner.lock().unwrap();
+            if g.project.rate != rate || g.media_revision != media_revision {
+                return Err("Project đã đổi trong lúc mở đầu vào LTC.".into());
+            }
+            g.set_ltc_drive(chase.unwrap_or(false));
+            g.ltc_capture.replace(cap)
+        };
+        drop(previous);
+        Ok(info)
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn ltc_stop(st: State<AppState>) {
-    let mut g = st.lock();
-    if let Some(mut c) = g.ltc_capture.take() { c.stop(); }
-    g.chase_enabled = false;
-    g.last_ltc_sequence = None;
-    g.engine.reset_chase_tracking();
+async fn ltc_stop(st: State<'_, AppState>) -> Result<(), String> {
+    let inner = st.inner.clone();
+    let lifecycle = st.ltc_lifecycle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lifecycle = lifecycle.lock().map_err(|error| error.to_string())?;
+        let capture = {
+            let mut g = inner.lock().unwrap();
+            g.set_ltc_drive(false);
+            g.ltc_capture.take()
+        };
+        drop(capture);
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 fn ltc_set_chase(st: State<AppState>, enabled: bool) {
     let mut g = st.lock();
-    if !enabled {
-        g.last_ltc_sequence = None;
-        g.engine.reset_chase_tracking();
+    if enabled && g.ltc_capture.is_none() { return; }
+    if g.chase_enabled != enabled { g.set_ltc_drive(enabled); }
+    if g.project.ltc.chase != enabled {
+        g.project.ltc.chase = enabled;
+        g.touch_performance();
     }
-    g.chase_enabled = enabled;
-    g.project.ltc.chase = enabled;
-    g.touch_performance();
 }
 
 /// Persist which device the operator chose.
@@ -2984,6 +3061,7 @@ fn ltc_status(st: State<AppState>) -> serde_json::Value {
     match &g.ltc_capture {
         Some(c) => {
             let latest = c.state.latest();
+            let (peak, waveform) = c.state.waveform();
             serde_json::json!({
                 "running": true,
                 "chase": g.chase_enabled,
@@ -2994,13 +3072,15 @@ fn ltc_status(st: State<AppState>) -> serde_json::Value {
                 "frames": c.state.total(),
                 "rejected": c.state.rejected(),
                 "live": c.state.is_live(500),
-                "peak": c.state.peak(),
+                "peak": peak,
+                "waveform": waveform,
                 "chase_state": format!("{:?}", g.engine.chase_state()),
             })
         }
         None => serde_json::json!({
             "running": false, "chase": false,
             "timecode": null, "frames": 0, "rejected": 0, "live": false, "peak": 0.0,
+            "waveform": [],
             "chase_state": "Idle",
         }),
     }
@@ -4594,7 +4674,7 @@ pub fn run() {
     let sink_log = Arc::new(Mutex::new(Vec::new()));
 
     let st = AppState {
-        audio_lifecycle: Mutex::new(()),
+        audio_lifecycle: Mutex::new(()), ltc_lifecycle: Arc::new(Mutex::new(())),
         save_operation: Mutex::new(()),
         inner,
         sink_log,
@@ -4615,7 +4695,7 @@ pub fn run() {
             full_snapshot, transport_play, transport_pause, transport_stop, set_end_music,
             transport_seek, transport_nudge, set_output_mode,
             add_cue, add_cue_at, add_instance, remove_instance, move_instance, set_instance_field,
-            select_folder, remove_folder, set_folder_color, copy_cue_to_folder, rename_folder,
+            select_folder, remove_folder, set_folder_color, copy_cue_to_folder, rename_folder, set_folder_offset,
             add_lane, remove_lane, set_lane_locked, move_audio,
             remove_cue, set_cue_field, send_cue_now, set_folder_switch,
             move_cue_to, move_folder_to, nudge_instances, set_instances_color,
@@ -4789,6 +4869,97 @@ mod output_transport_tests {
     }
 
     #[test]
+    fn turning_off_ltc_releases_holds_and_restores_manual_playback() {
+        use showcore::{chase::ChaseAction, model::cue::CueMode, TransportState};
+        let mut project = Project::new("LTC switch");
+        project.osc_outputs[0].enabled = true;
+        let mut cue = Cue::new("hold", "Hold");
+        cue.default_mode = CueMode::Hold;
+        cue.default_duration_frames = 30;
+        cue.osc_address = "/hold".to_owned();
+        project.add_cue_to_folder(cue, "main").unwrap();
+        project.add_instance(showcore::model::CueInstance::from_cue(
+            "hold-block", &project.cues["hold"], 5, "v1",
+        )).unwrap();
+        let mut engine = PlaybackEngine::new(project.clone(), 0);
+        engine.enable_osc_destination("127.0.0.1", 7001);
+        engine.set_mode(OutputMode::Live);
+        let mut g = initial_inner(project, engine);
+        g.engine.play_selected_song();
+        g.set_ltc_drive(true);
+        assert_eq!(g.engine.clock().state(), TransportState::Stopped);
+
+        assert_eq!(g.engine.chase_from_timecode(5, 0), ChaseAction::Start);
+        let mut sink = PendingOsc::default();
+        g.engine.tick(&mut sink);
+        assert_eq!(sink.0.len(), 1);
+        assert_eq!(sink.0[0].kind, EmissionKind::HoldStart);
+        sink.0.clear();
+
+        g.set_ltc_drive(false);
+        assert!(!g.chase_enabled);
+        assert_eq!(g.engine.clock().state(), TransportState::Stopped);
+        assert_eq!(g.engine.playhead("main"), 5);
+        g.engine.drain_pending_manual(&mut sink);
+        assert_eq!(sink.0.len(), 1);
+        assert_eq!(sink.0[0].kind, EmissionKind::HoldEnd);
+        g.engine.play_selected_song();
+        assert_eq!(g.engine.clock().state(), TransportState::Playing);
+    }
+
+    #[test]
+    fn saved_song_offsets_drive_decoded_ltc_in_drop_frame_mode() {
+        use showcore::{chase::ChaseAction, ltc::{encode_sequence, LtcDecoder},
+            ltc_input::LtcState, time::Rate};
+        let rate = Rate::FPS_29_97;
+        let mut project = Project::new("LTC Show");
+        project.rate = rate;
+        project.drop_frame = true;
+        project.offset_frames = 300;
+        project.add_folder("second", "Bài 2").unwrap();
+        let engine = PlaybackEngine::new(project.clone(), 0);
+        let mut g = initial_inner(project, engine);
+        assert!(update_folder_offset(&mut g, "main", "00:01:00;00").is_err());
+        assert!(!g.dirty);
+        update_folder_offset(&mut g, "main", "00:00:00;00").unwrap();
+        assert_eq!(g.project.song_offset("main"), 0);
+        assert_eq!(g.project.song_offset("second"), 300);
+        update_folder_offset(&mut g, "main", "00:01:00;02").unwrap();
+        update_folder_offset(&mut g, "second", "00:02:00;02").unwrap();
+        assert!(g.dirty);
+        let before_second_edit = g.history.undo(&g.project).unwrap();
+        assert_eq!(before_second_edit.song_offset("second"), 300);
+        let redo = g.history.redo(&before_second_edit).unwrap();
+        assert_eq!(redo, g.project);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("LTC Show.showproj");
+        showcore::save_package(&path, &g.project).unwrap();
+        let saved = showcore::load_package(&path).unwrap().project;
+        let capture = LtcState::new();
+        let mut decoder = LtcDecoder::new(48_000, rate);
+        let mut sequence = None;
+        let engine = PlaybackEngine::new(saved.clone(), 0);
+        let mut g = initial_inner(saved, engine);
+        g.select_viewed_song("second");
+        for (minute, frame, expected, action) in [
+            (0, 0, None, ChaseAction::Hold),
+            (1, 2, Some(("main", 0, "00:01:00;02")), ChaseAction::Start),
+            (2, 12, Some(("second", 10, "00:02:00;12")), ChaseAction::Start),
+        ] {
+            capture.feed(&mut decoder, &encode_sequence(&[(0, minute, 0, frame, true)], 48_000, rate));
+            assert_eq!(update_ltc_chase(&mut g.engine, Some(&capture), rate, &mut sequence), (true, Some(action)));
+            if let Some((song, local, label)) = expected {
+                assert_eq!(g.engine.playing_song(), Some(song));
+                assert_eq!(g.engine.clock().frame(), local);
+                assert_eq!(g.transport_timecode(local), label);
+            } else {
+                assert_eq!(g.engine.playing_song(), None);
+            }
+        }
+    }
+
+    #[test]
     fn ltc_one_decoded_sequence_does_not_pull_the_transport_back() {
         use showcore::{chase::ChaseAction, ltc::{encode_sequence, LtcDecoder},
             ltc_input::LtcState, time::Rate};
@@ -4880,7 +5051,7 @@ mod output_transport_tests {
         state.package = Some(package.clone());
         let app = mock_builder()
             .manage(AppState {
-                audio_lifecycle: Mutex::new(()), save_operation: Mutex::new(()),
+                audio_lifecycle: Mutex::new(()), ltc_lifecycle: Arc::new(Mutex::new(())), save_operation: Mutex::new(()),
                 inner: Arc::new(Mutex::new(state)), sink_log: Arc::new(Mutex::new(Vec::new())),
                 t0: std::time::Instant::now(),
             })
@@ -4995,7 +5166,7 @@ mod output_transport_tests {
         project.add_instance(CueInstance::from_cue("sibling", &project.cues["cue"], 10, "v1")).unwrap();
         let inner = Arc::new(Mutex::new(initial_inner(project.clone(), PlaybackEngine::new(project, 0))));
         let app = mock_builder().manage(AppState {
-            audio_lifecycle: Mutex::new(()), save_operation: Mutex::new(()),
+            audio_lifecycle: Mutex::new(()), ltc_lifecycle: Arc::new(Mutex::new(())), save_operation: Mutex::new(()),
             inner: inner.clone(), sink_log: Arc::new(Mutex::new(Vec::new())), t0: std::time::Instant::now(),
         }).invoke_handler(tauri::generate_handler![clips_copy, clips_cut, clips_paste, clips_duplicate, clips_delete])
             .build(mock_context(noop_assets())).unwrap();
@@ -5366,7 +5537,7 @@ mod project_replacement_tests {
         let state = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
         let app = mock_builder()
             .manage(AppState {
-                audio_lifecycle: Mutex::new(()), save_operation: Mutex::new(()),
+                audio_lifecycle: Mutex::new(()), ltc_lifecycle: Arc::new(Mutex::new(())), save_operation: Mutex::new(()),
                 inner: Arc::new(Mutex::new(state)), sink_log: Arc::new(Mutex::new(Vec::new())),
                 t0: std::time::Instant::now(),
             })

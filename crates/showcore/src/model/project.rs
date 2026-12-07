@@ -201,6 +201,11 @@ impl Project {
         self.folders.iter().find(|f| f.id == self.active_folder_id)
     }
 
+    pub fn song_offset(&self, id: &str) -> u64 {
+        self.folders.iter().find(|folder| folder.id == id)
+            .map_or(self.offset_frames, |folder| folder.timecode_offset(self.offset_frames))
+    }
+
     /// Create a new folder ("Bài") and make it active.
     ///
     /// A song always starts with the reference lane layout. `add_folder` used to

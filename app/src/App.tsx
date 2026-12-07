@@ -1,7 +1,7 @@
 import { ipcListeners } from './ipcListeners';
 import Modal, { modalIsOpen } from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, makeMock, type AudioDiag, type Cue, type CueInstance, type MidiModeLearnStatus, type Snapshot } from './api';
+import { api, makeMock, type AudioDiag, type Cue, type CueInstance, type LtcStatus, type MidiModeLearnStatus, type Snapshot } from './api';
 import { formatTimecode, applyNudge } from './timecode';
 import { selectedCueId, viewedFrame } from './uiFormat';
 import { shouldSuppressSelection } from './dragPayload';
@@ -60,6 +60,65 @@ export default function App() {
   const [leftView, setLeftView] = useState<LeftView>('bai');
   const [cueListsOpen, setCueListsOpen] = useState(false);
   const [toolPanel, setToolPanel] = useState<ToolPanel>(null);
+  const [ltc, setLtc] = useState<LtcStatus | null>(null);
+  const [ltcBusy, setLtcBusy] = useState(false);
+  const ltcBusyRef = useRef(false);
+  const ltcRequest = useRef(0);
+  const [ltcError, setLtcError] = useState('');
+  const followingLtc = !!(ltc?.running && ltc?.chase);
+
+  useEffect(() => {
+    if (!api.isTauri) return;
+    let alive = true;
+    let reading = false;
+    const poll = async () => {
+      if (reading || ltcBusyRef.current) return;
+      reading = true;
+      const request = ltcRequest.current;
+      try {
+        const status = await api.ltcStatus();
+        if (alive && request === ltcRequest.current) setLtc(status);
+      } catch { /* core may be restarting */ }
+      finally { reading = false; }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 220);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, []);
+
+  const toggleLtc = async (device?: string) => {
+    if (!api.isTauri || ltcBusyRef.current) return;
+    ltcBusyRef.current = true;
+    ltcRequest.current += 1;
+    setLtcBusy(true);
+    setLtcError('');
+    try {
+      if (followingLtc) {
+        await api.ltcStop();
+        setStatus('LTC tắt');
+      } else {
+        let input = device || (await api.ltcConfig()).device;
+        if (!input) {
+          const devices = await api.ltcDevices();
+          if (devices.length !== 1) { setToolPanel('ltc'); return; }
+          input = devices[0].name;
+        }
+        if (device) await api.ltcSetDevice(device);
+        await api.ltcStart(input, true);
+        setStatus('Đã bật chạy theo LTC');
+        if (device) setToolPanel((panel) => panel === 'ltc' ? null : panel);
+      }
+      setLtc(await api.ltcStatus());
+    } catch (failure) {
+      const message = String(failure);
+      setLtcError(message);
+      setStatus(`LTC: ${message}`);
+      if (!followingLtc) setToolPanel('ltc');
+    } finally {
+      ltcBusyRef.current = false;
+      setLtcBusy(false);
+    }
+  };
   const documentQuitGuard = useRef<(() => Promise<boolean>) | null>(null);
   // Timeline view settings live here so the toolbar and the canvas agree on them.
   const [pxPerFrame, setPxPerFrame] = useState(4);
@@ -276,6 +335,7 @@ export default function App() {
   };
 
   const play = () => act(async () => {
+    if (followingLtc || ltcBusyRef.current) return;
     if (!api.isTauri) { setSnap((s) => ({ ...s, state: 'playing' })); return; }
     try { await api.audioStart(audioDevice || null); } catch (e) { setStatus(`audio unavailable: ${e}`); }
     await api.play();
@@ -453,6 +513,16 @@ export default function App() {
     }
     await api.setFolderColor(id, color);
   }, 'màu bài');
+
+  const setSongOffset = async (id: string, timecode: string, frames: number) => {
+    if (!api.isTauri) {
+      setSnap((s) => ({ ...s, folders: s.folders.map((f) => (f.id === id ? { ...f, offset_frames: frames } : f)) }));
+      return;
+    }
+    await api.setFolderOffset(id, timecode);
+    await refreshCues();
+    setStatus('đã đổi OFFSET bài');
+  };
 
   /**
    * Delete a song, after confirmation.
@@ -731,6 +801,11 @@ export default function App() {
       if (modalIsOpen()) return;
       const t = e.target as HTMLElement;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+      if (e.code === 'Space' && t?.closest('button[data-testid="ltc-toggle"]')) return;
+      if ((followingLtc || ltcBusyRef.current) && (e.code === 'Space' || e.key === 'Home')) {
+        e.preventDefault();
+        return;
+      }
       if (e.code === 'Space') { e.preventDefault(); snapRef.current.state === 'playing' ? pause() : play(); }
       // Escape abandons a multi-selection, which is the escape hatch after a marquee.
       else if (e.key === 'Escape') { setSelected((s2) => (s2.size ? new Set() : s2)); setStatus(''); }
@@ -902,6 +977,9 @@ export default function App() {
           ...songInstances.map((instance) => instance.id),
           ...songClips.map((clip) => clip.id),
         ]))}
+        ltc={ltc}
+        ltcBusy={ltcBusy}
+        onToggleLtc={() => void toggleLtc()}
         onPlay={play}
         onPause={pause}
         onStop={stop}
@@ -924,6 +1002,11 @@ export default function App() {
         <ConvertPanel onClose={() => setToolPanel(null)} onStatus={setStatus} />
       )}
 
+      {toolPanel === 'ltc' && (
+        <LtcPanel status={ltc} busy={ltcBusy} error={ltcError}
+          onToggle={(device) => void toggleLtc(device)} onClose={() => setToolPanel(null)} />
+      )}
+
       <div className="main" style={{
         '--side-l': `${sidebar.left}px`,
         // When hidden the right column is a 32px strip: the point of hiding is to
@@ -939,6 +1022,7 @@ export default function App() {
           onPlaceAudio={placeAudio} audioFrame={viewFrame}
           onSelectSong={selectSong}
           onSetSongColor={setSongColor}
+          onSetSongOffset={setSongOffset}
           onDeleteSong={deleteSong}
           onRenameSong={renameSong}
           onCopyCueToSong={copyCueToSong}
