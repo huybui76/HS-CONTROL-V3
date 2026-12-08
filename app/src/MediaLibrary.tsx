@@ -1,12 +1,25 @@
-import { useEffect, useMemo, useState } from 'react';
-import { api, type MediaItem } from './api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, type AudioClipDto, type MediaItem } from './api';
 import { beginDrag, beginGesture, endedGesture, endGesture, finishDrag } from './dragPayload';
+import Modal from './Modal';
+
+export interface MusicOutput {
+  device: string;
+  busy: boolean;
+  revision: number;
+  error: string | null;
+  previewId: string | null;
+  onDevice: (name: string) => void;
+  onReady: (revision: number) => void;
+}
 
 interface Props {
   /** Place at the playhead when no frame is given. */
   onPlace: (mediaId: string, atFrame: number) => void;
   frame: number;
-  fps: number;
+  output: MusicOutput;
+  mediaRevision: number;
+  clips?: AudioClipDto[];
   /** True while the show is actually playing: preview is forbidden then. */
   showPlaying?: boolean;
 }
@@ -14,49 +27,72 @@ interface Props {
 type SortDir = 'az' | 'za';
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
-export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false }: Props) {
-  const [items, setItems] = useState<MediaItem[]>([]);
+export default function MediaLibrary({ onPlace, frame, output, mediaRevision, clips, showPlaying = false }: Props) {
+  const [items, setItems] = useState<MediaItem[]>(() => api.isTauri ? [] : DEMO);
+  const libraryRequest = useRef(0);
   const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState('');
+  const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
   const [relinking, setRelinking] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   // Sort is a *view* concern: it never reorders the stored library.
   const [sortDir, setSortDir] = useState<SortDir>('az');
   const [previewId, setPreviewId] = useState<string | null>(null);
-  const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [demoPlaying, setDemoPlaying] = useState<string | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState<{ revision: number; text: string } | null>(null);
   const [speed, setSpeed] = useState(1);
+  const [devices, setDevices] = useState<string[]>([]);
+  const [removal, setRemoval] = useState<{ item: MediaItem; revision: number } | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState('');
 
-  const refresh = async () => {
-    if (!api.isTauri) { setItems(DEMO); return; }
-    try { setItems(await api.library()); } catch (e) { setMsg(String(e)); }
-  };
-
-  useEffect(() => { refresh(); }, []);
-
-  // The show taking over playback must silence any audition, otherwise two
-  // unrelated streams would play at once.
-  useEffect(() => {
-    if (showPlaying && previewPlaying) {
-      void api.previewStop().catch(() => {});
-      setPreviewPlaying(false);
-      setPreviewId(null);
+  const refresh = useCallback(async () => {
+    if (!api.isTauri) return;
+    const request = ++libraryRequest.current;
+    try {
+      const list = await api.library();
+      if (request === libraryRequest.current) setItems(list);
+    } catch (error) {
+      if (request === libraryRequest.current) setMessage({ text: String(error), error: true });
     }
-  }, [showPlaying, previewPlaying]);
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    return () => { libraryRequest.current += 1; };
+  }, [refresh, mediaRevision]);
+
+  useEffect(() => {
+    if (!api.isTauri) return;
+    let alive = true;
+    void api.audioDevices().then((list) => { if (alive) setDevices(list); }).catch(() => {});
+    return () => { alive = false; };
+  }, [output.revision]);
+
+  const deviceChoices = output.device && !devices.includes(output.device)
+    ? [...devices, output.device] : devices;
+  const playingId = showPlaying || output.busy ? null : api.isTauri ? output.previewId : demoPlaying;
+  const selectedItem = items.find((item) => item.id === (playingId ?? previewId));
+  const disabledPreview = showPlaying || output.busy || previewBusy;
+  const deviceError = output.error ?? (previewError?.revision === output.revision ? previewError.text : null);
+  const clipsUsingRemoval = removal
+    ? (clips ?? []).filter((clip) => clip.media_id === removal.item.id).length : 0;
 
   const importPaths = async (paths: string[]) => {
     let ok = 0;
+    let failure = '';
     for (const p of paths) {
       try { await api.importMedia(p); ok += 1; }
-      catch (e) { setMsg(`bỏ qua ${p}: ${e}`); }
+      catch (error) { failure = String(error); }
     }
-    setMsg(`đã nhập ${ok}/${paths.length} file`);
+    setMessage({ text: `Đã nhập ${ok}/${paths.length} file.${failure ? ` ${failure}` : ''}`, error: !!failure });
     await refresh();
   };
 
   const pick = async () => {
     setBusy(true);
-    setMsg('');
+    setMessage(null);
     try {
       if (!api.isTauri) {
         setItems((it) => [...it, { id: `demo${it.length}`, name: `demo-${it.length + 1}.wav`, duration_secs: 30, sample_rate: 48000 }]);
@@ -68,10 +104,10 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
         multiple: true,
         filters: [{ name: 'Audio', extensions: ['wav', 'mp3', 'aiff', 'aif', 'flac', 'm4a', 'aac', 'ogg'] }],
       });
-      if (!sel) { setMsg('cancelled'); return; }
+      if (!sel) return;
       await importPaths(Array.isArray(sel) ? sel : [sel]);
     } catch (e) {
-      setMsg(`import failed: ${e}`);
+      setMessage({ text: `Không thêm được nhạc. ${e}`, error: true });
     } finally {
       setBusy(false);
     }
@@ -82,7 +118,7 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
     e.preventDefault();
     const files = Array.from(e.dataTransfer.files ?? []);
     const paths = files.map((f) => (f as File & { path?: string }).path ?? '').filter(Boolean);
-    if (paths.length === 0) { setMsg('không đọc được đường dẫn file'); return; }
+    if (paths.length === 0) { setMessage({ text: 'Không đọc được đường dẫn file.', error: true }); return; }
     setBusy(true);
     try { await importPaths(paths); } finally { setBusy(false); }
   };
@@ -96,25 +132,31 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
   }, [items, filter, sortDir]);
 
   const togglePreview = async (m: MediaItem) => {
-    if (!api.isTauri) { setPreviewId(m.id); setPreviewPlaying(true); return; }
-    if (previewPlaying && previewId === m.id) { await api.previewStop(); setPreviewPlaying(false); return; }
+    if (disabledPreview || m.missing) return;
+    const stop = playingId === m.id;
+    setPreviewId(m.id);
+    setPreviewError(null);
+    if (!api.isTauri) { setDemoPlaying(stop ? null : m.id); return; }
+    setPreviewBusy(true);
     try {
-      await api.previewPlay(m.id, speed);
-      setPreviewId(m.id);
-      setPreviewPlaying(true);
-    } catch (e) { setMsg(`preview: ${e}`); }
-  };
-
-  const resetPreview = async () => {
-    if (!api.isTauri) { setPreviewPlaying(false); setPreviewId(null); return; }
-    await api.previewStop();
-    setPreviewPlaying(false);
-    setPreviewId(null);
+      if (stop) await api.previewStop();
+      else {
+        await api.previewPlay(m.id, speed);
+        output.onReady(output.revision);
+      }
+    } catch (error) {
+      setPreviewError({ revision: output.revision, text: String(error) });
+    } finally {
+      setPreviewBusy(false);
+    }
   };
 
   const changeSpeed = async (s: number) => {
     setSpeed(s);
-    if (api.isTauri && previewPlaying) await api.previewSpeed(s);
+    if (api.isTauri && playingId) {
+      try { await api.previewSpeed(s); }
+      catch (error) { setPreviewError({ revision: output.revision, text: String(error) }); }
+    }
   };
 
   /**
@@ -127,19 +169,39 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
   const relink = async (m: MediaItem) => {
     if (!api.isTauri) return;
     setRelinking(m.id);
-    setMsg('');
+    setMessage(null);
     try {
       const mod = await import('@tauri-apps/plugin-dialog');
       const sel = await (mod.open as (o: unknown) => Promise<string | null>)({
         multiple: false,
         filters: [{ name: 'Audio', extensions: ['wav', 'mp3', 'aiff', 'aif', 'flac', 'm4a', 'aac', 'ogg'] }],
       });
-      if (!sel) { setMsg('đã huỷ'); return; }
+      if (!sel) return;
       await api.relinkMedia(m.id, String(sel));
-      setMsg(`đã nối lại "${m.name}" — vị trí và trim giữ nguyên`);
+      setMessage({ text: `Đã nối lại “${m.name}”. Vị trí và trim giữ nguyên.` });
       await refresh();
-    } catch (e) { setMsg(`nối lại thất bại: ${e}`); }
+    } catch (e) { setMessage({ text: `Không nối lại được file. ${e}`, error: true }); }
     finally { setRelinking(null); }
+  };
+
+  const remove = async () => {
+    if (!removal || clipsUsingRemoval || removing) return;
+    const { item, revision } = removal;
+    setRemoving(true);
+    setRemoveError('');
+    try {
+      if (api.isTauri) await api.removeMedia(item.id, revision);
+      else if (demoPlaying === item.id) setDemoPlaying(null);
+      setItems((list) => list.filter((entry) => entry.id !== item.id));
+      setPreviewId((id) => id === item.id ? null : id);
+      setRemoval(null);
+      setMessage({ text: `Đã gỡ “${item.name}” khỏi thư viện.` });
+      await refresh();
+    } catch (error) {
+      setRemoveError(String(error));
+    } finally {
+      setRemoving(false);
+    }
   };
 
   const fmt = (name: string) => (name.split('.').pop() || '').toUpperCase();
@@ -172,24 +234,40 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
         </div>
       )}
 
-      {/* One player for the whole library: only one file can be auditioned. */}
-      <div className="lc-preview" data-testid="media-preview">
-        <button data-testid="preview-play" disabled={showPlaying || !previewId}
-                title={showPlaying ? 'không nghe thử khi show đang PLAY' : 'phát thử'}
-                onClick={() => { const m = items.find((x) => x.id === previewId); if (m) void togglePreview(m); }}>
-          {previewPlaying ? '❚❚' : '▶'}
+      <label className="lc-preview-output">
+        <span>Ngõ ra nghe thử</span>
+        <select data-testid="media-audio-device" value={output.device}
+                title={output.device || 'Mặc định hệ thống'}
+                disabled={output.busy} onChange={(event) => output.onDevice(event.target.value)}>
+          <option value="">Mặc định hệ thống</option>
+          {deviceChoices.map((device) => <option value={device} key={device}>{device}</option>)}
+        </select>
+      </label>
+      {!output.busy && deviceError && (
+        <div className="lc-media-message error" data-testid="preview-error" role="alert">
+          <strong>Không nghe thử được</strong>
+          <span>{deviceError.replace(/^Error:\s*/i, '')}</span>
+        </div>
+      )}
+      <div className={`lc-preview${playingId ? ' on' : ''}`} data-testid="media-preview">
+        <div className="lc-preview-info" aria-live="polite">
+          <span className="lc-preview-state">
+            {showPlaying ? 'Show đang phát' : output.busy ? 'Đang đổi ngõ ra…'
+              : previewBusy ? 'Đang xử lý…' : playingId ? 'Đang nghe thử'
+                : selectedItem ? 'Đã dừng' : 'Chọn bài để nghe thử'}
+          </span>
+          {selectedItem && <span className="lc-preview-name" title={selectedItem.name}>{selectedItem.name}</span>}
+        </div>
+        <button className="lc-media-icon" data-testid="preview-play"
+                aria-label={playingId ? 'Dừng nghe thử' : 'Nghe thử'}
+                disabled={disabledPreview || !selectedItem || selectedItem.missing}
+                onClick={() => { if (selectedItem) void togglePreview(selectedItem); }}>
+          {playingId ? '■' : '▶'}
         </button>
-        <button data-testid="preview-reset" disabled={showPlaying || !previewId}
-                onClick={() => void resetPreview()}>↻</button>
-        <select data-testid="preview-speed" value={speed}
-                onChange={(e) => void changeSpeed(Number(e.target.value))}>
+        <select data-testid="preview-speed" value={speed} aria-label="Tốc độ nghe thử"
+                disabled={disabledPreview} onChange={(e) => void changeSpeed(Number(e.target.value))}>
           {SPEEDS.map((s) => <option key={s} value={s}>{s}×</option>)}
         </select>
-        <span className="lc-hint">
-          {showPlaying ? 'Đang chạy show — không nghe thử'
-            : previewId ? `đang nghe: ${items.find((x) => x.id === previewId)?.name ?? ''}`
-            : 'chọn một file để nghe thử'}
-        </span>
       </div>
 
       <div className="lc-drop" onClick={pick} data-testid="import-media"
@@ -204,13 +282,16 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
         </div>
       </div>
 
-      {msg && <div className="msg" data-testid="media-msg">{msg}</div>}
+      {message && <div className={`lc-media-message${message.error ? ' error' : ''}`}
+                       role={message.error ? 'alert' : 'status'} data-testid="media-msg">{message.text}</div>}
 
+      <div className="lc-body lc-music-body">
       <ul className="lc-songs">
-        {visible.map((m, i) => (
+        {visible.map((m) => (
           <li key={m.id}
               title={m.missing ? 'file thiếu — nối lại trước khi kéo' : 'kéo vào A1 để đặt tại vị trí'}
               onPointerDown={m.missing ? undefined : (e) => {
+                if (e.button !== 0 || (e.target as Element).closest('button')) return;
                 // Only the audio lane accepts this; the timeline refuses the rest.
                 e.preventDefault();
                 const x0 = e.clientX, y0 = e.clientY;
@@ -231,46 +312,76 @@ export default function MediaLibrary({ onPlace, frame, fps, showPlaying = false 
                   else endGesture();
                 }, { once: true });
               }}
-              className={`lc-song ${previewId === m.id ? 'on' : ''} ${m.missing ? 'missing' : ''}`}
+              className={`lc-song${playingId === m.id ? ' on' : ''}${m.missing ? ' missing' : ''}`}
               data-testid="media-item">
-            <span className="lc-idx">{i + 1}.</span>
             <div className="lc-sinfo">
               <div className="lc-sname" title={m.name}>{m.name}</div>
               <div className="lc-smeta">
-                <span className={`lc-fmt ${fmt(m.name).toLowerCase()}`}>{fmt(m.name)}</span>
-                <span className="lc-len">
-                  {mmss(m.duration_secs)} · {(m.sample_rate / 1000).toFixed(1)} kHz
-                </span>
-                {m.missing && (
-                  <span className="lc-missing" data-testid={`missing-${m.name}`}
-                        title="Không tìm thấy file — vị trí và trim vẫn được giữ">
-                    thiếu file
-                  </span>
-                )}
+                {playingId === m.id
+                  ? <span className="lc-playing">Đang nghe thử</span>
+                  : m.missing
+                    ? <span className="lc-missing" data-testid={`missing-${m.name}`}>Thiếu file</span>
+                    : <span className={`lc-fmt ${fmt(m.name).toLowerCase()}`}>{fmt(m.name)}</span>}
+                <span className="lc-len">{mmss(m.duration_secs)}</span>
+                {!m.missing && playingId !== m.id && <span className="lc-sample-rate">{(m.sample_rate / 1000).toFixed(1)} kHz</span>}
               </div>
             </div>
-            {m.missing ? (
-              <button className="lc-relink" data-testid={`relink-${m.name}`}
-                      disabled={relinking === m.id}
-                      title="chọn file thay thế; giữ nguyên vị trí và trim"
-                      onClick={() => void relink(m)}>
-                {relinking === m.id ? '…' : 'Nối lại'}
+            <div className="lc-media-actions">
+              {m.missing ? (
+                <button className="lc-relink" data-testid={`relink-${m.name}`} disabled={!!relinking}
+                        title="Chọn file thay thế và giữ vị trí đã đặt" onClick={() => void relink(m)}>
+                  {relinking === m.id ? '…' : 'Nối lại'}
+                </button>
+              ) : (
+                <>
+                  <button className="lc-media-icon lc-media-play"
+                          title={playingId === m.id ? 'Dừng nghe thử' : 'Nghe thử'}
+                          aria-label={`${playingId === m.id ? 'Dừng nghe thử' : 'Nghe thử'} ${m.name}`}
+                          data-testid={`preview-${m.name}`} disabled={disabledPreview}
+                          onClick={() => void togglePreview(m)}>{playingId === m.id ? '■' : '▶'}</button>
+                  <button className="lc-place" title={`Đặt vào A1 tại frame ${frame}`}
+                          data-testid={`place-${m.name}`} onClick={() => onPlace(m.id, frame)}>+A1</button>
+                </>
+              )}
+              <button className="lc-media-icon lc-media-remove"
+                      title="Gỡ khỏi thư viện"
+                      aria-label={`Gỡ ${m.name} khỏi thư viện`}
+                      data-testid={`remove-${m.name}`}
+                      onClick={() => { setRemoveError(''); setRemoval({ item: m, revision: mediaRevision }); }}>
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" aria-hidden="true">
+                  <path d="M2.5 4.5h11M6 4.5v-2h4v2m2.5 0-.7 9h-7.6l-.7-9m3 2v5m3-5v5" />
+                </svg>
               </button>
-            ) : (
-              <button className="lc-ico" title="nghe thử"
-                      data-testid={`preview-${m.name}`}
-                      disabled={showPlaying}
-                      onClick={() => void togglePreview(m)}>▶</button>
-            )}
-            <button className="lc-place" title={`đặt tại frame ${frame}`}
-                    data-testid={`place-${m.name}`}
-                    onClick={() => onPlace(m.id, frame)}>+A1</button>
+            </div>
           </li>
         ))}
         {visible.length === 0 && (
           <li className="lc-none">{items.length === 0 ? 'chưa có nhạc — thêm một file' : 'không tìm thấy nhạc'}</li>
         )}
       </ul>
+      </div>
+      {removal && (
+        <Modal className="modal-backdrop" aria-labelledby="media-remove-title"
+               onDismiss={() => { if (!removing) setRemoval(null); }}>
+          <section className="modal media-remove-dialog">
+            <h3 id="media-remove-title">{clipsUsingRemoval ? 'Bài đang dùng trên timeline' : 'Gỡ bài khỏi thư viện?'}</h3>
+            <p><strong>{removal.item.name}</strong></p>
+            <p>{clipsUsingRemoval
+              ? `Bài đang được dùng ở ${clipsUsingRemoval} clip. Gỡ các clip đó trước khi xoá bài.`
+              : 'File gốc trên máy vẫn được giữ.'}</p>
+            {removeError && <p role="alert" className="lc-media-message error">{removeError}</p>}
+            <div className="actions">
+              <button data-modal-focus disabled={removing} onClick={() => setRemoval(null)}>
+                {clipsUsingRemoval ? 'Đóng' : 'Huỷ'}
+              </button>
+              {!clipsUsingRemoval && (
+                <button className="danger" data-testid="media-remove-confirm" disabled={removing}
+                        onClick={() => void remove()}>{removing ? 'Đang gỡ…' : 'Gỡ khỏi thư viện'}</button>
+              )}
+            </div>
+          </section>
+        </Modal>
+      )}
     </section>
   );
 }

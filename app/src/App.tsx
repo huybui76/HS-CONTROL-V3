@@ -6,7 +6,6 @@ import { formatTimecode, applyNudge } from './timecode';
 import { selectedCueId, viewedFrame } from './uiFormat';
 import { shouldSuppressSelection } from './dragPayload';
 import Timeline from './Timeline';
-import MediaLibraryUnused from './MediaLibrary';
 import SidePanel, { type SideTab } from './SidePanel';
 import LtcPanel from './LtcPanel';
 import LeftColumn, { type LeftView } from './LeftColumn';
@@ -24,8 +23,6 @@ import { oscPrefs } from './oscPrefs';
 // Fallback only: the authoritative rate comes from the core snapshot.
 const DEFAULT_FPS = 30;
 
-void MediaLibraryUnused;
-
 export default function App() {
   const [snap, setSnap] = useState<Snapshot>(() => makeMock());
   /** Selected cue *definitions* and instances share one set: an id is unique. */
@@ -42,12 +39,41 @@ export default function App() {
   const [audioDevice, setAudioDeviceState] = useState(() => {
     try { return localStorage.getItem('audio.device') ?? ''; } catch { return ''; }
   });
-  const setAudioDevice = useCallback((name: string) => {
+  const [audioDeviceBusy, setAudioDeviceBusy] = useState(false);
+  const [audioDeviceError, setAudioDeviceError] = useState<string | null>(null);
+  const outputChanging = useRef(false);
+  const outputRevision = useRef(0);
+  const initialAudioDevice = useRef(audioDevice);
+  const setAudioDevice = useCallback(async (name: string) => {
+    if (outputChanging.current) return;
+    outputChanging.current = true;
+    outputRevision.current += 1;
     setAudioDeviceState(name);
+    setAudioDeviceBusy(true);
+    setAudioDeviceError(null);
     try { localStorage.setItem('audio.device', name); } catch { /* private mode */ }
-    // Applies immediately when audio is running; stores the choice otherwise.
-    if (api.isTauri) void api.audioSetDevice(name || null).catch((e) => setStatus(`audio: ${e}`));
+    try {
+      if (api.isTauri) await api.audioSetDevice(name || null);
+    } catch (error) {
+      setAudioDeviceError(String(error));
+    } finally {
+      setAudioDiag(null);
+      outputChanging.current = false;
+      setAudioDeviceBusy(false);
+    }
   }, []);
+  useEffect(() => {
+    if (initialAudioDevice.current) void setAudioDevice(initialAudioDevice.current);
+  }, [setAudioDevice]);
+  const audioOutput = {
+    device: audioDevice, busy: audioDeviceBusy, revision: outputRevision.current,
+    error: audioDeviceBusy ? null : audioDeviceError ?? audioDiag?.health_error ?? null,
+    previewId: audioDeviceBusy ? null : audioDiag?.preview_media_id ?? null,
+    onDevice: setAudioDevice,
+    onReady: (revision: number) => {
+      if (revision === outputRevision.current) setAudioDeviceError(null);
+    },
+  };
   /** The OSC listener is part of the app running, not a mode to enter. */
   useEffect(() => {
     if (!api.isTauri || oscPrefs.autoOff()) return;
@@ -425,15 +451,21 @@ export default function App() {
   }, [songClips, mediaRevision, peaks]);
 
   useEffect(() => {
+    let alive = true;
+    let reading = false;
     const id = setInterval(async () => {
       if (!api.isTauri) { setLevel((l) => Math.max(0, l * 0.8)); return; }
+      if (reading || outputChanging.current) return;
+      reading = true;
+      const revision = outputRevision.current;
       try {
         const d = await api.audioLevel();
+        if (!alive || revision !== outputRevision.current) return;
         setLevel(d.peak);
         setAudioDiag(d);
-      } catch { /* no device yet */ }
+      } catch { /* no device yet */ } finally { reading = false; }
     }, 100);
-    return () => clearInterval(id);
+    return () => { alive = false; clearInterval(id); };
   }, []);
 
   // --- editing operations ---------------------------------------------------
@@ -1020,6 +1052,7 @@ export default function App() {
           onCopy={() => void doCopy()} onCut={() => void doCut()}
           onPaste={() => void doPaste()} onDelete={() => void deleteSelection()}
           onPlaceAudio={placeAudio} audioFrame={viewFrame}
+          audioOutput={audioOutput}
           onSelectSong={selectSong}
           onSetSongColor={setSongColor}
           onSetSongOffset={setSongOffset}
@@ -1288,11 +1321,11 @@ export default function App() {
             tab={sideTab} onTab={setSideTab}
             hidden onHide={setSideHidden}
             outputs={snap.osc_outputs ?? []}
-            audio={{ level, diag: audioDiag }}
+            audio={{ level, diag: audioDiag, changing: audioDeviceBusy, error: audioOutput.error }}
             audioDevice={audioDevice}
             onAudioDevice={setAudioDevice}
             onAudioStart={() => void act(async () => {
-              if (!api.isTauri) return; await api.audioStart(audioDevice || null); setStatus('audio started');
+              if (!api.isTauri) return; await api.audioStart(audioDevice || null); setAudioDeviceError(null); setStatus('audio started');
             }, 'audio start')}
             onAudioStop={() => void act(async () => {
               if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');
@@ -1304,11 +1337,11 @@ export default function App() {
             tab={sideTab} onTab={setSideTab}
             hidden={false} onHide={setSideHidden}
             outputs={snap.osc_outputs ?? []}
-            audio={{ level, diag: audioDiag }}
+            audio={{ level, diag: audioDiag, changing: audioDeviceBusy, error: audioOutput.error }}
             audioDevice={audioDevice}
             onAudioDevice={setAudioDevice}
             onAudioStart={() => void act(async () => {
-              if (!api.isTauri) return; await api.audioStart(audioDevice || null); setStatus('audio started');
+              if (!api.isTauri) return; await api.audioStart(audioDevice || null); setAudioDeviceError(null); setStatus('audio started');
             }, 'audio start')}
             onAudioStop={() => void act(async () => {
               if (!api.isTauri) return; await api.audioStop(); setStatus('audio stopped');

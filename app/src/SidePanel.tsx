@@ -29,7 +29,7 @@ interface Props {
   onHide: (hidden: boolean) => void;
   outputs: OscOutputInfo[];
   /** Live audio level and health, shown in the output-device card. */
-  audio?: { level: number; diag: AudioDiag | null };
+  audio?: { level: number; diag: AudioDiag | null; changing: boolean; error: string | null };
   /** Output device the operator picked; empty string means the system default. */
   audioDevice: string;
   onAudioDevice: (name: string) => void;
@@ -385,7 +385,7 @@ function OutputCard({
 function AudioCard({
   audio, device, onDevice, onStart, onStop,
 }: {
-  audio?: { level: number; diag: AudioDiag | null };
+  audio?: Props['audio'];
   device: string;
   onDevice: (name: string) => void;
   onStart: () => void;
@@ -404,7 +404,7 @@ function AudioCard({
   useEffect(() => { void scan(); }, [scan]);
 
   const live = audio?.diag?.device ?? '';
-  const healthError = audio?.diag?.health_error;
+  const healthError = audio?.error;
   const running = !!live && !healthError;
   // A device the operator picked but that is not currently open still has to be
   // visible in the list, or the select would silently jump back to "default".
@@ -426,7 +426,7 @@ function AudioCard({
 
       <select className="f" data-testid="audio-device"
               title="Chọn ngõ ra. Thiết bị Bluetooth được đặt làm ngõ ra hệ thống để mở được."
-              value={device} onChange={(e) => onDevice(e.target.value)}>
+              value={device} disabled={audio?.changing} onChange={(e) => onDevice(e.target.value)}>
         <option value="">Mặc định hệ thống</option>
         {options.map((d) => <option key={d} value={d}>{d}</option>)}
       </select>
@@ -451,8 +451,8 @@ function AudioCard({
             : 'chưa mở thiết bị'}
         </span>
         <span className="spacer" />
-        <button className="mini-btn" data-testid="audio-start" onClick={onStart}>Bật</button>
-        <button className="mini-btn" data-testid="audio-stop" onClick={onStop}>Tắt</button>
+        <button className="mini-btn" data-testid="audio-start" disabled={audio?.changing} onClick={onStart}>Bật</button>
+        <button className="mini-btn" data-testid="audio-stop" disabled={audio?.changing} onClick={onStop}>Tắt</button>
       </div>
     </section>
   );

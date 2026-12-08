@@ -5,6 +5,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import Mini from './Mini';
 import './styles.css';
+import './webviewContextMenu';
 
 const el = document.getElementById('root');
 if (el) el.setAttribute('data-mini-boot', '1');

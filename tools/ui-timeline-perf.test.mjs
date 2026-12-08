@@ -2,18 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { withBrowser } from './ui-browser.mjs';
 
-function longCueFixture() {
+function longCueFixture(laneCount = 1, duration = 18000) {
   const cue = {
     id:'long', name:'Hidden cue', mode:'trigger', osc_address:'/hidden', args:[],
-    enabled:true, cue_enabled:true, duration_frames:18000, color:'#aa66ee', folder_id:'main',
+    enabled:true, cue_enabled:true, duration_frames:duration, color:'#aa66ee', folder_id:'main',
   };
   const instance = {
     id:'long-block', cue_id:'long', folder_id:'main', track:'v1', start_frame:0,
-    duration_frames:18000, mode:'trigger', enabled:true, hidden:true,
+    duration_frames:duration, mode:'trigger', enabled:true, hidden:true,
   };
   const project = {
     active_folder:'main', playing_song:'main', folders:[{
-      id:'main', name:'Fixture', tracks:[{id:'v1', label:'V1', kind:'video'}],
+      id:'main', name:'Fixture', tracks:Array.from({length:laneCount}, (_, i) => ({
+        id:'v'+(i+1), name:'V'+(i+1), kind:'video',
+      })),
     }],
     instances:[instance], clips:[], cues:[cue],
   };
@@ -26,7 +28,7 @@ function longCueFixture() {
         case 'full_snapshot': return project;
         case 'cues': return {...project, revision:0};
         case 'transport': {
-          const frame = window.perfStart == null ? window.perfFrame ?? 17950
+          const frame = window.perfStart == null ? window.perfFrame ?? Math.max(0, duration - 50)
             : 17950 + Math.floor((performance.now() - window.perfStart) * 30 / 1000);
           return {frame, timecode:String(frame), state:'playing', playing_song:'main',
             rate:'30', revision:0, epoch:1, transport_mode:'safe'};
@@ -44,6 +46,60 @@ function longCueFixture() {
     },
   };
 }
+
+test('timeline scrollbar pans to the final cue at either vertical scroll position', () =>
+  withBrowser(async ({js,call,until}) => {
+    const bar = 'document.querySelector("[data-testid=timeline-scroll-x]")';
+    const lanes = 'document.querySelector(".tl-scroll")';
+    const frame = 'Number(document.querySelector(".tlhud").dataset.scroll)';
+    await until(`!!${bar} && ${lanes}.scrollHeight > ${lanes}.clientHeight`);
+    const bounds = await js(`${bar}.getBoundingClientRect().toJSON()`);
+    const mouse = (type, x, buttons) => call('Input.dispatchMouseEvent', {
+      type, x, y:bounds.top+bounds.height/2, button:'left', buttons, clickCount:1,
+    });
+    await mouse('mousePressed', bounds.left+12, 1);
+    await mouse('mouseMoved', bounds.right-2, 1);
+    await mouse('mouseReleased', bounds.right-2, 0);
+    await until(`${frame} === Number(${bar}.max) && ${frame} > 17000`);
+    assert.equal(await js(`${lanes}.scrollTop`), 0);
+
+    await js(`${lanes}.scrollTop = ${lanes}.scrollHeight`);
+    const bottom = await js(`${lanes}.scrollTop`);
+    assert.ok(bottom > 0);
+    assert.equal(await js(`${bar}.getBoundingClientRect().top`), bounds.top);
+    await mouse('mousePressed', bounds.right-12, 1);
+    await mouse('mouseMoved', bounds.left+2, 1);
+    await mouse('mouseReleased', bounds.left+2, 0);
+    await until(`${frame} === 0`);
+    assert.equal(await js(`${lanes}.scrollTop`), bottom);
+
+    await js(`document.querySelector('[data-testid=timeline-canvas]').dispatchEvent(
+      new WheelEvent('wheel', {shiftKey:true, deltaY:400, cancelable:true})
+    )`);
+    await until(`${frame} === 100 && Number(${bar}.value) === ${frame}`);
+  },1280,720,`(${longCueFixture})(16)`));
+
+test('timeline hides its horizontal scrollbar when the whole song fits', () =>
+  withBrowser(async ({js,until}) => {
+    await until('document.querySelector(".tlhud")?.textContent.startsWith("1 lần · 1 cue")');
+    assert.equal(await js('!!document.querySelector("[data-testid=timeline-scroll-x]")'), false);
+  },1280,720,`(${longCueFixture})(1,45)`));
+
+test('song list and timeline vertical scrollbars match the horizontal scrollbar palette', () =>
+  withBrowser(async ({js,until}) => {
+    await until('!!document.querySelector(".tl-scroll-x")');
+    const colors = await js(`(() => {
+      const track = getComputedStyle(document.querySelector('.tl-scroll-x')).backgroundColor;
+      return ['.lc-body', '.tl-scroll'].map(selector => {
+        const node = document.querySelector(selector);
+        return {
+          trackMatches: getComputedStyle(node, '::-webkit-scrollbar-track').backgroundColor === track,
+          thumb: getComputedStyle(node, '::-webkit-scrollbar-thumb').backgroundColor,
+        };
+      });
+    })()`);
+    assert.deepEqual(colors, Array(2).fill({trackMatches:true, thumb:'rgb(88, 104, 129)'}));
+  },1280,720,`(${longCueFixture})(16)`));
 
 function withLongCue(task) {
   return withBrowser(async browser => {

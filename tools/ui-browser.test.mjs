@@ -87,7 +87,8 @@ function convertMock(finishBeforeReply, scenario) {
   const rapidPresses = scenario === 'rapid-presses';
   const envelopeDirect = scenario === 'envelope-direct';
   const contextEdit = scenario === 'context-edit';
-  const envelope = scenario === 'envelope' || envelopeDirect || smpte || rapidPresses || contextEdit;
+  const oscArgs = scenario === 'osc-args';
+  const envelope = scenario === 'envelope' || envelopeDirect || smpte || rapidPresses || contextEdit || oscArgs;
   const cues = envelope ? [{id:'float-cue',name:'Fader',mode:'float',osc_address:'/fader',args:[],enabled:true,duration_frames:30,color:'#aa66ee',folder_id:'main'}] : [];
   if (songStatus) cues.push(
     {id:'intro',name:'Intro sân khấu',mode:'trigger',osc_address:'/intro',args:[],enabled:true,duration_frames:1,folder_id:'a'},
@@ -111,6 +112,8 @@ function convertMock(finishBeforeReply, scenario) {
   }
   const envelopeCommits = window.envelopeCommits = [];
   const smpteCommits = window.smpteCommits = [];
+  if (oscArgs) instances[0].args = [{type:'int',value:2}];
+  const oscArgWrites = window.oscArgWrites = [];
   const files = ['one', 'two'].map(id => ({
     id, path: '/fixtures/' + id + '.mp3', relative_path: '', format:'mp3',
     duration_sec: 1, sample_rate: 48000, channels:2, bit_depth:null, size_bytes:6000, error:null,
@@ -262,8 +265,12 @@ function convertMock(finishBeforeReply, scenario) {
           : followSync ? {frame:300,state:'playing',epoch:followEpoch,rate:'30',active_folder:'main',playing_song:'main',timecode:'00:00:10:00',revision:0}
           : {frame:0,state:'stopped',rate:smpte ? '29.97' : '30',timecode:smpte ? '00:00:00;00' : '00:00:00:00',revision:0,end_music:endMusic};
         case 'cues': if (songStatus) return {revision:songRevision,cues,instances:[],clips:[],folders:songFolders,active_folder:viewedSong,playing_song:playingSong};
-          return {revision:envelopeCommits.length+smpteCommits.length,cues,instances:structuredClone(instances),clips:audioFollow ? [followClip] : []};
+          return {revision:envelopeCommits.length+smpteCommits.length+oscArgWrites.length,cues,instances:structuredClone(instances),clips:audioFollow ? [followClip] : []};
         case 'set_instance_field':
+          if (oscArgs && args.field === 'args') {
+            oscArgWrites.push(args.id);
+            instances[0].args = args.value;
+          }
           if (args.field === 'smpte_frame') {
             smpteCommits.push(args.value);
             cues[0].smpte_frame = args.value;
@@ -317,6 +324,91 @@ async function openConvert(browser) {
 }
 const enabled = id => `!document.querySelector('[data-testid=${id}]').disabled`;
 const paused = 'document.querySelector("[data-testid=cv-pause]").title==="Tiếp tục"';
+
+test('music rows show the current preview, clear the old output error and remove only library items', () =>
+  withBrowser(async browser => {
+    const {js,until} = browser;
+    const row = name => `document.querySelector('[data-testid="preview-${name}"]').closest('li')`;
+    const dialogHasInset = `(() => {
+      const panel = document.querySelector('.media-remove-dialog');
+      const box = panel.getBoundingClientRect();
+      const heading = panel.querySelector('h3').getBoundingClientRect();
+      const close = panel.querySelector('[data-modal-focus]').getBoundingClientRect();
+      return heading.left - box.left >= 16 && heading.top - box.top >= 14
+        && close.left - box.left >= 16 && box.bottom - close.bottom >= 14
+        && panel.scrollWidth === panel.clientWidth;
+    })()`;
+    const pick = (selector, value) => js(`(() => {
+      const select = document.querySelector(${JSON.stringify(selector)});
+      select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event('change', {bubbles:true}));
+    })()`);
+    await click(browser, '[data-testid="tab-nhac"]');
+    await until('Array.from(document.querySelectorAll("[data-testid=audio-device] option")).some(option => option.value === "Enco Buds")');
+    await pick('[data-testid="audio-device"]', 'Enco Buds');
+    await until('window.musicOutput === "Enco Buds"');
+    await click(browser, '[data-testid="preview-Madelynn.wav"]');
+    await until('document.querySelector("[data-testid=preview-error]")?.textContent.includes("Enco Buds")');
+    await pick('[data-testid="audio-device"]', 'MacBook Pro Speakers');
+    await until('window.musicOutput === "MacBook Pro Speakers" && !document.querySelector("[data-testid=preview-error]")');
+    assert.equal(await js('document.querySelector("[data-testid=media-audio-device]").value'), 'MacBook Pro Speakers');
+    await click(browser, '[data-testid="preview-Madelynn.wav"]');
+    await until(`${row('Madelynn.wav')}.textContent.includes("Đang nghe thử")`);
+    await click(browser, '[data-testid="preview-Baira.wav"]');
+    await until(`${row('Baira.wav')}.textContent.includes("Đang nghe thử") && !${row('Madelynn.wav')}.textContent.includes("Đang nghe thử")`);
+    await js('window.musicPreview = null');
+    await until(`!${row('Baira.wav')}.textContent.includes("Đang nghe thử")`);
+    await click(browser, '[data-testid="remove-Baira.wav"]');
+    await until('!!document.querySelector("dialog[open] [data-testid=media-remove-confirm]")');
+    assert.match(await js('document.querySelector("dialog[open]").textContent'), /File gốc.*giữ/);
+    assert.ok(await js(dialogHasInset));
+    assert.deepEqual(await js('window.musicRemovals'), []);
+    await click(browser, '[data-testid="media-remove-confirm"]');
+    await until('!document.querySelector(\'[data-testid="preview-Baira.wav"]\')');
+    assert.deepEqual(await js('window.musicRemovals'), ['baira']);
+    await click(browser, '[data-testid="remove-Zoshy-Nguoi-Toi-Yeu-beatback-master-fix-extended-stage-mix.wav"]');
+    await until('document.querySelector("dialog[open]")?.textContent.includes("timeline")');
+    assert.equal(await js('!!document.querySelector("[data-testid=media-remove-confirm]")'), false);
+    assert.ok(await js(dialogHasInset));
+  }, 900,650,`(${convertMock})(false); (${function () {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const items = [
+      {id:'baira',name:'Baira.wav',sample_rate:48000,duration_secs:95},
+      {id:'madelynn',name:'Madelynn.wav',sample_rate:48000,duration_secs:80},
+      {id:'missing',name:'Thiếu file.wav',sample_rate:48000,duration_secs:20,missing:true},
+      {id:'zoshy',name:'Zoshy-Nguoi-Toi-Yeu-beatback-master-fix-extended-stage-mix.wav',sample_rate:48000,duration_secs:90},
+    ];
+    window.musicOutput = '';
+    window.musicPreview = null;
+    window.musicRemovals = [];
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'audio_devices') return ['Enco Buds', 'MacBook Pro Speakers'];
+      if (command === 'audio_set_device') {
+        window.musicOutput = args.device;
+        window.musicPreview = null;
+        return;
+      }
+      if (command === 'preview_play') {
+        if (window.musicOutput === 'Enco Buds') throw new Error('Không thấy thiết bị “Enco Buds”');
+        window.musicPreview = args.mediaId;
+        return;
+      }
+      if (command === 'preview_stop') { window.musicPreview = null; return; }
+      if (command === 'audio_level') return {peak:0, device:window.musicOutput, preview_media_id:window.musicPreview};
+      if (command === 'library') return structuredClone(items);
+      if (command === 'remove_media') {
+        window.musicRemovals.push(args.mediaId);
+        items.splice(items.findIndex(item => item.id === args.mediaId), 1);
+        return;
+      }
+      const result = await invoke(command, args);
+      if (command === 'cues' || command === 'full_snapshot') result.clips = [{
+        id:'audio', folder_id:'main', media_id:'zoshy', track:'a1', start_frame:0, duration_frames:90,
+        source_in_secs:0, name:'Zoshy.wav',
+      }];
+      return result;
+    };
+  }})();`));
 
 test('F06 restores a paused two-file batch and enables Resume and Cancel', () =>
   withBrowser(async browser => {
@@ -536,6 +628,19 @@ test('toolbar waveform shows the actual LTC input even while waiting for a decod
     await js(`document.querySelector('${toggle}').click()`);
     await until(`! ${points}`);
   },900,560,`(${convertMock})(false,"ltc-toolbar")`));
+
+test('desktop surfaces suppress the webview menu while text fields keep their edit menu', () =>
+  withBrowser(async ({js, until}) => {
+    await until('!!document.querySelector("[data-testid=ltc-toggle]")');
+    assert.deepEqual(await js(`(() => {
+      const rightClick = (element) => element.dispatchEvent(
+        new MouseEvent('contextmenu', {bubbles: true, cancelable: true, button: 2})
+      );
+      const input = document.createElement('input');
+      document.body.append(input);
+      return [rightClick(document.querySelector('[data-testid=ltc-toggle]')), rightClick(input)];
+    })()`), [false, true]);
+  }));
 
 test('toolbar LTC opens input setup when several devices are available and none is selected', () =>
   withBrowser(async ({js, until}) => {
@@ -1070,6 +1175,47 @@ test('only the four transport buttons are 30 percent larger', () =>
     assert.deepEqual(sizes, [[47,42],[47,42],[47,42],[47,42],[36,32]]);
   }));
 
+
+test('Inspector edits OSC arguments beside the address and keeps them in view at narrow widths', () =>
+  withBrowser(async browser => {
+    const {js,until,call} = browser;
+    await until('document.querySelector(".tlhud")?.textContent.startsWith("1 lần · 1 cue")');
+    const spot = await js(`(() => {
+      const canvas = document.querySelector('[data-testid=timeline-canvas]');
+      const rect = canvas.getBoundingClientRect();
+      const zoom = Number(document.querySelector('.tlhud').dataset.zoom);
+      return {x:rect.left+74+22*zoom,y:rect.top+40};
+    })()`);
+    await js(`document.querySelector('[data-testid=timeline-canvas]').dispatchEvent(new PointerEvent('pointerdown',
+      {bubbles:true,clientX:${spot.x},clientY:${spot.y},button:0,pointerId:1}))`);
+    await until('!!document.querySelector("[data-testid=cue-address]")');
+    assert.equal(await js('document.querySelector("[data-testid=arg-value-0]")?.value'), '2');
+    const geometry = `(() => {
+      const rect = id => document.querySelector('[data-testid="'+id+'"]').getBoundingClientRect();
+      const address = rect('cue-address');
+      const arg = rect('arg-type-0');
+      const panel = document.querySelector('.cueinsp').getBoundingClientRect();
+      const contained = [...document.querySelectorAll('[data-testid=cue-args] input, [data-testid=cue-args] select, [data-testid=cue-args] button')]
+        .every(el => el.getBoundingClientRect().right <= panel.right && el.getBoundingClientRect().left >= panel.left);
+      return {adjacent:arg.left >= address.right && arg.top < address.bottom,
+        addressRatio:address.width/panel.width,contained};
+    })()`;
+    let layout = await js(geometry);
+    assert.ok(layout.adjacent && layout.addressRatio < 0.55 && layout.contained, JSON.stringify(layout));
+    await call('Emulation.setDeviceMetricsOverride', {width:900,height:560,deviceScaleFactor:1,mobile:false});
+    for (let i = 1; i <= 4; i++) {
+      await click(browser,'[data-testid=arg-add]');
+      await until(`!!document.querySelector("[data-testid=arg-value-${i}]")`);
+    }
+    layout = await js(geometry);
+    assert.ok(layout.adjacent && layout.contained, JSON.stringify(layout));
+    assert.deepEqual(await js('window.oscArgWrites'), Array(4).fill('env-block'));
+    await click(browser,'[data-testid=cue-args-toggle]');
+    await until('document.querySelector("[data-testid=cue-args-toggle]").getAttribute("aria-expanded") === "false"');
+    await click(browser,'[data-testid=cue-args-toggle]');
+    await until('document.querySelector("[data-testid=cue-args-toggle]").getAttribute("aria-expanded") === "true"');
+    assert.equal(await js('document.querySelector("[data-testid=arg-value-4]").value'), '1');
+  },1280,720,`(${convertMock})(false,"osc-args")`));
 
 test('F07 Inspector commits SMPTE using the core drop-frame vectors', () =>
   withBrowser(async ({js,until,call}) => {

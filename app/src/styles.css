@@ -11,6 +11,7 @@
   --line:#2d2e35;      /* hairline rules */
   --line2:#3a3b43;     /* emphasised rule */
   --fg:#c9d1d9;--dim:#8b949e;--dim2:#6b7280;
+  --scroll-track:#0a0d12;--scroll-thumb:#586881;--scroll-thumb-hover:#7587a1;
   --green:#46f0b0;--red:#f85149;--amber:#d29922;--blue:#58a6ff;--orange:#ff963a}
 *{box-sizing:border-box}
 html,body,#root{height:100%;margin:0}
@@ -72,15 +73,36 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .tlhud>span{white-space:nowrap}
 .tlhud button{font-size:10px;padding:2px 7px;border:1px solid var(--line);background:#1c2128;
               color:var(--fg);border-radius:3px;cursor:pointer}
-/* Scrollbars appear only when the lanes or the song actually overflow: an
-   always-present bar read as "there is more" even when the whole song fit. */
-.tl-scroll{flex:1 1 0;min-height:0;overflow:auto;position:relative;scrollbar-width:thin;
-  scrollbar-color:#3a4557 #0a0d12}
-.tl-scroll::-webkit-scrollbar{width:9px;height:9px}
-.tl-scroll::-webkit-scrollbar-thumb{background:#3a4557;border-radius:5px}
-.tl-scroll::-webkit-scrollbar-thumb:hover{background:#4b5a71}
-.tl-scroll::-webkit-scrollbar-track{background:#0a0d12}
-.tl-scroll::-webkit-scrollbar-corner{background:#0a0d12}
+/* The canvas pans by frame. Only the lanes scroll natively. */
+.tl-scroll{flex:1 1 0;min-height:0;overflow-x:hidden;overflow-y:auto;position:relative}
+/* WebKit uses the native theme in place of these styles when a standard
+   scrollbar width or color is set. */
+.tl-scroll::-webkit-scrollbar,.lc-body::-webkit-scrollbar{
+  width:13px;height:13px;background:var(--scroll-track)}
+.tl-scroll::-webkit-scrollbar-track,.lc-body::-webkit-scrollbar-track,
+.tl-scroll::-webkit-scrollbar-corner,.lc-body::-webkit-scrollbar-corner{
+  background:var(--scroll-track)}
+.tl-scroll::-webkit-scrollbar-thumb,.lc-body::-webkit-scrollbar-thumb{
+  background-color:var(--scroll-thumb);background-clip:padding-box;
+  border:2px solid transparent;border-radius:7px}
+.tl-scroll::-webkit-scrollbar-thumb:hover,.lc-body::-webkit-scrollbar-thumb:hover{
+  background-color:var(--scroll-thumb-hover)}
+@supports not selector(::-webkit-scrollbar){
+  .tl-scroll,.lc-body{scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) var(--scroll-track)}
+}
+.tl-scroll-x{-webkit-appearance:none;appearance:none;flex:none;height:14px;
+  margin:0;padding:0;border:0;border-top:1px solid var(--line);border-radius:0;
+  background:var(--scroll-track);cursor:default}
+.tl-scroll-x::-webkit-slider-runnable-track{height:9px}
+.tl-scroll-x::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;
+  width:var(--tl-thumb-width);height:9px;border:0;border-radius:5px;background:var(--scroll-thumb);cursor:grab}
+.tl-scroll-x::-moz-range-thumb{width:var(--tl-thumb-width);height:9px;border:0;
+  border-radius:5px;background:var(--scroll-thumb);cursor:grab}
+.tl-scroll-x:hover::-webkit-slider-thumb{background:var(--scroll-thumb-hover)}
+.tl-scroll-x:hover::-moz-range-thumb{background:var(--scroll-thumb-hover)}
+.tl-scroll-x:active::-webkit-slider-thumb{cursor:grabbing}
+.tl-scroll-x:active::-moz-range-thumb{cursor:grabbing}
+.tl-scroll-x:focus-visible{outline:1px solid var(--blue);outline-offset:-1px}
 .timeline canvas{display:block;flex:none}
 
 .inspector h3{margin:12px 0 5px;font-size:10px;letter-spacing:1px;color:var(--dim);font-weight:600}
@@ -607,31 +629,32 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   color:#c9d1d9;border-radius:4px;cursor:pointer;font-size:8px}
 
 /* ---- song list (design) ---- */
-.lc-lib{padding:0}
-.lc-drop{margin:6px 6px 0;border:1px dashed #3a3942;border-radius:7px;padding:9px 7px;
-  display:flex;align-items:center;gap:8px;background:#121119;cursor:pointer}
+.lc-lib{padding:0;min-height:0;flex:1;display:flex;flex-direction:column;container-type:inline-size}
+.lc-drop{margin:5px 5px 0;border:1px dashed #3a3942;border-radius:6px;padding:4px 6px;flex:none;
+  display:flex;align-items:center;gap:6px;background:#121119;cursor:pointer}
 .lc-drop:hover{border-color:#58a6ff}
-.lc-plus{width:28px;height:28px;border-radius:7px;background:#1e2436;color:#7fa6ff;
-  display:grid;place-items:center;font-size:16px;flex:none}
-.lc-drop b{display:block;font-size:9px;font-weight:700;line-height:1.3}
-.lc-drop small{display:block;font-size:7px;color:#6c6b70;margin-top:2px;letter-spacing:.3px}
+.lc-plus{width:19px;height:19px;border-radius:4px;background:#1e2436;color:#a5caff;
+  display:grid;place-items:center;font-size:14px;flex:none}
+.lc-drop b{display:block;font-size:10px;font-weight:650;line-height:1.3}
+.lc-drop small{display:block;font-size:8px;color:var(--dim);margin-top:2px}
 
-.lc-songs{list-style:none;margin:6px;padding:0;display:flex;flex-direction:column;gap:5px}
-.lc-song{display:flex;align-items:center;gap:6px;padding:5px 6px;background:#181920;
+.lc-music-body{padding:6px 5px 8px}
+.lc-songs{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.lc-song{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:5px;
+  padding:5px;background:#181920;
   border:1px solid #2a2930;border-radius:6px}
-.lc-idx{font-size:9px;font-weight:700;flex:none;color:#e9e8ef}
-.lc-sinfo{flex:1;min-width:0}
-.lc-sname{font-size:9px;font-weight:800;letter-spacing:.2px;
+.lc-sinfo{min-width:0}
+.lc-sname{font-size:10px;font-weight:650;color:var(--fg);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lc-smeta{display:flex;align-items:center;gap:4px;margin-top:2px}
-.lc-fmt{font-size:6px;font-weight:800;letter-spacing:.5px;border-radius:3px;padding:1px 4px}
+.lc-smeta{display:flex;align-items:center;gap:4px;margin-top:2px;flex-wrap:wrap;
+  color:var(--dim);font-size:8px;line-height:1.25}
+.lc-fmt{font-size:7px;font-weight:700;white-space:nowrap;border-radius:3px;padding:1px 3px}
 .lc-fmt.wav{background:#203535;color:#6fd8c4}
 .lc-fmt.mp3{background:#2c2746;color:#b9a6ff}
 .lc-fmt.flac,.lc-fmt.m4a,.lc-fmt.aiff{background:#332b1a;color:#d8b26a}
-.lc-len{font-size:7px;color:#6c6b70}
-.lc-place{font-size:7px;border:1px solid #3a3942;background:#1b1a21;color:#c9d1d9;
-  border-radius:3px;padding:2px 4px;cursor:pointer;flex:none}
-.lc-none{font-size:8px;color:#6c6b70;padding:6px 2px}
+.lc-len,.lc-sample-rate{white-space:nowrap;font-variant-numeric:tabular-nums}
+.lc-sample-rate::before{content:"· ";color:var(--dim)}
+.lc-none{font-size:9px;color:var(--dim);padding:6px 2px}
 
 /* ---------- inspector band (under the timeline) ---------- */
 /* A compact horizontal band, not a sidebar column: the cue definition and the
@@ -672,8 +695,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
   color:#c9c1c4;border-radius:4px;font-size:8.5px;font-weight:700;cursor:pointer;flex:none}
 .cueinsp-ghost:hover{border-color:#4a4953;background:#23232c}
 
-/* Four rows, each one line. Rows 1 and 2 never wrap: the operator asked for
-   name/start/length on one line and address/modes on the next. */
+/* Keep identity on one line. The OSC controls can wrap as arguments are added. */
 .cueinsp-rows{display:flex;flex-direction:column;gap:6px;margin-top:7px}
 .cueinsp-row{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
 .cueinsp-nowrap{flex-wrap:nowrap}
@@ -689,8 +711,12 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .cueinsp-grow-name input{width:100%}
 .cueinsp-grow-time{flex:1 1 0;min-width:88px}
 .cueinsp-grow-time input{width:100%}
-.cueinsp-grow-osc{flex:1 1 auto;min-width:0}
-.cueinsp-grow-osc input{width:100%}
+.cueinsp-osc-row{align-items:flex-start}
+.cueinsp-grow-osc{flex:1 1 210px;min-width:min(100%,180px);max-width:min(48%,420px)}
+.cueinsp-grow-osc input{flex:1 1 0;width:100%}
+.cueinsp-osc-params{display:flex;align-items:flex-start;gap:4px;min-width:0;flex:0 1 auto}
+.cueinsp-osc-params.open{flex:1 1 170px}
+.cueinsp-osc-row .cueinsp-seg{margin-left:auto}
 
 .cueinsp input[type=text],
 .cueinsp input:not([type]),
@@ -703,8 +729,8 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .cueinsp input:disabled{opacity:.35;cursor:default}
 /* The suggestion must read as a suggestion: much dimmer than a typed address. */
 .cueinsp input::placeholder{color:#494e59;opacity:1;font-weight:500}
-.cueinsp-save{flex:none;width:58px;font:700 8.5px ui-monospace;color:#6b7280;
-  letter-spacing:.2px;white-space:nowrap;transition:color .15s}
+.cueinsp-save{flex:none;width:10px;font:700 9px ui-monospace;text-align:center;color:#6b7280}
+.cueinsp-save-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .cueinsp-save.saving{color:#d29922}
 .cueinsp-save.saved{color:#46f0b0}
 .cueinsp-derived{gap:6px}
@@ -748,8 +774,7 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .cueinsp-hex{width:72px;height:24px;flex:none;background:#0b0a0f;border:1px solid #2a2930;
   border-radius:4px;padding:0 6px;color:#e6e6e6;font:600 9.5px ui-monospace}
 .cueinsp-actions{display:flex;align-items:center;gap:4px;margin-left:auto;flex:none}
-/* The two per-appearance toggles are icon-only so row 3 stays one line: the
-   palette must not be pushed onto a second row. */
+/* Compact toggles keep space for fields and the palette. */
 .cueinsp-ico{height:24px;min-width:24px;padding:0 4px;border:1px solid #2d2e35;background:#1b1a21;
   color:#c2bfcb;border-radius:4px;cursor:pointer;display:inline-flex;align-items:center;
   justify-content:center;gap:2px;font:700 11px -apple-system,sans-serif;flex:none;line-height:1}
@@ -821,12 +846,14 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .cueinsp-trash svg{width:11px;height:11px;stroke:#b9b6c3;fill:none;stroke-width:1.7;
   stroke-linecap:round;stroke-linejoin:round}
 
-.cueinsp-args{background:#0e0d13;border:1px solid #232229;border-radius:5px;padding:5px 6px}
+.cueinsp-args-row{min-width:0;display:flex;align-items:center;flex-wrap:wrap;gap:4px}
+.cueinsp-args-row[hidden]{display:none}
 .cueinsp-arg{display:inline-flex;align-items:center;gap:3px}
-.cueinsp-arg select{height:20px;width:62px;background:#0b0a0f;border:1px solid #2a2930;
+.cueinsp-arg select{height:24px;width:54px;background:#0b0a0f;border:1px solid #2a2930;
   color:#c9c6d2;border-radius:3px;font-size:8.5px;padding:0 2px}
-.cueinsp-arg input{width:62px;height:20px;font-size:9.5px}
-.cueinsp-arg button{width:18px;height:20px;padding:0;border:1px solid #2d2e35;background:#1c2128;
+.cueinsp-arg input:not([type=checkbox]){width:56px;height:24px;font-size:9.5px}
+.cueinsp-arg input[type=checkbox]{width:13px;height:13px;margin:0}
+.cueinsp-arg button{width:18px;height:24px;padding:0;border:1px solid #2d2e35;background:#1c2128;
   color:#c9c6d2;border-radius:3px;cursor:pointer;font-size:10px}
 
 .cueinsp-hint{margin-top:2px;padding-top:5px;border-top:1px solid #232229;
@@ -865,22 +892,48 @@ body{background:var(--bg);color:var(--fg);font:12px -apple-system,BlinkMacSystem
 .lc-srrow{display:flex;gap:5px;align-items:center;padding:3px 4px;cursor:pointer;border-radius:3px;
   font-size:9px}
 .lc-srrow:hover{background:#1b2740}
-.lc-preview{display:flex;align-items:center;gap:3px;padding:4px 5px;border-bottom:1px solid var(--line)}
-.lc-preview button{height:20px;min-width:22px;border:1px solid var(--line2);background:#1b1a21;
-  color:var(--fg);border-radius:4px;font-size:10px;cursor:pointer}
-.lc-preview button:disabled{opacity:.35;cursor:default}
-.lc-preview select{height:20px;background:#0b0a0f;border:1px solid #2a2930;color:var(--fg);
-  border-radius:4px;font-size:9px;padding:0 3px}
-.lc-hint{font-size:7px;color:var(--dim2);margin-left:3px;overflow:hidden;text-overflow:ellipsis;
-  white-space:nowrap}
-.lc-song.on{border-color:#4aa3e0;background:#141d2b}
-.lc-mhead{display:flex;align-items:center;gap:3px;padding:4px 5px;border-bottom:1px solid var(--line)}
-.lc-mhead .spacer{flex:1}
-.lc-mhead button{height:19px;border:1px solid var(--line2);background:#1b1a21;color:var(--fg);
-  border-radius:4px;font-size:8px;cursor:pointer;padding:0 5px}
-.lc-mtitle{font-size:7.5px;letter-spacing:1.4px;color:var(--dim2);font-weight:800}
-.lc-song .lc-ico{background:transparent;border:0;color:var(--dim);cursor:pointer;font-size:10px}
-.lc-song .lc-ico:disabled{opacity:.3}
+.lc-preview-output{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:5px;
+  flex:none;margin:5px 5px 0;color:var(--dim);font-size:9px}
+.lc-preview-output select,.lc-preview select{min-width:0;height:22px;color:var(--fg);font-size:9px;
+  border:1px solid var(--line2);border-radius:4px;padding:1px 15px 1px 4px;appearance:none;
+  background:#1b1f28 linear-gradient(45deg,transparent 50%,var(--dim) 50%) right 8px center/4px 4px no-repeat}
+.lc-preview-output select{width:100%;text-overflow:ellipsis}
+.lc-preview{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px;
+  margin:5px 5px 0;padding:4px 5px;border:1px solid var(--line);border-radius:6px;
+  background:#171b23;flex:none}
+.lc-preview.on,.lc-song.on{border-color:#4cac88;background:#112e29}
+.lc-song.on{box-shadow:inset 2px 0 #72e9bc}
+.lc-preview-info{min-width:0;display:grid;gap:1px}
+.lc-preview-state{color:var(--dim);font-size:8.5px;line-height:1.2}
+.lc-preview.on .lc-preview-state,.lc-playing,.lc-song.on .lc-media-play{color:#72e9bc;font-weight:700}
+.lc-preview-name{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:9px}
+.lc-media-message{margin:5px 5px 0;padding:4px 6px;flex:none;line-height:1.35;
+  border:1px solid var(--line);border-radius:5px;color:var(--dim);font-size:9px;overflow-wrap:anywhere}
+.lc-media-message strong{display:block;color:inherit}
+.lc-media-message.error{background:#291c20;color:#ffacaa;border-color:#784345}
+.lc-missing{color:#f1c27a;font-weight:700;white-space:nowrap}
+.lc-media-actions{display:flex;align-items:center;gap:3px}
+.lc-lib .lc-media-icon,.lc-lib .lc-place,.lc-lib .lc-relink{height:21px;
+  border:1px solid var(--line2);border-radius:4px;color:var(--fg);
+  background:#1b1f28;cursor:pointer;white-space:nowrap;padding:0 4px;font-size:8px}
+.lc-lib .lc-media-icon{width:21px;padding:0;display:grid;place-items:center;color:#8ecbfa}
+.lc-lib .lc-media-remove{color:var(--dim)}
+.lc-lib .lc-media-remove svg{width:12px;height:12px}
+.lc-lib .lc-relink{color:#f1c27a}
+.lc-lib button:hover:not(:disabled){border-color:var(--blue)}
+.lc-lib .lc-media-remove:hover:not(:disabled){border-color:#a65a5d;color:#ffacaa}
+.lc-lib button:disabled,.lc-lib select:disabled{opacity:.45;cursor:default}
+.media-remove-dialog{width:min(400px,calc(100% - 32px))}
+.media-remove-dialog h3{margin:0 0 10px;font-size:15px;line-height:1.35}
+.media-remove-dialog p{margin:0 0 8px;overflow-wrap:anywhere}
+.media-remove-dialog .actions{margin-top:14px;flex-wrap:wrap}
+.media-remove-dialog button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.media-remove-dialog .lc-media-message{margin:0 0 10px;color:#ffacaa}
+@container (max-width:185px){
+  .lc-preview-output{grid-template-columns:1fr;gap:2px}
+  .lc-sample-rate{display:none}
+  .lc-drop small{display:none}
+}
 
 /* ---------- reusable cue lists ---------- */
 .culist{position:absolute;left:8px;top:130px;width:260px;z-index:40;

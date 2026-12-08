@@ -129,6 +129,7 @@ pub struct Inner {
     pub audio_bridge: Option<showcore::audio::bridge::AudioBridge>,
     buffered_audio_enabled: bool,
     audio_worker: Option<buffered_audio::Worker>,
+    preview_media_id: Option<String>,
     /// Output device the operator picked, by name. `None` means the system
     /// default. Kept on the shell rather than in the document: which soundcard
     /// this machine has is not a property of the show.
@@ -365,6 +366,7 @@ impl Inner {
     }
 
     fn publish_transport_start(&mut self) {
+        self.stop_library_preview();
         self.engine.clear_own_sends();
         self.sync_timeline_audio();
         self.set_audible_now();
@@ -475,6 +477,7 @@ impl Inner {
     }
 
     fn clear_audio_context(&mut self) {
+        self.preview_media_id = None;
         if let Some(worker) = &self.audio_worker {
             worker.clear();
             self.publish_audio_position();
@@ -484,6 +487,15 @@ impl Inner {
             mixer.set_audible_song(None);
         }
         self.audible_published = None;
+    }
+
+    fn stop_library_preview(&mut self) {
+        if self.preview_media_id.take().is_none() { return; }
+        if let Some(worker) = &self.audio_worker {
+            worker.preview(buffered_audio::Preview::Stop);
+        } else {
+            self.mixer_handle.inner_mut().clear_preview();
+        }
     }
 }
 
@@ -2830,6 +2842,9 @@ fn paste_into_active_song(
     let folder = project.folders.iter().find(|folder| folder.id == song).ok_or("Không tìm thấy bài đích.")?;
     let mut placed = clipboard.clone();
     for clip in &mut placed.clips {
+        if clip.media_id.as_ref().is_some_and(|id| !project.media.iter().any(|media| &media.id == id)) {
+            return Err("File đã được gỡ khỏi thư viện nhạc.".into());
+        }
         let requested = track.unwrap_or(&clip.track);
         let lane = folder.tracks.iter().find(|lane| lane.id.eq_ignore_ascii_case(requested))
             .ok_or_else(|| format!("Làn {} không có trong bài đích.", requested.to_uppercase()))?;
@@ -3098,6 +3113,10 @@ fn undo(st: State<AppState>) -> bool {
     let mut g = st.lock();
     let cur = g.project.clone();
     if let Some(prev) = g.history.undo(&cur) {
+        if prev.media != cur.media {
+            g.media_revision = g.media_revision.wrapping_add(1);
+            g.stop_library_preview();
+        }
         g.project = prev;
         g.sync_project_rate();
         let s = g.project.clone();
@@ -3113,6 +3132,10 @@ fn redo(st: State<AppState>) -> bool {
     let mut g = st.lock();
     let cur = g.project.clone();
     if let Some(next) = g.history.redo(&cur) {
+        if next.media != cur.media {
+            g.media_revision = g.media_revision.wrapping_add(1);
+            g.stop_library_preview();
+        }
         g.project = next;
         g.sync_project_rate();
         let s = g.project.clone();
@@ -3444,6 +3467,35 @@ fn library(st: State<AppState>) -> Vec<MediaDto> {
     }).collect()
 }
 
+#[tauri::command]
+fn remove_media(st: State<AppState>, media_id: String, media_revision: u64) -> Result<(), String> {
+    let _lifecycle = st.audio_lifecycle.lock().map_err(|error| error.to_string())?;
+    let mut g = st.lock();
+    if media_revision != g.media_revision {
+        return Err("Thư viện đã thay đổi. Hãy chọn lại bài cần gỡ.".into());
+    }
+    remove_library_media(&mut g, &media_id)
+}
+
+fn remove_library_media(g: &mut Inner, media_id: &str) -> Result<(), String> {
+    let index = g.project.media.iter().position(|media| media.id == media_id)
+        .ok_or("Không tìm thấy bài trong thư viện nhạc.")?;
+    if g.project.clips.values().any(|clip| clip.media_id.as_deref() == Some(media_id)) {
+        return Err("Bài còn được dùng trên timeline. Gỡ clip khỏi timeline trước khi xoá bài.".into());
+    }
+    if g.preview_media_id.as_deref() == Some(media_id) {
+        g.stop_library_preview();
+    }
+    // This edit only drops the manifest entry. Both audio files stay on disk
+    // so undo can restore the reference and its cached waveform.
+    edit(g, |project| {
+        project.media.remove(index);
+        Ok(())
+    })?;
+    g.media_revision = g.media_revision.wrapping_add(1);
+    Ok(())
+}
+
 /// Point an existing media reference at a replacement file.
 ///
 /// The reference keeps its **id**, so every audio appearance keeps pointing at
@@ -3667,9 +3719,11 @@ fn start_audio_locked(st: &State<AppState>) -> Result<(), String> {
         let mut g = st.lock();
         if g.engine.has_audio() { return Ok(()); }
         if let Some(bridge) = g.audio_bridge.take() { bridge.set_running(false); }
+        g.preview_media_id = None;
         (g.audio_device.clone(), g.mixer_handle.clone(), g.buffered_audio_enabled, g.audio_worker.take())
     };
     if let Some(worker) = old_worker { worker.join(); }
+    mixer.inner_mut().clear_preview();
 
     let mut backend = open_backend(wanted.as_deref())?;
     let bridge = AudioBridge::new();
@@ -3769,6 +3823,7 @@ fn audio_set_device(st: State<AppState>, device: Option<String>) -> Result<(), S
     {
         let mut g = st.lock();
         if g.audio_device == wanted && g.engine.has_audio() { return Ok(()); }
+        g.stop_library_preview();
         g.audio_device = wanted;
         if !g.engine.has_audio() { return Ok(()); }
         // Close the old stream, then reopen on the new device.
@@ -3925,48 +3980,48 @@ fn remote_actions(st: State<AppState>) -> Vec<serde_json::Value> {
 ///  * nothing in the document changes (no clip, no cue, no playhead).
 #[tauri::command]
 fn preview_play(st: State<AppState>, media_id: String, speed: Option<f32>) -> Result<(), String> {
+    let _lifecycle = st.audio_lifecycle.lock().map_err(|error| error.to_string())?;
     let mut g = st.lock();
     if !showcore::audio::mixer::preview_allowed(g.engine.clock().state()) {
         return Err("không nghe thử khi show đang PLAY".into());
     }
+    let revision = g.media_revision;
     let media = g.project.media.iter().find(|m| m.id == media_id).cloned()
         .ok_or_else(|| format!("no media {media_id}"))?;
     let pkg = g.package.clone().ok_or("no package")?;
-    if g.buffered_audio_enabled {
-        if !g.engine.has_audio() {
-            drop(g);
-            start_audio(&st)?;
-            g = st.lock();
-        }
-        if !showcore::audio::mixer::preview_allowed(g.engine.clock().state()) {
-            return Err("không nghe thử khi show đang PLAY".into());
-        }
-        let worker = g.audio_worker.as_ref().ok_or("audio render worker unavailable")?;
-        let (reply, result) = std::sync::mpsc::channel();
-        worker.preview(buffered_audio::Preview::Start(pkg, media, speed.unwrap_or(1.0), reply));
-        drop(g);
-        return result.recv().map_err(|_| "yêu cầu nghe thử đã thay đổi")?;
-    }
-
-    let real = showcore::media::resolve(&pkg, &media).ok_or("media file missing")?;
-    let src = showcore::audio::decode::FileSource::open(&real).map_err(|e| e.to_string())?;
     if !g.engine.has_audio() {
         drop(g);
-        audio_start(st.clone(), None)?;
+        start_audio_locked(&st)?;
         g = st.lock();
     }
-    g.mixer_handle.inner_mut().set_preview(Box::new(src), speed.unwrap_or(1.0))?;
+    if g.media_revision != revision || !showcore::audio::mixer::preview_allowed(g.engine.clock().state()) {
+        return Err("Bài hoặc trạng thái phát đã đổi. Hãy thử lại.".into());
+    }
+    let speed = speed.unwrap_or(1.0);
+    if let Some(worker) = &g.audio_worker {
+        let (reply, result) = std::sync::mpsc::channel();
+        worker.preview(buffered_audio::Preview::Start(pkg, media, speed, reply));
+        drop(g);
+        result.recv().map_err(|_| "yêu cầu nghe thử đã thay đổi")??;
+        g = st.lock();
+        if g.media_revision != revision || !showcore::audio::mixer::preview_allowed(g.engine.clock().state()) {
+            if let Some(worker) = &g.audio_worker { worker.preview(buffered_audio::Preview::Stop); }
+            g.preview_media_id = None;
+            return Err("Bài hoặc trạng thái phát đã đổi. Hãy thử lại.".into());
+        }
+    } else {
+        let real = showcore::media::resolve(&pkg, &media).ok_or("Không tìm thấy file nhạc.")?;
+        let src = showcore::audio::decode::FileSource::open(&real).map_err(|e| e.to_string())?;
+        g.mixer_handle.inner_mut().set_preview(Box::new(src), speed)?;
+    }
+    g.preview_media_id = Some(media_id);
     Ok(())
 }
 
 #[tauri::command]
 fn preview_stop(st: State<AppState>) {
-    let g = st.lock();
-    if let Some(worker) = &g.audio_worker {
-        worker.preview(buffered_audio::Preview::Stop);
-    } else {
-        g.mixer_handle.inner_mut().clear_preview();
-    }
+    let Ok(_lifecycle) = st.audio_lifecycle.lock() else { return };
+    st.lock().stop_library_preview();
 }
 
 #[tauri::command]
@@ -3987,6 +4042,7 @@ fn audio_stop(st: State<AppState>) {
     let Ok(_lifecycle) = st.audio_lifecycle.lock() else { return };
     let worker = {
         let mut g = st.lock();
+        g.stop_library_preview();
         if let Some(b) = g.audio_bridge.take() { b.set_running(false); }
         g.engine.detach_audio();
         g.audio_worker.take()
@@ -4006,6 +4062,12 @@ fn audio_level(st: State<AppState>) -> serde_json::Value {
     let (voices, active, preview_voices) = g.mixer_handle.counts_now();
     let resyncs = g.mixer_handle.resyncs_now();
     let misses = g.mixer_handle.try_lock_misses();
+    let health = g.engine.audio_health_error();
+    let preview_id = if preview_voices > 0 && g.engine.has_audio() && health.is_none() {
+        g.preview_media_id.as_deref()
+    } else {
+        None
+    };
     serde_json::json!({
         "peak": peak,
         "blocks": blocks,
@@ -4018,6 +4080,7 @@ fn audio_level(st: State<AppState>) -> serde_json::Value {
         // observable that proves a moved clip stopped sounding.
         "active": active,
         "preview_voices": preview_voices,
+        "preview_media_id": preview_id,
         "resyncs": resyncs,
         // Blocks the audio callback had to replace with silence because the mixer
         // was locked. This is the number that must stay at 0 during an edit.
@@ -4029,7 +4092,7 @@ fn audio_level(st: State<AppState>) -> serde_json::Value {
         "pipeline": if g.buffered_audio_enabled { "buffered" } else { "legacy" },
         "buffer_underruns": g.audio_bridge.as_ref().map_or(0, AudioBridge::buffered_underruns),
         "buffer_missing_frames": g.audio_bridge.as_ref().map_or(0, AudioBridge::buffered_missing_frames),
-        "health_error": g.engine.audio_health_error(),
+        "health_error": health,
         "device": g.engine.audio_backend_info().map(|i| i.name).unwrap_or_default(),
     })
 }
@@ -4649,7 +4712,7 @@ fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool
 
 
 fn initial_inner(project: Project, engine: PlaybackEngine) -> Inner {
-    Inner { engine, project, package: None, saved_hash: None, session: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, end_music: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, live_styles: Default::default(), mode_learn: None, mode_learn_status: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default(), opacity_takes: Default::default(), effect_buttons: Default::default() }
+    Inner { engine, project, package: None, saved_hash: None, session: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, end_music: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, preview_media_id: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, live_styles: Default::default(), mode_learn: None, mode_learn_status: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default(), opacity_takes: Default::default(), effect_buttons: Default::default() }
 }
 
 pub fn run() {
@@ -4708,7 +4771,7 @@ pub fn run() {
             save_project, cancel_save_as, load_project, delete_project_file, save_and_quit,
             set_master_db, get_master_db, trim_any, cut_after, set_audio_field, diagnostics,
             transport, cues, main_set_pinned, mini_toggle, mini_set_pinned, monitor_toggle, monitor_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
-            library, import_media, waveform, place_audio,
+            library, import_media, remove_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip, audio_devices, audio_set_device,
             audio_follow::audio_follow_inputs, audio_follow::audio_follow_start,
             audio_follow::audio_follow_stop, audio_follow::audio_follow_status,
@@ -5479,6 +5542,38 @@ mod project_replacement_tests {
         g.package = Some(package);
         let data = waveform_data(&Mutex::new(g), &id, 128).unwrap().unwrap();
         assert!(!data.is_empty(), "the package still contains its waveform cache");
+    }
+
+    #[test]
+    fn removing_library_media_keeps_source_and_package_files_and_protects_timeline() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("Track.wav");
+        let package = temp.path().join("music.showproj");
+        let bytes = b"unchanged audio bytes";
+        std::fs::write(&original, bytes).unwrap();
+        let imported = showcore::media::import_file(&package, &original, |_| {
+            Ok((PeakPyramid::build(&[0.2, -0.2], 48_000, 16), 48_000, 1, 2.0))
+        }).unwrap();
+        let id = imported.media.id.clone();
+        let copy = package.join(&imported.media.relative_path);
+        let mut project = Project::new("Music");
+        project.media.push(imported.media);
+        let clip = project.place_audio(&id, "a1", 0, 30.0).unwrap();
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        g.package = Some(package.clone());
+        assert!(remove_library_media(&mut g, &id).unwrap_err().contains("timeline"));
+        assert_eq!(g.project.media.len(), 1);
+        assert!(g.project.clips.contains_key(&clip));
+        assert!(!g.dirty);
+
+        g.project.clips.remove(&clip);
+        remove_library_media(&mut g, &id).unwrap();
+        assert!(g.dirty && g.project.media.is_empty());
+        assert!(g.history.undo(&g.project).unwrap().media.iter().any(|item| item.id == id));
+        showcore::save_package(&package, &g.project).unwrap();
+        assert!(showcore::load_package(&package).unwrap().project.media.is_empty());
+        assert_eq!(std::fs::read(original).unwrap(), bytes);
+        assert_eq!(std::fs::read(copy).unwrap(), bytes);
     }
 
     #[test]

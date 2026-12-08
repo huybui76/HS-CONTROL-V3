@@ -109,6 +109,7 @@ export interface AudioDiag {
   /** Timeline voices whose window covers the show position right now. */
   active?: number;
   preview_voices?: number;
+  preview_media_id?: string | null;
 }
 
 export interface OscStatus {
@@ -581,6 +582,8 @@ export const api = {
   importMedia: (path: string) => call<MediaItem>('import_media', { path }),
   relinkMedia: (mediaId: string, path: string) =>
     call<MediaItem>('relink_media', { mediaId, path }),
+  removeMedia: (mediaId: string, mediaRevision: number) =>
+    call<void>('remove_media', { mediaId, mediaRevision }),
   waveform: (mediaId: string, px: number) =>
     call<[number, number][] | null>('waveform', { mediaId, px }),
   placeAudio: (mediaId: string, track: string, startFrame: number) =>

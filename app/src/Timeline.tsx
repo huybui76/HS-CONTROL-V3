@@ -7,6 +7,7 @@ import { modalIsOpen } from './Modal';
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from 'react';
+import type { CSSProperties } from 'react';
 import type { Cue, CueInstance, AudioClipDto, LaneInfo, EnvPointDto } from './api';
 import { followScroll } from './miniTimecode';
 import { TRACKS, ITEM_DRAG_SENSITIVITY, isCueLane, laneIndexOf, peakBinForClip, rulerLabel, rulerStepFrames } from './uiFormat';
@@ -162,6 +163,7 @@ export default function Timeline({
   const overTimer = useRef<number | null>(null);
   /** The native scroll container. It is the only vertical scroll authority. */
   const scRef = useRef<HTMLDivElement | null>(null);
+  const scrollBar = useRef<HTMLInputElement>(null);
   const [cursor, setCursor] = useState<'default' | 'grab' | 'ew-resize' | 'text' | 'grabbing' | 'not-allowed' | 'crosshair'>('default');
   /** Middle-button pan, in client space, with the viewport it started from. */
   const pan = useRef<{ x: number; y: number; frames: number; sy: number } | null>(null);
@@ -303,6 +305,18 @@ export default function Timeline({
   const ordered = useMemo(
     () => [...instances].sort(compareCuePaintOrder),
     [instances]);
+
+  const songEnd = useMemo(() => {
+    let end = 0;
+    for (const item of instances) end = Math.max(end, item.start_frame + item.duration_frames);
+    for (const clip of clips) end = Math.max(end, clip.start_frame + clip.duration_frames);
+    return end;
+  }, [instances, clips]);
+  const timeWidth = Math.max(0, size.w - HEADER_W);
+  const visibleFrames = timeWidth / pxPerFrame;
+  const maxScroll = Math.max(0, Math.ceil(Math.max(songEnd, frame + 1) - visibleFrames));
+  const thumbWidth = Math.min(timeWidth - 12, Math.max(28,
+    timeWidth * visibleFrames / (visibleFrames + maxScroll)));
 
   const cueGeoms = useMemo(() => ordered.map(inst => ({
     id: inst.id, trigger_frame: inst.start_frame, duration_frames: inst.duration_frames, track: inst.track,
@@ -780,11 +794,11 @@ export default function Timeline({
 
   useLayoutEffect(() => {
     if (!followPlayhead || pan.current || phDrag.current || drag.current || trim.current
-      || groupDrag.current || marquee.current || envelopeDragCleanup.current) return;
-    const windowFrames = (size.w - HEADER_W) / pxPerFrame;
+      || groupDrag.current || marquee.current || envelopeDragCleanup.current
+      || scrollBar.current?.matches(':active')) return;
     // The main timeline can pan past the last cue, including during a live take.
-    setScrollFrames((scroll) => followScroll(scroll, frame, windowFrames, Infinity));
-  }, [followPlayhead, frame, size.w, pxPerFrame]);
+    setScrollFrames((scroll) => followScroll(scroll, frame, visibleFrames, Infinity));
+  }, [followPlayhead, frame, visibleFrames]);
 
   // The canvas backing store must match its CSS height BEFORE the browser paints.
   // As a passive effect the browser painted one frame that stretched the previous
@@ -1539,6 +1553,24 @@ export default function Timeline({
              style={{ left: band.x, top: band.y, width: band.w, height: band.h }} />
       )}
       </div>
+
+      {maxScroll > 0 && timeWidth > 12 && (
+        <input
+          ref={scrollBar}
+          className="tl-scroll-x"
+          type="range"
+          min={0}
+          max={maxScroll}
+          value={Math.min(maxScroll, Math.round(scrollFrames))}
+          aria-label="Cuộn ngang timeline"
+          data-testid="timeline-scroll-x"
+          style={{ marginInlineStart: HEADER_W, width: timeWidth, '--tl-thumb-width': `${thumbWidth}px` } as CSSProperties}
+          onChange={(e) => {
+            setMenu(null);
+            setScrollFrames(e.currentTarget.valueAsNumber);
+          }}
+        />
+      )}
 
       {menu && (
         <div ref={menuRef} className="ctxmenu" data-testid="timeline-menu">

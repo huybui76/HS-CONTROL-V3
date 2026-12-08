@@ -139,7 +139,7 @@ export default function Inspector({
   const [hex, setHex] = useState('#46f0b0');
   const [outPop, setOutPop] = useState(false);
   const [warnPop, setWarnPop] = useState(false);
-  const [argsOpen, setArgsOpen] = useState(false);
+  const [argsOpen, setArgsOpen] = useState(true);
   const [collapsed, setCollapsed] = useState(false);
   /** Address auto-save feedback: typing is enough, no Enter and no blur needed. */
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
@@ -468,14 +468,14 @@ export default function Inspector({
             </div>
           </div>
 
-          {/* Row 2 — address and behaviour */}
-          <div className="cueinsp-row cueinsp-nowrap">
+          {/* Row 2 — OSC address, arguments and behaviour */}
+          <div className="cueinsp-row cueinsp-osc-row">
             <div className="cueinsp-field cueinsp-grow-osc">
               <span className="cueinsp-lbl">
                 Địa chỉ OSC
-                <i className="cueinsp-q" title="Nhập đường dẫn OSC ở đây. Kiểu và giá trị (ví dụ Int 2) nằm trong nút ⚙.">?</i>
+                <i className="cueinsp-q" title="Nhập đường dẫn OSC. Các ô bên cạnh chỉnh kiểu và giá trị gửi đi.">?</i>
               </span>
-              <input data-testid="cue-address" value={addr} spellCheck={false}
+              <input data-testid="cue-address" aria-label="Địa chỉ OSC" value={addr} title={addr || undefined} spellCheck={false}
                      placeholder="/composition/layers/1/clips/1/connect"
                      onChange={(e) => setAddr(e.target.value)}
                      onBlur={() => {
@@ -487,9 +487,55 @@ export default function Inspector({
                        }
                      }}
                      onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
-              <span className={`cueinsp-save ${saveState}`} data-testid="cue-address-save">
-                {saveState === 'saving' ? 'đang lưu…' : saveState === 'saved' ? '✓ đã lưu' : ''}
+              <span className={`cueinsp-save ${saveState}`} data-testid="cue-address-save" role="status">
+                <span aria-hidden="true" title={saveState === 'saving' ? 'Đang lưu' : saveState === 'saved' ? 'Đã lưu' : undefined}>
+                  {saveState === 'saving' ? '…' : saveState === 'saved' ? '✓' : ''}
+                </span>
+                <span className="cueinsp-save-label">
+                  {saveState === 'saving' ? 'Đang lưu' : saveState === 'saved' ? 'Đã lưu' : ''}
+                </span>
               </span>
+            </div>
+            <div className={`cueinsp-osc-params${argsOpen ? ' open' : ''}`}>
+              <button type="button" className={`cueinsp-ico ${argsOpen ? 'on' : ''}`}
+                      data-testid="cue-args-toggle" aria-label="Tham số OSC"
+                      aria-expanded={argsOpen} aria-controls="cue-osc-args"
+                      title={`${args.length} tham số OSC · ${hasInstance ? 'Khối trên timeline' : 'Cue gốc'}`}
+                      onClick={() => setArgsOpen((v) => !v)}>
+                ⚙<sup>{args.length}</sup>
+              </button>
+              <div className="cueinsp-args-row" id="cue-osc-args" data-testid="cue-args" hidden={!argsOpen}>
+                {args.map((a, i) => (
+                  <span className="cueinsp-arg" key={i}>
+                    <select value={a.type} data-testid={`arg-type-${i}`}
+                            onChange={(e) => {
+                              const t = e.target.value as OscArgValue['type'];
+                              const v = t === 'int' ? 1 : t === 'float' ? 0.0 : t === 'string' ? '' : true;
+                              void setArgs(args.map((x, k) => (k === i ? ({ type: t, value: v } as OscArgValue) : x)));
+                            }}>
+                      <option value="int">int</option>
+                      <option value="float">float</option>
+                      <option value="string">string</option>
+                      <option value="bool">bool</option>
+                    </select>
+                    {a.type === 'bool' ? (
+                      <input type="checkbox" data-testid={`arg-value-${i}`} checked={a.value}
+                             onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: e.target.checked } as OscArgValue : x)))} />
+                    ) : a.type === 'string' ? (
+                      <input data-testid={`arg-value-${i}`} value={String(a.value)}
+                             onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: e.target.value } as OscArgValue : x)))} />
+                    ) : (
+                      <input type="number" step={a.type === 'float' ? 0.01 : 1}
+                             data-testid={`arg-value-${i}`} value={Number(a.value)}
+                             onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: Number(e.target.value) } as OscArgValue : x)))} />
+                    )}
+                    <button onClick={() => void setArgs(args.filter((_, k) => k !== i))}
+                            data-testid={`arg-del-${i}`} title="xoá">×</button>
+                  </span>
+                ))}
+                <button className="cueinsp-qbtn" data-testid="arg-add"
+                        onClick={() => void setArgs([...args, { type: 'int', value: 1 }])}>+ tham số</button>
+              </div>
             </div>
             <div className="cueinsp-seg" data-testid="cue-mode">
               {(['trigger', 'hold', 'float'] as const).map((m) => (
@@ -681,48 +727,8 @@ export default function Inspector({
                       onClick={() => void write(() => api.setInstanceField(instance!.id, 'hidden', !hidden))}>
                 {hidden ? '◨' : '⊘'}
               </button>
-              <button className={`cueinsp-ico ${argsOpen ? 'on' : ''}`} data-testid="cue-args-toggle"
-                      title={`${args.length} tham số OSC · ${hasInstance ? 'Khối trên timeline' : 'Cue gốc'}`}
-                      onClick={() => setArgsOpen((v) => !v)}>
-                ⚙<sup>{args.length}</sup>
-              </button>
             </div>
           </div>
-
-          {argsOpen && (
-            <div className="cueinsp-row cueinsp-args-row" data-testid="cue-args">
-              {args.map((a, i) => (
-                <span className="cueinsp-arg" key={i}>
-                  <select value={a.type} data-testid={`arg-type-${i}`}
-                          onChange={(e) => {
-                            const t = e.target.value as OscArgValue['type'];
-                            const v = t === 'int' ? 1 : t === 'float' ? 0.0 : t === 'string' ? '' : true;
-                            void setArgs(args.map((x, k) => (k === i ? ({ type: t, value: v } as OscArgValue) : x)));
-                          }}>
-                    <option value="int">int</option>
-                    <option value="float">float</option>
-                    <option value="string">string</option>
-                    <option value="bool">bool</option>
-                  </select>
-                  {a.type === 'bool' ? (
-                    <input type="checkbox" data-testid={`arg-value-${i}`} checked={a.value}
-                           onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: e.target.checked } as OscArgValue : x)))} />
-                  ) : a.type === 'string' ? (
-                    <input data-testid={`arg-value-${i}`} value={String(a.value)}
-                           onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: e.target.value } as OscArgValue : x)))} />
-                  ) : (
-                    <input type="number" step={a.type === 'float' ? 0.01 : 1}
-                           data-testid={`arg-value-${i}`} value={Number(a.value)}
-                           onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: Number(e.target.value) } as OscArgValue : x)))} />
-                  )}
-                  <button onClick={() => void setArgs(args.filter((_, k) => k !== i))}
-                          data-testid={`arg-del-${i}`} title="xoá">×</button>
-                </span>
-              ))}
-              <button className="cueinsp-qbtn" data-testid="arg-add"
-                      onClick={() => void setArgs([...args, { type: 'int', value: 1 }])}>+ tham số</button>
-            </div>
-          )}
 
           {/* Row 4 — receiving switches, outputs, warnings, send */}
           <div className="cueinsp-row">

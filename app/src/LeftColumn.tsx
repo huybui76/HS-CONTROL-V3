@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { Cue, FolderInfo, Snapshot } from './api';
 import { formatSmpte, parseSmpte } from './timecode';
-import MediaLibrary from './MediaLibrary';
+import MediaLibrary, { type MusicOutput } from './MediaLibrary';
 import { SONG_COLORS } from './uiFormat';
 import { beginDrag, beginGesture, endedGesture, endGesture, finishDrag } from './dragPayload';
 
@@ -100,6 +100,7 @@ interface Props {
   onDelete: () => void;
   onPlaceAudio: (mediaId: string, atFrame: number) => void;
   audioFrame: number;
+  audioOutput: MusicOutput;
   /** Choose the song being edited. Never starts or stops playback. */
   onSelectSong: (id: string) => void;
   onSetSongColor: (id: string, color: string) => void;
@@ -123,7 +124,7 @@ interface Props {
 
 export default function LeftColumn({
   snap, fps, view, onView, selected, onSelect,
-  onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio, audioFrame,
+  onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio, audioFrame, audioOutput,
   onSelectSong, onSetSongColor, onSetSongOffset, onDeleteSong, onRenameSong, onCopyCueToSong, onPlaceCue,
   onOpenCueLists, onDeleteCue, cueListsOpen = false, onReorderSong, onReorderCue,
 }: Props) {
@@ -587,7 +588,8 @@ export default function LeftColumn({
         </>
       ) : (
         <>
-          <MediaLibrary onPlace={onPlaceAudio} frame={audioFrame} fps={fps}
+          <MediaLibrary onPlace={onPlaceAudio} frame={audioFrame} output={audioOutput}
+                        mediaRevision={snap.media_revision ?? 0} clips={snap.clips}
                         showPlaying={snap.state === 'playing'} />
         </>
       )}

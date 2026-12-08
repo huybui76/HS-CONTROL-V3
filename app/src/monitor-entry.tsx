@@ -5,6 +5,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import MonitorMini from './MonitorMini';
 import './styles.css';
+import './webviewContextMenu';
 
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode><MonitorMini /></React.StrictMode>

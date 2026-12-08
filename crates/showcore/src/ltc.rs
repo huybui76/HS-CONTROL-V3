@@ -223,26 +223,21 @@ impl LtcDecoder {
         if !sync_ok { return None; }
 
         // BCD helpers
-        let nib = |lo: usize| -> u32 {
+        let read = |lo: usize, width: usize| -> u32 {
             let mut v = 0u32;
-            for i in 0..4 { if b[lo + i] { v |= 1 << i; } }
+            for i in 0..width { if b[lo + i] { v |= 1 << i; } }
             v
         };
-        let frames_units = nib(0);
-        // tens are 2 bits wide for every field: bit 10 is drop-frame and bit 11
-        // is colour-frame, not part of the frames-tens value.
-        let two = |lo: usize| -> u32 {
-            let mut v = 0u32;
-            for i in 0..2 { if b[lo + i] { v |= 1 << i; } }
-            v
-        };
-        let frames_tens = two(8);
-        let seconds_units = nib(16);
-        let seconds_tens = two(24);
-        let minutes_units = nib(32);
-        let minutes_tens = two(40);
-        let hours_units = nib(48);
-        let hours_tens = two(56);
+        // SMPTE ST 12-1 uses three bits for seconds/minutes tens and two for
+        // frames/hours tens. The adjacent bits hold flags.
+        let frames_units = read(0, 4);
+        let frames_tens = read(8, 2);
+        let seconds_units = read(16, 4);
+        let seconds_tens = read(24, 3);
+        let minutes_units = read(32, 4);
+        let minutes_tens = read(40, 3);
+        let hours_units = read(48, 4);
+        let hours_tens = read(56, 2);
         let drop_frame = b[10];
         let user_bits = {
             let mut v = 0u32;
@@ -290,9 +285,11 @@ pub fn encode_frame(
     put(&mut bits, 16, seconds % 10);
     bits[24] = (seconds / 10) & 1 == 1;
     bits[25] = ((seconds / 10) >> 1) & 1 == 1;
+    bits[26] = ((seconds / 10) >> 2) & 1 == 1;
     put(&mut bits, 32, minutes % 10);
     bits[40] = (minutes / 10) & 1 == 1;
     bits[41] = ((minutes / 10) >> 1) & 1 == 1;
+    bits[42] = ((minutes / 10) >> 2) & 1 == 1;
     bits[10] = drop;
     put(&mut bits, 48, hours % 10);
     bits[56] = (hours / 10) & 1 == 1;
@@ -357,9 +354,11 @@ pub fn encode_sequence(
         put(&mut bits, 16, sec % 10);
         bits[24] = (sec / 10) & 1 == 1;
         bits[25] = ((sec / 10) >> 1) & 1 == 1;
+        bits[26] = ((sec / 10) >> 2) & 1 == 1;
         put(&mut bits, 32, m % 10);
         bits[40] = (m / 10) & 1 == 1;
         bits[41] = ((m / 10) >> 1) & 1 == 1;
+        bits[42] = ((m / 10) >> 2) & 1 == 1;
         bits[10] = *drop;
         put(&mut bits, 48, h % 10);
         bits[56] = (h / 10) & 1 == 1;
@@ -479,6 +478,30 @@ mod tests {
         assert_eq!((f.minutes, f.seconds, f.frames), (1, 0, 2));
         assert!(f.drop_frame);
         assert_eq!(f.to_string_tc(), "00:01:00;02");
+    }
+
+    #[test]
+    fn ltc_preserves_seconds_and_minutes_in_their_full_range() {
+        let rate = Rate::FPS_30;
+        let sample_rate = 48_000;
+        // ST 12-1 time address and sync word for 00:59:49:00.
+        let bytes = [0u8, 0, 9, 4, 9, 5, 0, 0, 0xfc, 0xbf];
+        let bits = bytes.into_iter().flat_map(|byte| (0..8).map(move |bit| byte & (1 << bit) != 0))
+            .collect::<Vec<_>>();
+        let decoder = LtcDecoder::new(sample_rate, rate);
+        assert_eq!(decoder.try_assemble_slice(&bits, 0).unwrap().to_string_tc(), "00:59:49:00");
+
+        for (minutes, seconds) in [(39, 40), (40, 39), (59, 59)] {
+            let label = format!("00:{minutes:02}:{seconds:02}:00");
+            for signal in [
+                encode_frame(0, minutes, seconds, 0, false, sample_rate, rate),
+                encode_sequence(&[(0, minutes, seconds, 0, false)], sample_rate, rate),
+            ] {
+                let mut decoder = LtcDecoder::new(sample_rate, rate);
+                let frame = signal.into_iter().find_map(|sample| decoder.push(sample)).unwrap();
+                assert_eq!(frame.to_string_tc(), label);
+            }
+        }
     }
 
     #[test]
