@@ -128,3 +128,58 @@ export function trackEnvelopeDrag(
   window.addEventListener('blur', blur);
   return cleanup;
 }
+
+/** Simplify against the same Hermite interpolation used by the player.
+ * Each pass adds at most one worst offender per span. Retained points can
+ * still have different tangents, so check inside the original spans too. */
+export function simplifyEnvelope(points: EnvPointDto[], tolerance: number): EnvPointDto[] {
+  if (tolerance <= 0 || points.length < 3 ||
+      points.some((p,i) => i && p.at <= points[i-1].at)) return points;
+  const end = points[points.length-1].at;
+  const source = envelopeCurve(points, end)!.segments;
+  const keep = points.map(({value_milli:v},i) => {
+    if (!i || i === points.length-1) return true;
+    const a = v-points[i-1].value_milli, b = points[i+1].value_milli-v;
+    return a*b <= 0 && (a !== 0 || b !== 0);
+  });
+  function value(a: EnvPointDto, s: EnvelopeSegment, at: number) {
+    const t = (at-a.at)/(s.end.at-a.at), u = 1-t;
+    return u*u*u*a.value_milli + 3*u*u*t*s.control1.value_milli +
+      3*u*t*t*s.control2.value_milli + t*t*t*s.end.value_milli;
+  }
+  // Bound work for pathological data, falling back to the original.
+  for (let pass=0; pass<48; pass++) {
+    const indices = points.flatMap((_,i) => keep[i] ? [i] : []);
+    if (indices.length === points.length) return points;
+    const reduced = indices.map(i => points[i]);
+    const candidate = envelopeCurve(reduced, end)!.segments;
+    let changed = false;
+    for (let k=0; k<candidate.length; k++) {
+      const lo = indices[k], hi = indices[k+1];
+      let worst = tolerance, split = -1;
+      for (let i=lo; i<hi; i++) {
+        const a = points[i], span = points[i+1].at-a.at;
+        const delta = (at:number) => value(a,source[i],at)-value(points[lo],candidate[k],at);
+        let error = Math.abs(delta(a.at));
+        if (span > 1) {
+          // A cubic difference lies inside the hull of its four control values.
+          const b = a.at+span, v0 = delta(a.at), v3 = delta(b);
+          const m = 27*delta(a.at+span/3)-8*v0-v3;
+          const n = 27*delta(b-span/3)-v0-8*v3;
+          error = Math.max(error,Math.abs(v3),Math.abs(2*m-n)/18,Math.abs(2*n-m)/18);
+        }
+        if (error > worst) { worst = error; split = i; }
+      }
+      if (split < 0) continue;
+      if (hi-lo > 1) keep[Math.max(lo+1,split)] = true;
+      else {
+        // An unchanged interval can still be influenced by either neighbour.
+        if (lo>0) keep[lo-1] = true;
+        if (hi+1<points.length) keep[hi+1] = true;
+      }
+      changed = true;
+    }
+    if (!changed) return reduced;
+  }
+  return points;
+}

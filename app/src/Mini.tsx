@@ -1,3 +1,4 @@
+import { PLAYHEAD_STEPS } from './timecode';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import LtcWave from './LtcWave';
 import { api, type AudioClipDto, type Cue, type CueInstance, type LaneInfo, type LtcStatus, type Snapshot } from './api';
@@ -595,17 +596,12 @@ export default function Mini() {
           <span className="m2-vtc" data-testid="mini-view-tc">{tcOf(displayFrame, fps)}</span>
           <div className="m2-nudge" role="group" aria-label="Dịch playhead" data-testid="mini-nudge">
             <span className="nlbl">DỊCH</span>
-            {([
-              ['minus-1', '−1', -1, 'Lùi 1 giây'],
-              ['minus-half', '−0.5', -0.5, 'Lùi 0,5 giây'],
-              ['plus-half', '+0.5', 0.5, 'Tiến 0,5 giây'],
-              ['plus-1', '+1', 1, 'Tiến 1 giây'],
-            ] as const).map(([id, label, seconds, title]) => (
+            {PLAYHEAD_STEPS.map(({ id, label, seconds, description }) => (
               <button
                 key={id}
                 type="button"
                 data-testid={`mini-nudge-${id}`}
-                title={title}
+                title={description} aria-label={description}
                 onClick={() => { void act(() => api.nudge(seconds)); }}
               >
                 {label}

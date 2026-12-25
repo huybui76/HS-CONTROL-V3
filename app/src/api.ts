@@ -53,6 +53,7 @@ export interface CueInstance {
   color?: string | null;
   /** Float envelope breakpoints, `value_milli` in 0..1000. */
   envelope?: EnvPointDto[];
+  original_envelope?: EnvPointDto[];
   /** True for a block a MIDI gesture created. Not covered by undo. */
   recorded?: boolean;
 }
@@ -72,6 +73,7 @@ export interface ResolumeMapDto {
 
 /** One appearance of an audio file on a song's timeline. */
 export interface AudioClipDto {
+  gain_db?: number;
   id: string; folder_id?: string | null; media_id?: string | null;
   track: string; start_frame: number; duration_frames: number;
   source_in_secs: number; source_out_secs?: number | null; name: string;
@@ -145,6 +147,9 @@ export interface TransportSnap {
   transport_mode: 'safe' | 'live'; revision: number;
   playing_song?: string | null;
   end_music?: boolean;
+  auto_next?: boolean;
+  advance_count?: number;
+  chase_enabled?: boolean;
 }
 
 export interface LtcDevice { name: string; channels: number; sample_rate: number; }
@@ -206,11 +211,15 @@ export interface ProjectStatus {
 }
 
 export interface Snapshot {
+  auto_fx?: boolean;
   frame: number; state: 'stopped' | 'playing' | 'paused';
   epoch: number; timecode: string; rate: string;
   forwarded: number; dropped_safe: number; held: number;
   transport_mode: 'safe' | 'live';
   end_music?: boolean;
+  auto_next?: boolean;
+  advance_count?: number;
+  chase_enabled?: boolean;
   cues: Cue[]; instances: CueInstance[]; clips: AudioClipDto[];
   media_revision?: number;
   active_folder: string; playing_song?: string | null; playhead?: number;
@@ -224,6 +233,7 @@ export interface Snapshot {
 }
 
 export interface FolderInfo {
+  edit_locked?: boolean;
   id: string; name: string; cue_count: number;
   color?: string; offset_frames?: number; children?: string[];
   tracks?: LaneInfo[];
@@ -448,6 +458,12 @@ export function makeMock(): Snapshot {
 
 export const api = {
   isTauri,
+  bpmControl: (action:string,output='',bpm=0,song='',layers:number[]=[]) =>
+    action === 'stop' ? call<boolean>('stop_fx') : call<boolean>('bpm_control',{action,output,bpm,song,layers}),
+  analyzeBpm: (song:string,clip:string)=>call<[string,[number,number][]]>('analyze_bpm',{song,clip}),
+  cancelBpm: ()=>call<void>('cancel_bpm'),
+  applyBpm: (song:string,clip:string,output:string,layers:number[],events:unknown[],revision:string)=>
+    call<void>('apply_bpm',{song,clip,output,layers,events,revision}),
   documentOpen: (path: string) => call<DocumentInfo>('document_open', { path }),
   documentImagesInfo: (id: number) => call<DocumentSize[]>('document_images_info', { id }),
   documentMediaInfo: (id: number) => call<DocumentMediaItem[]>('document_media_info', { id }),
@@ -473,6 +489,7 @@ export const api = {
   play: () => call<void>('transport_play'),
   pause: () => call<void>('transport_pause'),
   stop: () => call<void>('transport_stop'),
+  setAutoNext: (enabled: boolean) => call<void>('set_auto_next', { enabled }),
   setEndMusic: (enabled: boolean) => call<void>('set_end_music', { enabled }),
   seek: (frame: number) => call<void>('transport_seek', { frame }),
   nudge: (seconds: number) => call<void>('transport_nudge', { seconds }),
@@ -496,6 +513,9 @@ export const api = {
   renameFolder: (id: string, name: string) =>
     call<void>('rename_folder', { id, name }),
   addLane: (kind: 'video' | 'audio' | 'record') => call<string>('add_lane', { kind }),
+  emptyLanes: (song: string) => call<[string,string][]>('empty_lanes', { song }),
+  cleanEmptyLanes: (song: string, confirmed: [string,string][]) =>
+    call<void>('clean_empty_lanes', { song, confirmed }),
   removeLane: (id: string) => call<void>('remove_lane', { id }),
   setLaneLocked: (id: string, locked: boolean) =>
     call<void>('set_lane_locked', { id, locked }),
@@ -522,8 +542,7 @@ export const api = {
   clipsPaste: (frame: number, track?: string, song?: string) =>
     call<string[]>('clips_paste', { frame, track, song }),
   clipsCut: (ids: string[]) => call<number>('clips_cut', { ids }),
-  /** Trim a cue appearance or an audio clip from one edge. */
-  /** Set a numeric field on an audio clip (source in/out). */
+  /** Set a clip start, gain or source trim. */
   setAudioField: (id: string, field: string, value: number) =>
     call<void>('set_audio_field', { id, field, value }),
   /**
@@ -532,10 +551,10 @@ export const api = {
    */
   trimAny: (id: string, edge: 'left' | 'right', frame: number, commit = true) =>
     call<void>('trim_any', { id, edge, frame, commit }),
-  /** Cut a block at `frame`, keeping only what is before it. */
+  splitBlock: (id: string, frame: number) => call<string>('split_block', { id, frame }),
   cutAfter: (id: string, frame: number) => call<void>('cut_after', { id, frame }),
   clipsDuplicate: (ids: string[]) => call<string[]>('clips_duplicate', { ids }),
-  clipsDelete: (ids: string[]) => call<void>('clips_delete', { ids }),
+  clipsDelete: (ids: string[], audioOnly = false) => call<void>('clips_delete', audioOnly ? { ids, audioOnly } : { ids }),
   clipboardSize: () => call<number>('clipboard_size'),
   /** Send a cue immediately. Queued to the tick thread, which owns the sink. */
   sendCueNow: (cueId: string, instanceId?: string | null) =>
@@ -574,7 +593,7 @@ export const api = {
   clearMonitor: () => call<void>('clear_monitor'),
 
   /** Toggle a song-level switch: `osc_in_enabled` or `auto_trigger`. */
-  setFolderSwitch: (id: string, field: 'osc_in_enabled' | 'auto_trigger', value: boolean) =>
+  setFolderSwitch: (id: string, field: 'osc_in_enabled' | 'auto_trigger' | 'edit_locked', value: boolean) =>
     call<void>('set_folder_switch', { id, field, value }),
   setCueField: (id: string, field: string, value: unknown) =>
     call<void>('set_cue_field', { id, field, value }),
@@ -582,8 +601,8 @@ export const api = {
   importMedia: (path: string) => call<MediaItem>('import_media', { path }),
   relinkMedia: (mediaId: string, path: string) =>
     call<MediaItem>('relink_media', { mediaId, path }),
-  removeMedia: (mediaId: string, mediaRevision: number) =>
-    call<void>('remove_media', { mediaId, mediaRevision }),
+  removeMedia: (mediaId: string, mediaRevision: number, clipIds: string[]) =>
+    call<void>('remove_media', { mediaId, mediaRevision, clipIds }),
   waveform: (mediaId: string, px: number) =>
     call<[number, number][] | null>('waveform', { mediaId, px }),
   placeAudio: (mediaId: string, track: string, startFrame: number) =>

@@ -3440,6 +3440,7 @@ dependencies = [
  "base64 0.22.1",
  "coreaudio-rs",
  "image",
+ "reqwest",
  "rosc",
  "serde",
  "serde_json",
@@ -3448,6 +3449,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tempfile",
+ "tokio",
  "trash",
  "zip",
 ]

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type AudioClipDto, type MediaItem } from './api';
 import { beginDrag, beginGesture, endedGesture, endGesture, finishDrag } from './dragPayload';
+import { ipcListeners } from './ipcListeners';
 import Modal from './Modal';
 
 export interface MusicOutput {
@@ -24,26 +25,35 @@ interface Props {
   showPlaying?: boolean;
 }
 
-type SortDir = 'az' | 'za';
+type SortDir = 'newest' | 'az' | 'za';
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
 export default function MediaLibrary({ onPlace, frame, output, mediaRevision, clips, showPlaying = false }: Props) {
   const [items, setItems] = useState<MediaItem[]>(() => api.isTauri ? [] : DEMO);
   const libraryRequest = useRef(0);
+  const importing = useRef(false);
+  const dropTarget = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
   const [relinking, setRelinking] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   // Sort is a *view* concern: it never reorders the stored library.
-  const [sortDir, setSortDir] = useState<SortDir>('az');
+  const [sortDir, setSortDir] = useState<SortDir>('newest');
+  const musicList = useRef<HTMLDivElement>(null);
+  const showNewest = useCallback(() => {
+    setFilter('');
+    setSortDir('newest');
+    musicList.current?.scrollTo(0, 0);
+  }, []);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [demoPlaying, setDemoPlaying] = useState<string | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewError, setPreviewError] = useState<{ revision: number; text: string } | null>(null);
   const [speed, setSpeed] = useState(1);
   const [devices, setDevices] = useState<string[]>([]);
-  const [removal, setRemoval] = useState<{ item: MediaItem; revision: number } | null>(null);
+  const [removal, setRemoval] = useState<{ item: MediaItem; revision: number; clipIds: string[] } | null>(null);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState('');
 
@@ -76,25 +86,58 @@ export default function MediaLibrary({ onPlace, frame, output, mediaRevision, cl
   const selectedItem = items.find((item) => item.id === (playingId ?? previewId));
   const disabledPreview = showPlaying || output.busy || previewBusy;
   const deviceError = output.error ?? (previewError?.revision === output.revision ? previewError.text : null);
-  const clipsUsingRemoval = removal
-    ? (clips ?? []).filter((clip) => clip.media_id === removal.item.id).length : 0;
+  const clipsUsingRemoval = removal?.clipIds.length ?? 0;
 
-  const importPaths = async (paths: string[]) => {
-    let ok = 0;
-    let failure = '';
-    for (const p of paths) {
-      try { await api.importMedia(p); ok += 1; }
-      catch (error) { failure = String(error); }
-    }
-    setMessage({ text: `Đã nhập ${ok}/${paths.length} file.${failure ? ` ${failure}` : ''}`, error: !!failure });
-    await refresh();
-  };
-
-  const pick = async () => {
+  const importPaths = useCallback(async (paths: string[]) => {
+    if (importing.current || paths.length === 0) return;
+    importing.current = true;
     setBusy(true);
     setMessage(null);
     try {
+      let ok = 0;
+      let failure = '';
+      for (const path of paths) {
+        try { await api.importMedia(path); ok += 1; }
+        catch (error) { failure = String(error); }
+      }
+      if (ok) showNewest();
+      setMessage({ text: `Đã nhập ${ok}/${paths.length} file.${failure ? ` ${failure}` : ''}`, error: !!failure });
+      await refresh();
+    } finally {
+      importing.current = false;
+      setBusy(false);
+    }
+  }, [refresh, showNewest]);
+
+  useEffect(() => {
+    if (!api.isTauri) return;
+    const scope = ipcListeners();
+    void import('@tauri-apps/api/webview').then(({ getCurrentWebview }) => {
+      if (scope.disposed) return;
+      return scope.track(getCurrentWebview().onDragDropEvent(({ payload }) => {
+        if (scope.disposed) return;
+        if (payload.type === 'leave') {
+          setDragOver(false);
+          return;
+        }
+        // Wry reports AppKit/GTK coordinates in logical units, and Win32 in physical pixels.
+        const scale = navigator.platform.startsWith('Win') ? window.devicePixelRatio : 1;
+        const { x, y } = payload.position;
+        const inside = !importing.current && !!dropTarget.current?.contains(document.elementFromPoint(x / scale, y / scale));
+        setDragOver(inside && payload.type !== 'drop');
+        if (inside && payload.type === 'drop') void importPaths(payload.paths);
+      }));
+    }).catch(error => {
+      if (!scope.disposed) setMessage({ text: `Không bật được kéo thả nhạc. ${error}`, error: true });
+    });
+    return scope.dispose;
+  }, [importPaths]);
+
+  const pick = async () => {
+    if (importing.current) return;
+    try {
       if (!api.isTauri) {
+        showNewest();
         setItems((it) => [...it, { id: `demo${it.length}`, name: `demo-${it.length + 1}.wav`, duration_secs: 30, sample_rate: 48000 }]);
         return;
       }
@@ -108,24 +151,13 @@ export default function MediaLibrary({ onPlace, frame, output, mediaRevision, cl
       await importPaths(Array.isArray(sel) ? sel : [sel]);
     } catch (e) {
       setMessage({ text: `Không thêm được nhạc. ${e}`, error: true });
-    } finally {
-      setBusy(false);
     }
-  };
-
-  /** Drop from Finder: import every audio file that was dragged in. */
-  const onDrop = async (e: React.DragEvent) => {
-    e.preventDefault();
-    const files = Array.from(e.dataTransfer.files ?? []);
-    const paths = files.map((f) => (f as File & { path?: string }).path ?? '').filter(Boolean);
-    if (paths.length === 0) { setMessage({ text: 'Không đọc được đường dẫn file.', error: true }); return; }
-    setBusy(true);
-    try { await importPaths(paths); } finally { setBusy(false); }
   };
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
     const list = q ? items.filter((m) => m.name.toLowerCase().includes(q)) : items;
+    if (sortDir === 'newest') return [...list].reverse();
     return [...list].sort((a, b) => sortDir === 'az'
       ? a.name.localeCompare(b.name)
       : b.name.localeCompare(a.name));
@@ -185,12 +217,12 @@ export default function MediaLibrary({ onPlace, frame, output, mediaRevision, cl
   };
 
   const remove = async () => {
-    if (!removal || clipsUsingRemoval || removing) return;
+    if (!removal || removing) return;
     const { item, revision } = removal;
     setRemoving(true);
     setRemoveError('');
     try {
-      if (api.isTauri) await api.removeMedia(item.id, revision);
+      if (api.isTauri) await api.removeMedia(item.id, revision, removal.clipIds);
       else if (demoPlaying === item.id) setDemoPlaying(null);
       setItems((list) => list.filter((entry) => entry.id !== item.id));
       setPreviewId((id) => id === item.id ? null : id);
@@ -217,9 +249,9 @@ export default function MediaLibrary({ onPlace, frame, output, mediaRevision, cl
         <span className="spacer" />
         <button onClick={() => setSearchOpen((v) => !v)} data-testid="media-search-toggle"
                 title="tìm nhạc">🔍</button>
-        <button onClick={() => setSortDir((d) => (d === 'az' ? 'za' : 'az'))}
+        <button onClick={() => setSortDir((d) => (d === 'newest' ? 'az' : d === 'az' ? 'za' : 'newest'))}
                 data-testid="media-sort"
-                title="đảo chiều sắp xếp">{sortDir === 'az' ? 'A→Z' : 'Z→A'}</button>
+                title="Sắp xếp theo thứ tự thêm hoặc tên">{sortDir === 'newest' ? 'Mới nhất' : sortDir === 'az' ? 'A→Z' : 'Z→A'}</button>
       </div>
 
       {searchOpen && (
@@ -270,10 +302,8 @@ export default function MediaLibrary({ onPlace, frame, output, mediaRevision, cl
         </select>
       </div>
 
-      <div className="lc-drop" onClick={pick} data-testid="import-media"
-           role="button" tabIndex={0}
-           onDragOver={(e) => { e.preventDefault(); }}
-           onDrop={onDrop}
+      <div ref={dropTarget} className={`lc-drop${dragOver ? ' over' : ''}`} onClick={pick} data-testid="import-media"
+           role="button" tabIndex={0} aria-busy={busy}
            onKeyDown={(e) => { if (e.key === 'Enter') void pick(); }}>
         <div className="lc-plus">+</div>
         <div>
@@ -285,7 +315,7 @@ export default function MediaLibrary({ onPlace, frame, output, mediaRevision, cl
       {message && <div className={`lc-media-message${message.error ? ' error' : ''}`}
                        role={message.error ? 'alert' : 'status'} data-testid="media-msg">{message.text}</div>}
 
-      <div className="lc-body lc-music-body">
+      <div ref={musicList} className="lc-body lc-music-body">
       <ul className="lc-songs">
         {visible.map((m) => (
           <li key={m.id}
@@ -347,7 +377,10 @@ export default function MediaLibrary({ onPlace, frame, output, mediaRevision, cl
                       title="Gỡ khỏi thư viện"
                       aria-label={`Gỡ ${m.name} khỏi thư viện`}
                       data-testid={`remove-${m.name}`}
-                      onClick={() => { setRemoveError(''); setRemoval({ item: m, revision: mediaRevision }); }}>
+                      onClick={() => { setRemoveError(''); setRemoval({
+                        item: m, revision: mediaRevision,
+                        clipIds: (clips ?? []).filter(c => c.media_id === m.id).map(c => c.id),
+                      }); }}>
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" aria-hidden="true">
                   <path d="M2.5 4.5h11M6 4.5v-2h4v2m2.5 0-.7 9h-7.6l-.7-9m3 2v5m3-5v5" />
                 </svg>
@@ -364,20 +397,18 @@ export default function MediaLibrary({ onPlace, frame, output, mediaRevision, cl
         <Modal className="modal-backdrop" aria-labelledby="media-remove-title"
                onDismiss={() => { if (!removing) setRemoval(null); }}>
           <section className="modal media-remove-dialog">
-            <h3 id="media-remove-title">{clipsUsingRemoval ? 'Bài đang dùng trên timeline' : 'Gỡ bài khỏi thư viện?'}</h3>
+            <h3 id="media-remove-title">Gỡ nhạc khỏi thư viện?</h3>
             <p><strong>{removal.item.name}</strong></p>
             <p>{clipsUsingRemoval
-              ? `Bài đang được dùng ở ${clipsUsingRemoval} clip. Gỡ các clip đó trước khi xoá bài.`
+              ? `Gỡ cả ${clipsUsingRemoval} clip dùng file này trên timeline của tất cả các bài. Giữ nguyên bài timecode, cue, mốc thời gian và file gốc.`
               : 'File gốc trên máy vẫn được giữ.'}</p>
             {removeError && <p role="alert" className="lc-media-message error">{removeError}</p>}
             <div className="actions">
               <button data-modal-focus disabled={removing} onClick={() => setRemoval(null)}>
-                {clipsUsingRemoval ? 'Đóng' : 'Huỷ'}
+                Huỷ
               </button>
-              {!clipsUsingRemoval && (
-                <button className="danger" data-testid="media-remove-confirm" disabled={removing}
-                        onClick={() => void remove()}>{removing ? 'Đang gỡ…' : 'Gỡ khỏi thư viện'}</button>
-              )}
+              <button className="danger" data-testid="media-remove-confirm" disabled={removing}
+                        onClick={() => void remove()}>{removing ? 'Đang gỡ…' : 'Chỉ gỡ nhạc'}</button>
             </div>
           </section>
         </Modal>

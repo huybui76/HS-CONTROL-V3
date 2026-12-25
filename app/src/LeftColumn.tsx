@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import type { Cue, FolderInfo, Snapshot } from './api';
 import { formatSmpte, parseSmpte } from './timecode';
 import MediaLibrary, { type MusicOutput } from './MediaLibrary';
@@ -23,6 +23,20 @@ function measureSortRows(list: HTMLElement, selector: string) {
     const b = row.getBoundingClientRect();
     return { id: row.dataset.sortId ?? '', mid: (b.top + b.bottom) / 2, top: b.top, bottom: b.bottom };
   });
+}
+
+function SongIcon({kind}:{kind:'lock'|'open'|'color'|'delete'}) {
+  return <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {kind==='color' ? <>
+      <path d="M12 3a9 9 0 1 0 0 18c3 0-1-5 3-5h2a5 5 0 0 0 4-5c0-4-4-8-9-8Z"/>
+      <path strokeWidth="3" d="M7 12h0m3-4h0m5 0h0m2 4h0"/>
+    </> : kind==='delete' ? <path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7"/> : <>
+      <path d={kind==='lock'?'M7 11V8a5 5 0 0 1 10 0v3':'M12 11V7a5 5 0 0 1 10 0'}/>
+      <rect x="4" y="11" width="16" height="11" rx="2" fill="currentColor" fillOpacity=".24"/>
+      <path d="M12 15v3" strokeWidth="2.5"/>
+    </>}
+  </svg>;
 }
 
 function SongOffset({ song, fps, dropFrame, onSave }: {
@@ -59,13 +73,12 @@ function SongOffset({ song, fps, dropFrame, onSave }: {
 
   return <>
     <div className="lc-offset" onClick={(event) => event.stopPropagation()}>
-      <span className="lc-olbl">OFFSET</span>
       <input
         className="lc-oval" data-testid={`offset-${song.id}`}
         aria-label={`OFFSET ${song.name}`} aria-invalid={!!error}
         aria-describedby={error ? `offset-error-${song.id}` : undefined}
         title={`Mốc LTC bắt đầu bài · ${format}`}
-        type="text" spellCheck={false} disabled={saving} value={draft ?? saved}
+        type="text" spellCheck={false} disabled={saving || song.edit_locked} value={draft ?? saved}
         onChange={(event) => { setDraft(event.target.value); setError(''); }}
         onBlur={() => void commit()}
         onKeyDown={(event) => {
@@ -103,6 +116,7 @@ interface Props {
   audioOutput: MusicOutput;
   /** Choose the song being edited. Never starts or stops playback. */
   onSelectSong: (id: string) => void;
+  onLockSong: (id:string, locked:boolean) => void;
   onSetSongColor: (id: string, color: string) => void;
   onSetSongOffset: (id: string, timecode: string, frames: number) => Promise<void>;
   onDeleteSong: (id: string) => void;
@@ -125,7 +139,7 @@ interface Props {
 export default function LeftColumn({
   snap, fps, view, onView, selected, onSelect,
   onAddCue, onAddFolder, onCopy, onCut, onPaste, onDelete, onPlaceAudio, audioFrame, audioOutput,
-  onSelectSong, onSetSongColor, onSetSongOffset, onDeleteSong, onRenameSong, onCopyCueToSong, onPlaceCue,
+  onSelectSong, onLockSong, onSetSongColor, onSetSongOffset, onDeleteSong, onRenameSong, onCopyCueToSong, onPlaceCue,
   onOpenCueLists, onDeleteCue, cueListsOpen = false, onReorderSong, onReorderCue,
 }: Props) {
   const [filter, setFilter] = useState('');
@@ -137,7 +151,7 @@ export default function LeftColumn({
   /** Song being renamed inline, and the draft text. */
   const [renaming, setRenaming] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
-  /** Song context menu (rename / delete). */
+  /** Song context menu (lock / color / delete). */
   const [songMenu, setSongMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   /** Cue context menu. Deleting an *appearance* is the inspector's job; deleting
       the whole cue (every appearance) lives here, because it is destructive and
@@ -249,6 +263,20 @@ export default function LeftColumn({
   };
 
   const folders = snap.folders.length ? snap.folders : [];
+  const menuSong = folders.find(f => f.id === songMenu?.id);
+  useEffect(() => {
+    if (!songMenu) return;
+    const dismiss = (e:PointerEvent) => {
+      if (!(e.target as HTMLElement).closest('.lc-songmenu')) setSongMenu(null);
+    };
+    const escape = (e:KeyboardEvent) => { if (e.key === 'Escape') setSongMenu(null); };
+    window.addEventListener('pointerdown',dismiss);
+    window.addEventListener('keydown',escape);
+    return () => {
+      window.removeEventListener('pointerdown',dismiss);
+      window.removeEventListener('keydown',escape);
+    };
+  },[songMenu]);
   const allCollapsed = folders.length > 0 && folders.every((f) => collapsed.has(f.id));
 
   return (
@@ -342,16 +370,20 @@ export default function LeftColumn({
               const count = cues.reduce((n, c) => n + (useCount.get(c.id) ?? 0), 0);
               return (
                 <section key={f.id}
-                         className={`lc-folder ${isSel ? 'sel' : ''} ${isPlaying ? 'playing' : isPaused ? 'paused' : ''} ${dropSong === f.id ? 'drop' : ''}`}
+                         className={`lc-folder ${f.edit_locked ? 'song-locked' : ''} ${isSel ? 'sel' : ''} ${isPlaying ? 'playing' : isPaused ? 'paused' : ''} ${dropSong === f.id ? 'drop' : ''}`}
+                         style={f.color ? { '--song-color': f.color } as CSSProperties : undefined}
                          data-testid={`folder-${f.id}`}
                          data-sort-id={f.id}
                          onClick={() => onSelectSong(f.id)}
                          onContextMenu={(e) => {
                            e.preventDefault();
                            e.stopPropagation();
-                           setSongMenu({ id: f.id, x: e.clientX, y: e.clientY });
+                           setCueMenu(null);
+                           setPalette(null);
+                           setSongMenu({ id: f.id, x: Math.max(4,Math.min(window.innerWidth-180,e.currentTarget.getBoundingClientRect().right+8)),
+                             y: Math.max(4,Math.min(window.innerHeight-124,e.clientY)) });
                          }}
-                         onDragOver={(e) => { if (dragCue) { e.preventDefault(); setDropSong(f.id); } }}
+                         onDragOver={(e) => { if (dragCue && !f.edit_locked) { e.preventDefault(); setDropSong(f.id); } }}
                          onDragLeave={() => setDropSong((d) => (d === f.id ? null : d))}
                          onDrop={(e) => {
                            e.preventDefault();
@@ -360,7 +392,7 @@ export default function LeftColumn({
                            setDragCue(null);
                            // Dropping on the card copies the cue; nothing is placed
                            // on any timeline. Only the card is a copy target.
-                           if (cueId && cueId !== '' && f.id !== byId.get(cueId)?.folder_id) {
+                           if (!f.edit_locked && cueId && cueId !== '' && f.id !== byId.get(cueId)?.folder_id) {
                              onCopyCueToSong(cueId, f.id);
                            }
                          }}>
@@ -374,6 +406,7 @@ export default function LeftColumn({
                             e.preventDefault();
                             e.stopPropagation();
                             const list = (e.currentTarget as HTMLElement).closest('.lc-body');
+                            if (f.edit_locked) return;
                             beginSort('folder', f.id, fi, list as HTMLElement | null,
                                       ':scope > section.lc-folder', undefined, e);
                           }}
@@ -384,7 +417,6 @@ export default function LeftColumn({
                            onClick={(e) => { e.stopPropagation(); toggle(f.id); }}>
                        {collapsed.has(f.id) ? '▶' : '▼'}
                      </span>
-                     {f.color && <span className="lc-song-swatch" style={{ backgroundColor: f.color }} aria-hidden="true" />}
                     {renaming === f.id ? (
                       // Inline rename: Enter commits, Escape abandons.
                       <input
@@ -411,23 +443,18 @@ export default function LeftColumn({
                       />
                     ) : (
                       <span className="lc-fname"
-                            title="nhấp đúp để đổi tên"
+                            title={f.edit_locked ? f.name + ' · Đã khóa' : f.name + ' · nhấp đúp để đổi tên'}
                             data-testid={`folder-name-${f.id}`}
                             onDoubleClick={(e) => {
                               e.stopPropagation();
+                              if (f.edit_locked) return;
                               setDraft(f.name);
                               setRenaming(f.id);
                             }}>
                         {f.name}
                       </span>
                     )}
-                    <span className="lc-pill" title="số lần trên timeline">{count}</span>
-                    <span className="lc-ico" title="màu bài"
-                          data-testid={`folder-color-${f.id}`}
-                          onClick={(e) => { e.stopPropagation(); setPalette(palette === f.id ? null : f.id); }}>🎨</span>
-                    <span className="lc-ico" title="xoá bài"
-                          data-testid={`folder-del-${f.id}`}
-                          onClick={(e) => { e.stopPropagation(); onDeleteSong(f.id); }}>🗑</span>
+                    {f.edit_locked && <i className="lc-lock-mark"><SongIcon kind="lock"/></i>}
                     </div>
                     {(isPlaying || isPaused || isSel) && (
                       <div className="lc-fbadges">
@@ -446,9 +473,19 @@ export default function LeftColumn({
                         </span>}
                       </div>
                     )}
+                    <div className="lc-song-actions">
+                      <SongOffset song={f} fps={fps} dropFrame={snap.timecode?.includes(';') ?? false}
+                        onSave={onSetSongOffset} />
+                      <span className="lc-pill" title="số lần trên timeline">{count}</span>
+                      <span className="lc-ico" role="img" data-testid={`folder-lock-${f.id}`}
+                            aria-label={f.edit_locked ? 'Đã khóa' : 'Chưa khóa'}
+                            title={f.edit_locked ? 'Đã khóa · Chuột phải để mở khóa' : 'Chuột phải để khóa bài'}>
+                        <SongIcon kind={f.edit_locked ? 'lock' : 'open'}/>
+                      </span>
+                    </div>
                   </header>
 
-                  {palette === f.id && (
+                  {palette === f.id && !f.edit_locked && (
                     <div className="lc-palette" data-testid={`palette-${f.id}`}
                          onClick={(e) => e.stopPropagation()}>
                       {SONG_COLORS.map((c) => (
@@ -461,9 +498,6 @@ export default function LeftColumn({
                              onChange={(e) => onSetSongColor(f.id, e.target.value)} />
                     </div>
                   )}
-
-                  <SongOffset song={f} fps={fps} dropFrame={snap.timecode?.includes(';') ?? false}
-                    onSave={onSetSongOffset} />
 
                   {!collapsed.has(f.id) && (
                     cues.length === 0
@@ -511,9 +545,10 @@ export default function LeftColumn({
                                   e.stopPropagation();
                                   onSelectSong(f.id);
                                   onSelect(new Set([c.id]));
+                                  if (f.edit_locked) return;
                                   setCueMenu({ id: c.id, x: e.clientX, y: e.clientY });
                                 }}
-                                onDoubleClick={() => onPlaceCue(c.id, snap.frame)}>
+                                onDoubleClick={() => !f.edit_locked && onPlaceCue(c.id, snap.frame)}>
                               <i className="lc-grip lc-cue-grip"
                                  title="kéo để đổi thứ tự cue"
                                  data-testid={`cue-grip-${c.id}`}
@@ -521,7 +556,7 @@ export default function LeftColumn({
                                    // Filtered lists are not the document order, so a
                                    // sort there would be a lie; only the handle can
                                    // start one, and only on the full list.
-                                   if (q) return;
+                                   if (q || f.edit_locked) return;
                                    e.preventDefault();
                                    e.stopPropagation();
                                    const list = (e.currentTarget as HTMLElement).closest('ul.lc-cues');
@@ -549,20 +584,26 @@ export default function LeftColumn({
                 </section>
               );
             })}
-            {songMenu && (
-              <div className="ctxmenu lc-songmenu"
-                   style={{ left: songMenu.x, top: songMenu.y, position: 'fixed' }}
-                   data-testid="song-menu"
-                   onMouseLeave={() => setSongMenu(null)}>
-                <button data-testid="song-menu-rename"
-                        onClick={() => {
-                          const f = folders.find((x) => x.id === songMenu.id);
-                          setDraft(f?.name ?? '');
-                          setRenaming(songMenu.id);
-                          setSongMenu(null);
-                        }}>Rename</button>
-                <button className="danger" data-testid="song-menu-delete"
-                        onClick={() => { onDeleteSong(songMenu.id); setSongMenu(null); }}>Delete</button>
+            {songMenu && menuSong && (
+              <div className="ctxmenu lc-songmenu" style={{left:songMenu.x,top:songMenu.y,position:'fixed'}}
+                   data-testid="song-menu" onClick={e=>e.stopPropagation()}>
+                <button data-testid="song-menu-lock" onClick={()=>{
+                  setSongMenu(null);
+                  setRenaming(null);
+                  onLockSong(menuSong.id,!menuSong.edit_locked);
+                }}>
+                  <SongIcon kind={menuSong.edit_locked ? 'open':'lock'}/>
+                  {menuSong.edit_locked ? 'Mở khóa bài' : 'Khóa bài'}
+                </button>
+                <button data-testid={`folder-color-${menuSong.id}`} disabled={menuSong.edit_locked}
+                        onClick={()=>{setPalette(menuSong.id);setSongMenu(null);}}>
+                  <SongIcon kind="color"/>Đổi màu
+                </button>
+                <div className="sep"/>
+                <button className="danger" data-testid={`folder-del-${menuSong.id}`} disabled={menuSong.edit_locked}
+                        onClick={()=>{setSongMenu(null);onDeleteSong(menuSong.id);}}>
+                  <SongIcon kind="delete"/>Xóa bài
+                </button>
               </div>
             )}
             {cueMenu && (

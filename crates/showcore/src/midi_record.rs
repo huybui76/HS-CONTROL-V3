@@ -147,6 +147,7 @@ pub fn resize_press_blocks(
 
 /// Apply one gesture. Returns the id of the block it touched, when it touched one.
 pub fn apply(project: &mut Project, song: &str, g: &Gesture) -> Result<Option<String>, ProjectError> {
+    if project.song_locked(song) { return Err(ProjectError::Invalid("Bài đang khóa".into())); }
     let cues = project.cues_of_key_in(song, &g.key);
     // Unnormalised legacy callers can still have separate, explicitly assigned
     // targets. Once a key shares one address, record one take per physical press.
@@ -178,6 +179,7 @@ fn float_take_index(inst: &CueInstance, cue_id: &str, start: u64) -> Option<usiz
 pub fn begin_float_take(
     project: &mut Project, cue_id: &str, start: u64, value: u16,
 ) -> Result<String, ProjectError> {
+    if project.cue_locked(cue_id) { return Err(ProjectError::Invalid("Bài đang khóa".into())); }
     // If both takes start on the same frame, keep the newer one last even if
     // deleting unrelated blocks freed smaller IDs.
     let previous = project.instances.values()
@@ -278,6 +280,7 @@ pub fn record_connect_block(
     cue_id: &str,
     start_frame: u64,
 ) -> Result<String, ProjectError> {
+    if project.cue_locked(cue_id) { return Err(ProjectError::Invalid("Bài đang khóa".into())); }
     let default_frames = project.rate.nominal().max(1) as u64;
     let mode = project.cues.get(cue_id).map(|c| c.default_mode).unwrap_or_default();
     if mode != CueMode::Hold {
@@ -352,6 +355,7 @@ pub fn record_connect_report(
 pub fn record_effect_button(
     project: &mut Project, cue_id: &str, frame: u64, args: Vec<OscArg>, captured_id: Option<&str>,
 ) -> Result<String, ProjectError> {
+    if project.cue_locked(cue_id) { return Err(ProjectError::Invalid("Bài đang khóa".into())); }
     let id = match matching_capture(project, cue_id, captured_id) {
         Some(id) => id,
         None => {
@@ -480,6 +484,38 @@ mod tests {
     fn gesture(k: &MidiControlKey, phase: GesturePhase, start: u64, dur: u64, v0: u8, v1: u8) -> Gesture {
         Gesture { key: k.clone(), channel: 1, kind: k.kind, phase, start_frame: start,
                   duration_frames: dur, value_start: v0, value_end: v1 }
+    }
+
+    #[test]
+    fn song_lock_survives_reload_and_stops_recording() {
+        let mut p = Project::new("lock");
+        p.folders[0].edit_locked = true;
+        let mut p: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        let before = p.clone();
+        let press = gesture(&key(60), GesturePhase::Press, 10, 30, 100, 100);
+        assert!(apply(&mut p,"main",&press).is_err());
+        assert!(p.cue_for_inbound_connect("main","/composition/layers/1/clips/1/connect",None).is_none());
+        assert!(p.cue_for_inbound_opacity("main","/composition/layers/1/video/opacity",330).is_none());
+        assert_eq!(p,before);
+        p.folders[0].edit_locked = false;
+        assert!(apply(&mut p,"main",&press).unwrap().is_some());
+    }
+
+    #[test]
+    fn locked_osc_target_survives_relearning_in_a_different_song() {
+        let mut p = Project::new("lock");
+        let control = key(60);
+        p.add_folder("other","Other").unwrap();
+        for song in ["main","other"] {
+            apply(&mut p,song,&gesture(&control,GesturePhase::Press,10,30,100,100)).unwrap();
+        }
+        let id = p.midi_cue_in("other",&control).unwrap().id.clone();
+        p.set_cue_osc_address(&id,"/first").unwrap();
+        p.folders[0].edit_locked = true;
+        p.set_cue_osc_address(&id,"/second").unwrap();
+        p.load_midi_osc_bindings(false);
+        assert_eq!(p.midi_cue_in("main",&control).unwrap().osc_address,"/first");
+        assert_eq!(p.midi_cue_in("other",&control).unwrap().osc_address,"/second");
     }
 
     #[test]

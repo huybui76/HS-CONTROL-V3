@@ -56,6 +56,8 @@ pub struct ResolumeClip {
     pub file: Option<String>,
     pub trigger_style: Option<TriggerStyle>,
     pub unique_id: Option<u64>,
+    /// Clip video opacity is driven by Arena’s timeline.
+    pub timeline_opacity: bool,
 }
 
 /// The whole composition, plus why it is empty when it is.
@@ -100,7 +102,7 @@ fn parse_composition(xml: &str) -> Result<CompositionMap, String> {
     reader.config_mut().trim_text(true);
     let mut map = CompositionMap::default();
     let mut depth = 0usize;
-    let mut in_params = Vec::new();
+    let mut path = Vec::new();
     let mut active_deck = 0u16;
     let mut next_deck = 0u16;
     let mut deck = None;
@@ -148,6 +150,7 @@ fn parse_composition(xml: &str) -> Result<CompositionMap, String> {
                                     duration_secs: 0.0,
                                     file: None,
                                     trigger_style: None,
+                                    timeline_opacity: false,
                                     unique_id: xml_attr(ev, "uniqueId")
                                         .and_then(|v| v.parse().ok()),
                                 },
@@ -155,7 +158,7 @@ fn parse_composition(xml: &str) -> Result<CompositionMap, String> {
                             ));
                         }
                     }
-                    "Param" | "ParamChoice" if in_params.last() == Some(&true) => {
+                    "Param" | "ParamChoice" if path.last() == Some(&"Params") => {
                         let param = xml_attr(ev, "name").unwrap_or_default();
                         let value = xml_attr(ev, "value").unwrap_or_default();
                         let style = matches!(
@@ -182,6 +185,13 @@ fn parse_composition(xml: &str) -> Result<CompositionMap, String> {
                             }
                         }
                     }
+                    "PhaseSourceTimeline" => {
+                        if let Some((start, clip, _)) = &mut open {
+                            if path[*start + 1..] == ["VideoTrack", "Params", "Opacity"] {
+                                clip.timeline_opacity = true;
+                            }
+                        }
+                    }
                     "VideoFile" => {
                         if let Some((_, clip, _)) = &mut open {
                             clip.file = xml_attr(ev, "value").filter(|value| !value.is_empty());
@@ -196,13 +206,19 @@ fn parse_composition(xml: &str) -> Result<CompositionMap, String> {
                     _ => {}
                 }
                 if matches!(event, Event::Start(_)) {
-                    in_params.push(name.as_ref() == "Params");
+                    path.push(match name.as_ref() {
+                        "VideoTrack" => "VideoTrack",
+                        "Params" => "Params",
+                        "ParamRange" if open.is_some() && path.ends_with(&["VideoTrack", "Params"])
+                            && xml_attr(ev, "name").as_deref() == Some("Opacity") => "Opacity",
+                        _ => "",
+                    });
                     depth += 1;
                 }
             }
             Event::End(ev) => {
                 depth = depth.saturating_sub(1);
-                in_params.pop();
+                path.pop();
                 match ev.local_name().as_ref() {
                     "Clip" if open.as_ref().is_some_and(|(start, _, _)| *start == depth) => {
                         let (_, clip, inherits) = open.take().unwrap();

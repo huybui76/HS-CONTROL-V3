@@ -197,6 +197,38 @@ impl Project {
         }
     }
 
+    pub fn song_locked(&self, id: &str) -> bool {
+        self.folders.iter().any(|f| f.edit_locked && f.id == id)
+    }
+
+    pub fn cue_locked(&self, id: &str) -> bool {
+        self.cues.get(id).and_then(|c| c.folder_id.as_deref()).is_some_and(|song| self.song_locked(song))
+    }
+
+    /// Compare just protected song contents. Selection, transport and changes to
+    /// unrelated songs remain available, even when a different song is locked.
+    pub fn preserves_locks(&self, before: &Self) -> bool {
+        let locked: std::collections::HashSet<_> = before.folders.iter()
+            .filter(|f| f.edit_locked).map(|f| f.id.as_str()).collect();
+        if locked.is_empty() { return true; }
+        for old in before.folders.iter().filter(|f| f.edit_locked) {
+            let Some(new) = self.folders.iter().find(|f| f.id == old.id) else { return false };
+            let mut normalized = old.clone();
+            normalized.offset_frames = new.offset_frames;
+            if new != &normalized || old.timecode_offset(before.offset_frames) != new.timecode_offset(self.offset_frames) {
+                return false;
+            }
+        }
+        let protected = |id: Option<&str>| id.is_some_and(|id| locked.contains(id));
+        let cue = |entry: &(&String,&Cue)| protected(entry.1.folder_id.as_deref());
+        let item = |entry: &(&String,&CueInstance)| locked.contains(entry.1.folder_id.as_str());
+        let clip = |entry: &(&String,&Clip)| protected(entry.1.folder_id.as_deref().or(Some(&before.active_folder_id)));
+        self.cues.iter().filter(cue).eq(before.cues.iter().filter(cue))
+            && self.instances.iter().filter(item).eq(before.instances.iter().filter(item))
+            && self.clips.iter().filter(clip).eq(before.clips.iter().filter(clip))
+    }
+
+
     pub fn active_folder(&self) -> Option<&Folder> {
         self.folders.iter().find(|f| f.id == self.active_folder_id)
     }
@@ -282,7 +314,7 @@ impl Project {
         let mut changed = false;
         for f in &mut self.folders {
             for t in &mut f.tracks {
-                if t.kind == crate::model::TrackKind::Record && t.name.trim() != t.id.to_uppercase() {
+                if t.kind == crate::model::TrackKind::Record && !t.name.starts_with("FX · ") && t.name.trim() != t.id.to_uppercase() {
                     let want = t.id.to_uppercase();
                     if t.name != want { t.name = want; changed = true; }
                 }
@@ -464,6 +496,41 @@ impl Project {
         true
     }
 
+    /// IDs and display names, in timeline order. Include hidden/disabled blocks
+    /// and legacy clips with no folder, just as the timeline does.
+    pub fn empty_lanes(&self, song: &str) -> Vec<(String, String)> {
+        let Some(folder) = self.folders.iter().find(|f| f.id == song) else { return vec![] };
+        let defaults = Folder::new("_", "_").with_default_tracks();
+        let protected: std::collections::HashSet<_> = defaults.tracks.iter().map(|t| t.id.as_str())
+            .chain(self.instances.values().filter(|i| i.folder_id == song).map(|i| i.track.as_str()))
+            .chain(self.clips.values().filter(|c| c.folder_id.as_deref().unwrap_or(song) == song)
+                .map(|c| c.track.as_str()))
+            .chain(self.midi_lanes.iter().filter(|l| l.folder_id == song).map(|l| l.track.as_str()))
+            .map(str::to_ascii_lowercase).collect();
+        folder.tracks.iter().filter(|t| !t.locked && !protected.contains(&t.id.to_ascii_lowercase()))
+            .take(folder.tracks.len().saturating_sub(1))
+            .map(|t| (t.id.clone(), t.name.clone())).collect()
+    }
+
+    /// Recheck under the project lock. A new recording or a song switch while
+    /// the dialog is open must invalidate the whole operation.
+    pub fn clean_empty_lanes(&mut self, song: &str, confirmed: &[(String,String)]) -> Result<(), String> {
+        if song != self.active_folder_id || confirmed.is_empty() || self.empty_lanes(song) != confirmed {
+            return Err("Bài hoặc danh sách lane đã thay đổi. Hãy mở lại Dọn lane.".into());
+        }
+        let ids: std::collections::HashSet<_> = confirmed.iter().map(|(id,_)| id.to_ascii_lowercase()).collect();
+        let folder = self.folders.iter_mut().find(|f| f.id == song).ok_or("Không tìm thấy bài")?;
+        folder.tracks.retain(|t| !ids.contains(&t.id.to_ascii_lowercase()));
+        // Clear only the old row assignment. Keep the binding and cue intact.
+        for c in self.cues.values_mut().filter(|c| c.folder_id.as_deref() == Some(song)) {
+            if c.midi_track.as_ref().is_some_and(|id| ids.contains(&id.to_ascii_lowercase())) {
+                c.midi_track = None;
+            }
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
     /// Remove a lane from the active song.
     pub fn remove_lane(&mut self, lane: &str) -> bool {
         let song = self.active_folder_id.clone();
@@ -490,7 +557,7 @@ impl Project {
 
     pub fn lane_locked_in(&self, song: &str, lane: &str) -> bool {
         self.folders.iter().find(|f| f.id == song)
-            .map(|f| f.is_lane_locked(lane))
+            .map(|f| f.edit_locked || f.is_lane_locked(lane))
             .unwrap_or(false)
     }
 
@@ -811,6 +878,7 @@ impl Project {
     /// Update the binding and the cue addresses consumed by playback and the UI.
     /// Returns every affected cue so callers can update learned metadata too.
     pub fn set_cue_osc_address(&mut self, id: &str, address: &str) -> Result<Vec<String>, ProjectError> {
+        if self.cue_locked(id) { return Err(ProjectError::Invalid("Bài đang khóa".into())); }
         let address = address.trim();
         if !address.is_empty() && !address.starts_with('/') {
             return Err(ProjectError::Invalid(format!("OSC address must start with '/': {address:?}")));
@@ -826,6 +894,7 @@ impl Project {
         }
         let mut changed = Vec::new();
         for cue in self.cues.values_mut() {
+            if self.folders.iter().any(|f| f.edit_locked && cue.folder_id.as_ref() == Some(&f.id)) { continue; }
             if cue.id == id || key.as_ref().is_some_and(|key| cue.midi_key.as_ref() == Some(key)) {
                 if cue.osc_address != address {
                     use crate::model::cue::{CueMode, ModeSource};
@@ -834,6 +903,7 @@ impl Project {
                         cue.mode_source = ModeSource::Default;
                         cue.mode_observation = None;
                     }
+                    cue.rename_after_clip(address);
                     cue.osc_address = address.to_owned();
                 }
                 changed.push(cue.id.clone());
@@ -868,6 +938,7 @@ impl Project {
 
     fn sync_midi_osc_addresses(&mut self) {
         for cue in self.cues.values_mut() {
+            if self.folders.iter().any(|f| f.edit_locked && cue.folder_id.as_ref() == Some(&f.id)) { continue; }
             if let Some(binding) = self.midi_osc_bindings.iter()
                 .find(|binding| cue.midi_key.as_ref() == Some(&binding.key))
             {
@@ -962,6 +1033,7 @@ impl Project {
         address: &str,
         name: Option<&str>,
     ) -> Option<String> {
+        if self.song_locked(song) { return None; }
         let address = address.trim();
         let is_clip = address.starts_with('/') && address.ends_with("/connect")
             && clip_position_label(address).is_some();
@@ -981,6 +1053,7 @@ impl Project {
     }
 
     pub fn cue_for_inbound_opacity(&mut self, song: &str, address: &str, value: u16) -> Option<String> {
+        if self.song_locked(song) { return None; }
         let target = crate::osc_in::ResolumeOpacity::from_address(address)?;
         if let Some(cue) = self.cue_for_address_in(song, address) {
             return Some(cue.id.clone());
@@ -990,6 +1063,7 @@ impl Project {
     }
 
     pub fn cue_for_inbound_effect_button(&mut self, song: &str, address: &str, args: &[OscArg]) -> Option<String> {
+        if self.song_locked(song) { return None; }
         if let Some(cue) = self.cue_for_address_in(song, address) {
             return Some(cue.id.clone());
         }
@@ -1309,6 +1383,7 @@ impl Project {
             cue_id: None,
             media_id: Some(media_id.to_string()),
             source_in_secs: 0.0,
+            gain_db: 0.0,
             source_out_secs: Some(media.duration_secs.max(0.0)),
             note: String::new(),
             hidden: false,
@@ -1560,14 +1635,39 @@ fn milli_of(v: u8) -> u16 {
 }
 
 
-/// A command address that still deserves a cue when Resolume reports it.
-///
-/// The operator pressed something in Resolume and expects it on the timeline, even
-/// though it is not a clip: clearing a layer and disconnecting everything are real
-/// stage actions. They arrive without the `/connect` suffix that marks a clip, so
-/// the ordinary clip rule refuses them and they were silently dropped.
+/// Fixed Arena targets only. A /connected status or selected alias is not a press.
+pub fn group_or_column_label(address: &str) -> Option<String> {
+    fn index(s: &str) -> Option<u32> {
+        if !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        s.parse().ok().filter(|n| *n > 0)
+    }
+    let mut parts = address.trim().strip_prefix("/composition/")?.split('/');
+    let label = match parts.next()? {
+        "columns" => {
+            let column = index(parts.next()?)?;
+            if parts.next()? != "connect" { return None; }
+            format!("Column {column}")
+        }
+        "groups" => {
+            let group = index(parts.next()?)?;
+            match parts.next()? {
+                "disconnectlayers" => format!("Group {group} · Ngắt group"),
+                "columns" => {
+                    let column = index(parts.next()?)?;
+                    if parts.next()? != "connect" { return None; }
+                    format!("Group {group} · Column {column}")
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    parts.next().is_none().then_some(label)
+}
+
 pub fn command_address_label(address: &str) -> Option<String> {
     let a = address.trim();
+    if let Some(label) = group_or_column_label(a) { return Some(label); }
     if a == "/composition/disconnectall" {
         return Some("Ngắt tất cả clip".to_string());
     }
@@ -1588,16 +1688,7 @@ pub fn is_command_address(address: &str) -> bool {
     command_address_label(address).is_some()
 }
 
-/// The operator-facing position of a clip address: `Layer 1 · Column 4 · Clip 4`.
-///
-/// This is the name a MIDI- or OSC-created cue gets, and the one the Inspector
-/// shows under "TÊN (TỪ MAPPING RESOLUME)". The three numbers are the same number
-/// twice by construction — Resolume addresses clips by column, and a clip sits in
-/// exactly one column — so the repetition is information, not a bug: it is the
-/// vocabulary the operator sees in Resolume itself.
-///
-/// Returns `None` for anything that is not a clip address, so the caller can fall
-/// back to the raw path rather than inventing a position.
+/// A clip's index is its column, so a clip label needs only layer and clip.
 pub fn clip_position_label(address: &str) -> Option<String> {
     let parts: Vec<&str> = address.trim().split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() < 5 || parts[0] != "composition" || parts[1] != "layers" || parts[3] != "clips" {
@@ -1605,7 +1696,7 @@ pub fn clip_position_label(address: &str) -> Option<String> {
     }
     let layer: u32 = parts[2].parse().ok()?;
     let column: u32 = parts[4].parse().ok()?;
-    Some(format!("Layer {layer} · Column {column} · Clip {column}"))
+    Some(format!("Layer {layer} · Clip {column}"))
 }
 
 /// A readable name for a Resolume address, used when the `.avc` table has none.
@@ -2542,6 +2633,46 @@ mod lane_ops_tests {
     }
 
     #[test]
+    fn cleanup_only_removes_confirmed_empty_extra_lanes() {
+        let mut p = project();
+        p.add_folder("other", "Other").unwrap();
+        for f in &mut p.folders {
+            for k in [TrackKind::Video, TrackKind::Audio, TrackKind::Record, TrackKind::Record] {
+                f.add_lane(k).unwrap();
+            }
+        }
+        p.set_lane_locked_in("main","r3",true);
+        let mut clip = Clip::new("audio","A2",0,20);
+        clip.folder_id = Some("main".into());
+        p.clips.insert(clip.id.clone(),clip);
+        p.cues.get_mut("q1").unwrap().midi_track = Some("r2".into());
+        let expected = p.empty_lanes("main");
+        assert_eq!(expected, vec![("v4".into(),"V4".into()), ("r2".into(),"R2".into())]);
+        assert!(p.clean_empty_lanes("main",&expected).is_err());
+        p.active_folder_id = "main".into();
+        let other = p.folders[1].clone();
+        let before = p.clone();
+        assert!(p.clean_empty_lanes("other", &expected).is_err());
+        assert!(p.clean_empty_lanes("main",&expected[..1]).is_err());
+        assert_eq!(p, before);
+        let block = p.instances.get_mut("i-v2").unwrap();
+        block.track = "V4".into();
+        block.hidden = true;
+        block.enabled = false;
+        assert!(p.clean_empty_lanes("main",&expected).is_err());
+        assert_eq!(p.empty_lanes("main"),expected[1..]);
+        p.instances.get_mut("i-v2").unwrap().track = "v2".into();
+        let instances = p.instances.clone();
+        p.clean_empty_lanes("main",&expected).unwrap();
+        assert_eq!(p.instances,instances);
+        assert_eq!(p.clips,before.clips);
+        assert_eq!(p.folders[1],other);
+        assert_eq!(p.folders[0].tracks.len(),7);
+        assert!(p.cues["q1"].midi_track.is_none());
+        assert!(p.empty_lanes("main").is_empty());
+    }
+
+    #[test]
     fn deleting_a_cue_lane_removes_only_its_instances() {
         let mut p = project();
         assert!(p.remove_lane("v2"));
@@ -2870,6 +3001,28 @@ mod song_identity_tests {
 
     /// Bug 3: a second song must not be blocked by the first song's binding.
     #[test]
+    fn binding_a_fader_renames_only_automatic_names_across_songs() {
+        let mut p = Project::new("Fader");
+        p.add_folder("second", "Second").unwrap();
+        let key = crate::model::MidiControlKey::new("K", 1, crate::model::MidiControlKind::ControlChange, 7);
+        for (id, song, name) in [("a", "main", key.cue_name()), ("b", "second", "My fader".into())] {
+            let mut cue = crate::model::Cue::new(id, name);
+            cue.midi_key = Some(key.clone());
+            p.add_cue_to_folder(cue, song).unwrap();
+        }
+        for (address, name) in [
+            ("/composition/layers/2/video/opacity", "Layer 2 · Opacity"),
+            ("/composition/layers/16/clips/1/connect", "Layer 16 · Clip 1"),
+            ("", "MIDI CC7 (7) · ch1"),
+        ] {
+            p.set_cue_osc_address("a", address).unwrap();
+            assert_eq!(p.cues["a"].name, name);
+            assert_eq!(p.cues["b"].name, "My fader");
+            assert_eq!(p.cues["b"].osc_address, address);
+        }
+    }
+
+    #[test]
     fn a_key_bound_in_one_song_is_found_for_the_next_song() {
         let mut p = Project::new("t");
         let key = crate::model::midi_capture::MidiControlKey::new(
@@ -2953,10 +3106,10 @@ mod song_identity_tests {
         // The operator's label, and the name a MIDI/OSC cue is given.
         assert_eq!(
             clip_position_label("/composition/layers/1/clips/4/connect").as_deref(),
-            Some("Layer 1 · Column 4 · Clip 4"));
+            Some("Layer 1 · Clip 4"));
         assert_eq!(
             clip_position_label("/composition/layers/12/clips/3/connected").as_deref(),
-            Some("Layer 12 · Column 3 · Clip 3"));
+            Some("Layer 12 · Clip 3"));
         // Anything that is not a clip address has no position, so the caller can
         // fall back instead of inventing one.
         assert_eq!(clip_position_label("/composition/columns/2/connect"), None);
@@ -2970,7 +3123,7 @@ mod song_identity_tests {
         let song = p.active_folder_id.clone();
         let id = p.cue_for_inbound_connect(
             &song, "/composition/layers/2/clips/5/connect", Some("3D sóng")).unwrap();
-        assert_eq!(p.cues[&id].name, "Layer 2 · Column 5 · Clip 5");
+        assert_eq!(p.cues[&id].name, "Layer 2 · Clip 5");
     }
 
     #[test]

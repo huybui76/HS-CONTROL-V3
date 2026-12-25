@@ -1,13 +1,13 @@
 // What a Resolume-style OSC address points at, for the operator.
 //
 // A cue's address is a technical string; the same information is worth reading at
-// a glance ("Layer 2 · Column 2 · Clip 2"). Everything here is derived from the
+// a glance ("Layer 2 · Clip 2"). Everything here is derived from the
 // address itself — nothing is stored in the document, so it cannot drift.
 
 export interface OscTargetInfo {
-  /** `Layer 2 · Column 2 · Clip 2`, or '' when the address is not understood. */
+  /** `Layer 2 · Clip 2`, or '' when the address is not understood. */
   full: string;
-  /** `L2 Col2 C2`, for cue blocks too narrow for the long form. */
+  /** `L2:2`, for cue blocks too narrow for the long form. */
   short: string;
   /** One pill per part, for the inspector. */
   chips: string[];
@@ -19,21 +19,39 @@ export function describeOscTarget(address: string): OscTargetInfo {
   const a = (address ?? '').trim();
   if (!a) return EMPTY;
 
+  const fader = a.match(/^\/composition(?:\/(layers|groups)\/(\d+)(?:\/clips\/(\d+))?)?\/(?:video\/(?:effects\/([^/]+)\/)?(opacity)|(master))$/);
+  if (fader) {
+    const [, scope, index, clip, effect, opacity] = fader;
+    const group = scope === 'groups';
+    const chips = [scope ? `${group ? 'Group' : 'Layer'} ${index}` : 'Composition'];
+    let short = scope ? `${group ? 'G' : 'L'}${index}` : 'COMP';
+    if (clip) { chips.push(`Clip ${clip}`); short += `:${clip}`; }
+    if (effect) { chips.push(effect); short += ' ' + effect; }
+    chips.push(opacity ? 'Opacity' : 'Master');
+    return { full: chips.join(' · '), short: short + (opacity ? ' OP' : ' M'), chips };
+  }
+
   let m = a.match(/^\/composition\/layers\/(\d+)\/clips\/(\d+)\/(?:connect|disconnect)$/);
   if (m) {
-    const layer = Number(m[1]);
-    const column = Number(m[2]);
-    return {
-      full: `Layer ${layer} · Column ${column} · Clip ${column}`,
-      short: `L${layer} Col${column} C${column}`,
-      chips: [`Layer ${layer}`, `Column ${column}`, `Clip ${column}`],
-    };
+    const chips = [`Layer ${Number(m[1])}`, `Clip ${Number(m[2])}`];
+    return { full: chips.join(' · '), short: `L${Number(m[1])}:${Number(m[2])}`, chips };
+  }
+
+  m = a.match(/^\/composition\/groups\/([1-9]\d*)\/columns\/([1-9]\d*)\/connect$/);
+  if (m) {
+    const chips = [`Group ${m[1]}`, `Column ${m[2]}`];
+    return { full: chips.join(' · '), short: `G${m[1]}:C${m[2]}`, chips };
+  }
+
+  m = a.match(/^\/composition\/groups\/([1-9]\d*)\/disconnectlayers$/);
+  if (m) {
+    return { full: `Group ${m[1]} · Ngắt group`, short: `Ngắt G${m[1]}`, chips: [`Group ${m[1]}`, 'Ngắt group'] };
   }
 
   m = a.match(/^\/composition\/columns\/(\d+)\/(?:connect|disconnect)$/);
   if (m) {
     const column = Number(m[1]);
-    return { full: `Column ${column}`, short: `Col${column}`, chips: [`Column ${column}`] };
+    return { full: `Column ${column}`, short: `COL${column}`, chips: [`Column ${column}`] };
   }
 
   m = a.match(/^\/composition\/layers\/(\d+)\/(?:connect|disconnect)$/);
@@ -52,18 +70,10 @@ export function describeOscTarget(address: string): OscTargetInfo {
 /** How much of a cue block's label fits, given its drawn size. */
 export type CueLabelMode = 'two-full' | 'two-short' | 'short-only' | 'name-only';
 
-/** Below this width a name has no room left, so the position stands in. */
-export const NAME_MIN_PX = 26;
-
-/**
- * Pick the label layout for a cue block.
- *
- * The name is what the operator reads, so it survives every width it can. The
- * clip position is the second line of a tall block, and only replaces the name
- * when the block is too narrow to show even a couple of characters of it.
- */
+/** Prefer a complete position to a clipped automatic name. */
 export function cueLabelMode(width: number, height: number, info: OscTargetInfo): CueLabelMode {
-  if (height >= 30 && width >= 96 && info.full) return width >= 190 ? 'two-full' : 'two-short';
-  if (width < NAME_MIN_PX && info.short) return 'short-only';
+  if (!info.full) return 'name-only';
+  if (width < 96) return 'short-only';
+  if (height >= 30) return width >= 190 ? 'two-full' : 'two-short';
   return 'name-only';
 }

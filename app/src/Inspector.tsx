@@ -35,6 +35,7 @@ function SyncedInput({
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const shown = draft ?? value;
+  const cancelled = useRef(false);
   return (
     <input className={className} data-testid={testid} disabled={disabled} title={title}
            spellCheck={spellCheck}
@@ -42,6 +43,7 @@ function SyncedInput({
            onChange={(e) => setDraft(e.target.value)}
            onFocus={(e) => { setDraft(e.target.value); e.target.select(); }}
            onBlur={() => {
+             if (cancelled.current) { cancelled.current = false; return; }
              if (draft === null) return;
              const raw = draft;
              setDraft(null);
@@ -50,11 +52,71 @@ function SyncedInput({
            onKeyDown={(e) => {
              if (e.key === 'Enter') { (e.target as HTMLInputElement).blur(); }
              else if (e.key === 'Escape') {
+               cancelled.current = true;
                // Abandon the draft: show the document again, change nothing.
                setDraft(null);
                (e.target as HTMLInputElement).blur();
              }
            }} />
+  );
+}
+
+function ClipGain({ db, save, invalid }: {
+  db: number; save: (value: number) => void; invalid: () => void;
+}) {
+  // Keep a drag local until release so it produces a single undo step.
+  const [draft, setDraft] = useState<number | null>(null);
+  const shown = draft ?? db;
+  const commit = (value: number) => {
+    setDraft(null);
+    if (!Number.isFinite(value) || value < -60 || value > 12) return invalid();
+    if (value !== db) save(value);
+  };
+  return (
+    <div className="cueinsp-row clip-gain">
+      <span className="cueinsp-lbl">Âm lượng</span>
+      <input type="range" min="-60" max="12" step="0.1" value={shown}
+             data-testid="audio-gain-slider" aria-label="Âm lượng clip nhạc"
+             title="Thả để áp dụng · −60 dB tắt tiếng"
+             onChange={e => setDraft(e.currentTarget.valueAsNumber)}
+             onPointerUp={e => commit(e.currentTarget.valueAsNumber)}
+             onPointerCancel={() => setDraft(null)}
+             onKeyUp={e => { if (draft !== null) commit(e.currentTarget.valueAsNumber); }}
+             onBlur={e => { if (draft !== null) commit(e.currentTarget.valueAsNumber); }} />
+      <SyncedInput className="cueinsp-in" testid="audio-gain" value={shown.toFixed(1)}
+                   title="Nhập từ −60 đến +12 dB"
+                   onCommit={raw => commit(raw.trim() ? Number(raw.trim().replace(',', '.')) : NaN)} />
+      <span className="cueinsp-dtext">{shown === -60 ? 'dB · Tắt tiếng' : 'dB'}</span>
+      <button type="button" className="cueinsp-ghost" data-testid="audio-gain-reset"
+              title="Trả về âm lượng gốc" onClick={() => commit(0)}>0 dB</button>
+    </div>
+  );
+}
+
+function formatOscFloat(value: number): string {
+  if (Object.is(value, -0)) return '-0';
+  // Nine significant digits suffice to reproduce any finite float32.
+  for (let digits = 1; digits <= 9; digits++) {
+    const candidate = Number(value.toPrecision(digits));
+    if (Math.fround(candidate) === value) return String(candidate);
+  }
+  return String(value);
+}
+
+function OscFloatInput({ value, testid, onValueChange }: {
+  value: number;
+  testid: string;
+  onValueChange: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <input type="number" step={0.01} data-testid={testid}
+           value={draft ?? formatOscFloat(value)}
+           onChange={({ currentTarget: input }) => {
+             setDraft(input.value);
+             if (!input.validity.badInput) onValueChange(Number(input.value));
+           }}
+           onBlur={() => setDraft(null)} />
   );
 }
 
@@ -87,10 +149,11 @@ interface Props {
   /** The audio clip whose properties are being edited, when one is selected. */
   audio?: AudioClipDto | null;
   /** Write one field of an audio clip (source in/out comes from trim). */
-  onAudioField?: (id: string, field: string, value: unknown) => void;
+  onAudioField?: (id: string, field: string, value: number) => void | Promise<void>;
   /** Project frame rate: length and timecode rows must use the real rate. */
   fps?: number;
   dropFrame?: boolean;
+  songLocked?: boolean;
   instanceLocked?: boolean;
   /** Blocks in the current multi-selection, for the colour row. */
   multi?: { ids: string[]; color: string | null };
@@ -131,7 +194,7 @@ function modeSourceText(cue: Cue): string {
 }
 
 export default function Inspector({
-  mode, cue, instance, audio, midiModeLearn, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp, instanceLocked, dropFrame = false,
+  mode, cue, instance, audio, midiModeLearn, onAudioField, count, outputs, song, multi, onMultiColor, onChanged, fps: fpsProp, songLocked, instanceLocked, dropFrame = false,
 }: Props) {
   const [err, setErr] = useState('');
   const [name, setName] = useState('');
@@ -273,11 +336,15 @@ export default function Inspector({
   // moves. Showing the cue rows for it was the bug: the operator selected the music
   // and the panel still claimed to be a cue.
   if (mode === 'audio' && audio) {
+    const saveAudio = (field: string, value: number) => {
+      setErr('');
+      Promise.resolve(onAudioField?.(audio.id, field, value)).catch(e => setErr(String(e)));
+    };
     const durSecs = audio.duration_frames / Math.max(1, fps);
     const inSecs = audio.source_in_secs ?? 0;
     const outSecs = audio.source_out_secs ?? inSecs + durSecs;
     return (
-      <section className="cueinsp" data-testid="inspector" data-mode="audio">
+      <section inert={songLocked} className="cueinsp" data-testid="inspector" data-mode="audio">
         <div className="cueinsp-head">
           <span className="cueinsp-vbar audio" />
           <h3>THUỘC TÍNH CUE <span className="mode-badge audio">NHẠC</span></h3>
@@ -289,7 +356,7 @@ export default function Inspector({
         </div>
 
         {!collapsed && (
-          <div className="cueinsp-rows">
+          <div className="cueinsp-rows" key={audio.id}>
             <div className="cueinsp-row">
               <span className="cueinsp-lbl">Tên clip nhạc</span>
               <input className="cueinsp-in grow" data-testid="audio-name" readOnly
@@ -297,8 +364,23 @@ export default function Inspector({
             </div>
             <div className="cueinsp-row">
               <span className="cueinsp-lbl">Thời điểm kích hoạt</span>
-              <input className="cueinsp-in" data-testid="audio-start" readOnly
-                     value={tc(audio.start_frame, fps)} />
+              <SyncedInput className="cueinsp-in" testid="audio-start"
+                           value={formatSmpte(audio.start_frame, fps, dropFrame)}
+                           title="Nhập HH:MM:SS:FF hoặc MM:SS · Enter để áp dụng"
+                           onCommit={raw => {
+                             const parts = raw.trim().split(/[:;]/);
+                             if (parts.length < 2 || parts.length > 4 || parts.some(p => !/^\d{1,2}$/.test(p))) {
+                               setErr('Nhập HH:MM:SS:FF, HH:MM:SS hoặc MM:SS.');
+                               return;
+                             }
+                             if (parts.length === 2) parts.unshift('00');
+                             if (parts.length === 3) parts.push('00');
+                             const fields = parts.map(p => p.padStart(2, '0'));
+                             const label = fields.slice(0, 3).join(':') + (dropFrame ? ';' : ':') + fields[3];
+                             const frame = parseSmpte(label, fps);
+                             if (frame === null) { setErr('Thời điểm kích hoạt không hợp lệ.'); return; }
+                             saveAudio('start_frame', frame);
+                           }} />
               <span className="cueinsp-lbl">Độ dài</span>
               <input className="cueinsp-in" data-testid="audio-duration" readOnly
                      value={tc(audio.duration_frames, fps)} />
@@ -311,7 +393,7 @@ export default function Inspector({
                            value={inSecs.toFixed(2)}
                            onCommit={(raw) => {
                              const v = Number.parseFloat(raw);
-                             if (Number.isFinite(v)) onAudioField?.(audio.id, 'source_in_secs', Math.max(0, v));
+                             if (Number.isFinite(v)) saveAudio('source_in_secs', Math.max(0, v));
                            }} />
               <span className="cueinsp-lbl">TRIM OUT</span>
               <SyncedInput className="cueinsp-in" testid="audio-trim-out"
@@ -328,9 +410,11 @@ export default function Inspector({
                                return;
                              }
                              setErr('');
-                             onAudioField?.(audio.id, 'source_out_secs', v);
+                             saveAudio('source_out_secs', v);
                            }} />
             </div>
+            <ClipGain db={audio.gain_db ?? 0} save={v => saveAudio('gain_db', v)}
+                      invalid={() => setErr('Âm lượng phải từ −60 đến +12 dB.')} />
             {err && <div className="cueinsp-err" role="alert">{err}</div>}
             <div className="cueinsp-row">
               <span className="cueinsp-lbl">Nguồn</span>
@@ -351,7 +435,7 @@ export default function Inspector({
   if (mode === 'multi' && multi && multi.ids.length > 0) {
     const ids = multi.ids;
     return (
-      <section className="cueinsp" data-testid="inspector" data-mode="multi">
+      <section inert={songLocked} className="cueinsp" data-testid="inspector" data-mode="multi">
         <div className="cueinsp-head">
           <span className="cueinsp-vbar" />
           <h3>THUỘC TÍNH CUE <span className="mode-badge" data-testid="insp-mode">CỤM</span></h3>
@@ -402,7 +486,7 @@ export default function Inspector({
   // ---- nothing selected: one header row, by design ------------------------
   if (!cue) {
     return (
-      <section className="cueinsp cueinsp-lite" data-testid="inspector">
+      <section inert={songLocked} className="cueinsp cueinsp-lite" data-testid="inspector">
         <div className="cueinsp-head">
           <span className="cueinsp-vbar" />
           <h3>THUỘC TÍNH CUE</h3>
@@ -414,7 +498,7 @@ export default function Inspector({
   const compactH = collapsed ? 26 : undefined;
 
   return (
-    <section className="cueinsp" data-testid="inspector" style={{ height: compactH }}>
+    <section inert={songLocked} className="cueinsp" data-testid="inspector" style={{ height: compactH }}>
       <div className="cueinsp-head">
         <span className="cueinsp-vbar" />
         <h3>THUỘC TÍNH CUE <span className="mode-badge" data-testid="insp-mode">{modeLabel}</span></h3>
@@ -439,7 +523,7 @@ export default function Inspector({
               <span className="cueinsp-lbl">Tên cue</span>
               <input data-testid="cue-name" value={name}
                      onChange={(e) => setName(e.target.value)}
-                     onBlur={() => setShared('name', name)}
+                     onBlur={() => { if (name !== cue.name) setShared('name', name); }}
                      onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
             </div>
             <div className="cueinsp-field cueinsp-grow-time">
@@ -524,8 +608,11 @@ export default function Inspector({
                     ) : a.type === 'string' ? (
                       <input data-testid={`arg-value-${i}`} value={String(a.value)}
                              onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: e.target.value } as OscArgValue : x)))} />
+                    ) : a.type === 'float' ? (
+                      <OscFloatInput key={`${instance?.id ?? cue.id}:${i}`} value={a.value} testid={`arg-value-${i}`}
+                                     onValueChange={(value) => void setArgs(args.map((x, k) => (k === i ? { type: 'float', value } : x)))} />
                     ) : (
-                      <input type="number" step={a.type === 'float' ? 0.01 : 1}
+                      <input type="number" step={1}
                              data-testid={`arg-value-${i}`} value={Number(a.value)}
                              onChange={(e) => void setArgs(args.map((x, k) => (k === i ? { ...x, value: Number(e.target.value) } as OscArgValue : x)))} />
                     )}
@@ -559,7 +646,6 @@ export default function Inspector({
                 <span className="cueinsp-chips">
                   {target.chips.map((c) => <i key={c}>{c}</i>)}
                 </span>
-                <span className="cueinsp-dtext">= {target.full}</span>
               </>
             ) : (
               <span className="cueinsp-dtext muted">
@@ -660,7 +746,11 @@ export default function Inspector({
             <div className="cueinsp-row cueinsp-env" data-testid="cue-envelope-row">
               <EnvelopeEditor
                 key={instance.id}
-                title={cue.name}
+                title={target.full || cue.name}
+                original={instance.original_envelope}
+                onApply={(points, expected, edited) => write(() => points
+                  ? api.setInstanceField(instance.id, 'simplify_envelope', {expected, points, edited})
+                  : api.setInstanceField(instance.id, 'restore_envelope', true))}
                 readOnly={instanceLocked}
                 points={(instance.envelope ?? []) as EnvPointDto[]}
                 durationFrames={instance.duration_frames}

@@ -10,7 +10,7 @@ import {
 import type { CSSProperties } from 'react';
 import type { Cue, CueInstance, AudioClipDto, LaneInfo, EnvPointDto } from './api';
 import { followScroll } from './miniTimecode';
-import { TRACKS, ITEM_DRAG_SENSITIVITY, isCueLane, laneIndexOf, peakBinForClip, rulerLabel, rulerStepFrames } from './uiFormat';
+import { TRACKS, CUE_DRAG_SENSITIVITY, ITEM_DRAG_SENSITIVITY, isCueLane, laneIndexOf, peakBinForClip, rulerLabel, rulerStepFrames } from './uiFormat';
 import { overlapSpans, wheelScroll } from './timelineInteraction';
 import { envelopeCurve, moveEnvelopePoint, normaliseEnvelope, trackEnvelopeDrag } from './envelope';
 import { cueLabelMode, describeOscTarget } from './oscTarget';
@@ -74,7 +74,7 @@ function mixHex(hex: string, target: number, t: number): string {
 function floatGraph(x: number, y: number, w: number, h: number, duration: number) {
   const pad = w >= 24 ? 8 : Math.min(3, w / 4);
   const left = x + pad, right = x + w - pad;
-  const top = y + (h >= 38 ? 18 : 7), bottom = y + h - 7;
+  const top = y + (w >= 24 ? 18 : 7), bottom = y + h - 7;
   const end = Math.max(0, duration - 1);
   return { left, right, top, bottom, end, handles: w >= 40 && bottom - top >= 9,
     px: (at: number) => left + Math.min(end, at) / Math.max(1, end) * (right - left),
@@ -95,6 +95,7 @@ interface Props {
   /** True when the song being drawn is the one actually playing. */
   isPlayingSong?: boolean;
   followPlayhead?: boolean;
+  advanceCount?: number;
   selected: Set<string>;
   onSelect: (s: Set<string>) => void;
   onSeek: (frame: number) => void;
@@ -114,7 +115,7 @@ interface Props {
     target: { id: string | null; frame: number; track: string | null }) => void;
   /** Create a cue and place it at the clicked frame and lane. */
   onAddCueAt?: (frame: number, track: string) => void;
-  onMoveInstance?: (id: string, frame: number, track?: string) => void;
+  onMoveInstance?: (id: string, frame: number, track?: string) => void | Promise<void>;
   /** A cue definition dropped from the sidebar. */
   onDropCue?: (cueId: string, frame: number, track: string) => void;
   /** A Music-library file dropped from the library. */
@@ -138,26 +139,28 @@ interface Props {
    */
   onNudgeGroup?: (ids: string[], dFrames: number, dLanes: number) => void;
   /** Cut a block at a frame, keeping only what precedes it. */
+  onSplit?: (id: string, frame: number) => void;
   onCutAfter?: (id: string, frame: number) => void;
   /** Armed tool, owned by the App layer. */
-  tool?: 'select' | 'cut';
+  tool?: 'select' | 'cut' | 'split';
   /** Trim a cue appearance from one edge (audio uses `onTrim`). */
   onTrimCue?: (id: string, edge: 'left' | 'right', frame: number, commit?: boolean) => void;
 }
 
 export default function Timeline({
-  cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, followPlayhead = false,
+  cues, instances, clips, peaks = {}, frame, fps, isPlayingSong = true, followPlayhead = false, advanceCount,
   selected, onSelect, onSeek, onEnvelopeChange,
 
 
   clipboardCount = 0, pxPerFrame: pxProp, onPxPerFrame, rowHeight: rowProp, onTrim,
-  onTrimCue, onCutAfter, tool: toolProp, onContextAction, onAddCueAt, onMoveInstance, onDropCue, onDropAudio,
+  onTrimCue, onCutAfter, onSplit, tool: toolProp, onContextAction, onAddCueAt, onMoveInstance, onDropCue, onDropAudio,
   lanes, onRemoveLane, onToggleLaneLock, onMoveAudio, onNudgeGroup,
 }: Props) {
   const cv = useRef<HTMLCanvasElement | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const [pxLocal, setPxLocal] = useState(4);
   const [scrollFrames, setScrollFrames] = useState(0);
+  useEffect(() => { setScrollFrames(0); }, [advanceCount]);
   /** Elastic overshoot while the wheel is past the first/last lane. */
   const [over, setOver] = useState(0);
   const overTimer = useRef<number | null>(null);
@@ -182,18 +185,18 @@ export default function Timeline({
       return i < 0 ? 0 : i;
     },
     [tracks]);
-  /**
-   * Per-lane heights. Audio lanes are 60% taller so the waveform is readable;
-   * every other lane follows the toolbar's px/row.
-   */
-  const laneHs = useMemo(
-    () => laneHeights(tracks.map((t) => (t.kind === 'audio' ? 'audio' : 'other')), rowH),
-    [tracks, rowH]);
+  // The graph needs its own label strip even at the minimum row zoom.
+  const laneHs = useMemo(() => {
+    const heights = laneHeights(tracks.map(t => t.kind === 'audio' ? 'audio' : 'other'), rowH);
+    const faders = new Set(instances.filter(i => i.mode === 'float' && i.envelope?.length).map(i => i.track));
+    return heights.map((h, index) => faders.has(tracks[index].id) ? Math.max(h, 36) : h);
+  }, [tracks, rowH, instances]);
   /** One geometry object for drawing and hit-testing, so they cannot disagree. */
   const view = useMemo(
     () => ({ pxPerFrame, scrollFrames, rowH, rowHs: laneHs }),
     [pxPerFrame, scrollFrames, rowH, laneHs]);
   /** Bottom of the last lane: the playhead is drawn only down to here. */
+  const cueLaneIndices = useMemo(() => tracks.flatMap((t, i) => t.kind === "audio" ? [] : [i]), [tracks]);
   const lanesBottom = useMemo(() => {
     const n = tracks.length;
     if (n === 0) return RULER_H;
@@ -205,14 +208,17 @@ export default function Timeline({
     id: string; startX: number; track: string;
     /** Frame the item had when the press started; never mutated during the drag. */
     originFrame: number;
-    /** Both cue and audio items are dragged at reduced horizontal gain. */
     kind: 'cue' | 'audio';
-    /** Last frame the drag reached, committed again on release. */
+    /** Latest local destination. A cue is committed only on release. */
     lastFrame: number;
     lastTrack?: string;
     /** True once the pointer actually moved the item. */
     moved: boolean;
   } | null>(null);
+  const cuePreview = useRef<HTMLDivElement>(null);
+  // Swap canvas and overlay in one React commit, including cancel and failed drops.
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const previewSequence = useRef(0);
   const envelopeDragCleanup = useRef<(() => void) | null>(null);
   useEffect(() => () => envelopeDragCleanup.current?.(), []);
   const [envelopeDraft, setEnvelopeDraft] = useState<{
@@ -433,6 +439,7 @@ export default function Timeline({
 
     // cue appearances
     for (const inst of ordered) {
+      if (inst.id === previewId) continue;
       if (inst.start_frame > f1) break;
       const cue = cueById.get(inst.cue_id);
       if (!cue) continue;
@@ -521,6 +528,13 @@ export default function Timeline({
         ctx.restore();
       }
       ctx.globalAlpha = 1;
+      // Draw inside the block: touching clips each contribute one dark edge.
+      if (!isSel && w >= 3 && h > 10) {
+        const left = Math.round(x), right = Math.round(x + w);
+        ctx.strokeStyle = 'rgba(0, 0, 0, .42)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(left + .5, y + 4.5, right - left - 1, h - 9);
+      }
       if (isSel) { ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.strokeRect(x + 1, y + 5, Math.max(1, w - 2), h - 10); ctx.lineWidth = 1; }
       else if (linkedCues.has(inst.cue_id)) {
         // The cue is picked in the sidebar: ring its blocks so their position is
@@ -538,31 +552,42 @@ export default function Timeline({
         ctx.shadowBlur = 3;
         ctx.shadowOffsetY = 1;
       }
-      // The name is what the operator reads: it is drawn at every width that has
-      // room for it. The clip position takes over only below NAME_MIN_PX, where a
-      // name would be truncated to a character or two.
       const info = describeOscTarget(cue.osc_address);
-      const label = cueLabelMode(w, h, info);
-      ctx.fillStyle = muted ? '#7b787f' : '#ffffff';
-      if (float && points.length) {
-        if (h >= 38 && w >= 28) {
-          ctx.font = '700 10px -apple-system';
-          ctx.fillText(clipText(ctx, cue.name, w - 12), x + 6, y + 14);
+      const graphLabel = float && points.length > 0;
+      const labelX = Math.max(x, HEADER_W) + 4;
+      const fullTag = w >= 120;
+      const tagSpace = !inst.recorded ? 0 : unbound ? (fullTag ? 44 : 10) : inst.mode === 'hold' ? 9 : 0;
+      const room = Math.min(x + w - tagSpace, size.w) - labelX - 3;
+      const layout = cueLabelMode(w, h, info);
+      const twoLines = !graphLabel && cue.name !== info.full && (layout === 'two-full' || layout === 'two-short');
+      const full = cue.name || info.full || cue.osc_address;
+      const baseline = graphLabel ? y + 14 : y + Math.round(h / 2) + (twoLines ? -3 : 3);
+      if (room >= 9 && (!graphLabel || w >= 24)) {
+        ctx.font = '700 10px -apple-system, sans-serif';
+        const compact = info.short && (layout === 'short-only' || ctx.measureText(full).width > room);
+        if (compact) ctx.font = room < 20 ? '700 8px -apple-system, sans-serif' : '700 9px -apple-system, sans-serif';
+        const text = compact ? info.short : clipText(ctx, full, room);
+        const suffix = text.endsWith(' · Opacity') ? 'Opacity' : text.endsWith(' OP') ? 'OP' : '';
+        const prefix = text.slice(0, text.length - suffix.length);
+        const width = ctx.measureText(text).width;
+        // Both parts share the same horizontal scale on narrow blocks.
+        if (width > 0 && width <= room * 1.9) {
+          ctx.save();
+          ctx.translate(labelX, baseline);
+          ctx.scale(Math.min(1, room / width), 1);
+          ctx.fillStyle = muted ? '#7b787f' : '#ffffff';
+          ctx.fillText(prefix, 0, 0);
+          if (suffix) {
+            ctx.fillStyle = muted ? '#778493' : '#99d5ff';
+            ctx.fillText(suffix, ctx.measureText(prefix).width, 0);
+          }
+          ctx.restore();
         }
-      } else if (label === 'short-only') {
-        ctx.font = '700 9px -apple-system';
-        ctx.fillText(info.short, x + 5, y + h / 2 + 3);
-      } else if (label === 'two-full' || label === 'two-short') {
-        ctx.font = '700 11px -apple-system';
-        ctx.fillText(cue.name, x + 5, y + Math.round(h / 2) - 3);
-        ctx.fillStyle = muted ? '#7b787f' : 'rgba(255,255,255,.88)';
-        ctx.font = '10px -apple-system';
-        ctx.fillText(label === 'two-full' ? info.full : info.short, x + 5, y + Math.round(h / 2) + 10);
-      } else {
-        ctx.font = '700 10px -apple-system';
-        // A narrow block still shows the name, shortened with an ellipsis instead
-        // of being clipped mid-glyph by the clip rect above.
-        ctx.fillText(clipText(ctx, cue.name, w - 10), x + 5, y + h / 2 + 3);
+        if (twoLines && !compact) {
+          ctx.fillStyle = muted ? '#7b787f' : 'rgba(255,255,255,.88)';
+          ctx.font = '10px -apple-system, sans-serif';
+          ctx.fillText(layout === 'two-full' ? info.full : info.short, labelX, baseline + 13, room);
+        }
       }
       ctx.restore();
       if (inst.mode !== 'trigger' && !float) {
@@ -573,8 +598,7 @@ export default function Timeline({
         // `P` is Piano (the block's length is the real hold). An unbound block
         // says so in words when there is room, `○` when there is not: it will fire
         // nothing, and that has to be readable without opening the inspector.
-        const room = w >= 62;
-        const tag = unbound ? (room ? 'chưa gán' : '○') : (inst.mode === 'hold' ? 'P' : null);
+        const tag = unbound ? (fullTag ? 'chưa gán' : '○') : (inst.mode === 'hold' ? 'P' : null);
         if (tag) {
           ctx.save();
           ctx.font = '700 8px ui-monospace';
@@ -650,7 +674,9 @@ export default function Timeline({
       arr.push({ start, dur });
       laneSpans.set(lane, arr);
     };
-    for (const i of instances) pushSpan(i.track, i.start_frame, i.duration_frames);
+    for (const i of instances) {
+      if (i.id !== previewId) pushSpan(i.track, i.start_frame, i.duration_frames);
+    }
     for (const c of clips) pushSpan(c.track, c.start_frame, c.duration_frames);
     for (const [lane, spans] of laneSpans) {
       const hits = overlapSpans(spans);
@@ -742,15 +768,15 @@ export default function Timeline({
     // Drop hint: highlight the lane the pointer is over, and refuse visibly when
     // the payload does not belong there.
     // Razor preview: shade the part of the block that a click would remove.
-    if (cutHint) {
+    if (cutHint && tool !== 'select') {
       const lane = laneOfTrack(
         (instances.find((i) => i.id === cutHint.id)?.track)
         ?? (clips.find((c) => c.id === cutHint.id)?.track) ?? '');
       const hy = twLaneTop(lane, view);
       const hh = twHeightOf(lane, view);
       ctx.fillStyle = 'rgba(255,150,58,.20)';
-      ctx.fillRect(cutHint.x, hy + 4, cutHint.w, hh - 8);
-      ctx.strokeStyle = '#ff963a';
+      if (tool === 'cut') ctx.fillRect(cutHint.x, hy + 4, cutHint.w, hh - 8);
+      ctx.strokeStyle = tool === 'split' ? '#55c7ff' : '#ff963a';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(Math.round(cutHint.x) + 0.5, hy + 4);
@@ -789,7 +815,7 @@ export default function Timeline({
     // Report timing without scheduling a render from inside the draw effect.
     if (drawMetric.current) drawMetric.current.textContent = (performance.now() - t0).toFixed(2);
 
-  }, [size, scrollFrames, pxPerFrame, view, frame, selected, fps, xOf, ordered, cueById, linkedCues, ghosts, cutHint, clips, peaks, tracks, lanes, isPlayingSong, dropHint, envelopeDraft]);
+  }, [size, scrollFrames, pxPerFrame, view, frame, selected, fps, xOf, ordered, previewId, cueById, linkedCues, cutHint, tool, clips, peaks, tracks, lanes, isPlayingSong, dropHint, envelopeDraft]);
 
 
   useLayoutEffect(() => {
@@ -942,6 +968,36 @@ export default function Timeline({
     const lane = twLaneOf(y, view);
     return lane >= 0 && lane < tracks.length ? lane : -1;
   };
+  // Only the lightweight overlay moves. No document IPC or timeline redraw on pointermove.
+  const previewCueMove = (x: number, y: number) => {
+    const d = drag.current, el = cuePreview.current;
+    if (!d || d.kind !== 'cue' || !el) return;
+    const frame = twDragFrame(d.originFrame, (x - d.startX) * CUE_DRAG_SENSITIVITY, view);
+    const update = itemDragUpdate({frame:d.lastFrame, track:d.lastTrack ?? d.track},
+      frame, tracks[laneOfY(y)], 'cue');
+    if (!update) return;
+    const lane = laneOfTrack(update.track);
+    if (!d.moved) {
+      const inst = instances.find(i => i.id === d.id);
+      if (!inst) return;
+      const cue = cueById.get(inst.cue_id);
+      const width = Math.max(3, inst.duration_frames * pxPerFrame);
+      const color = inst.color || cue?.color || '#46f0b0';
+      const short = describeOscTarget(cue?.osc_address ?? '').short;
+      previewSequence.current++;
+      el.textContent = width < 96 && short ? short : cue?.name ?? '';
+      el.style.width = width + 'px';
+      el.style.background = `linear-gradient(${mixHex(color,255,.32)},${mixHex(color,0,.12)})`;
+      setPreviewId(d.id);
+      if (cv.current) cv.current.title = '';
+    }
+    d.moved = true;
+    d.lastFrame = update.frame;
+    d.lastTrack = update.track;
+    el.style.height = Math.max(1,twHeightOf(lane, view)-8) + 'px';
+    el.style.transform = `translate3d(${xOf(update.frame)}px,${twLaneTop(lane, view)+4}px,0)`;
+  };
+
 
   /**
    * External drops (sidebar cue / library music).
@@ -1196,7 +1252,7 @@ export default function Timeline({
             laneOfCue,
           );
           if (act.kind === 'seek') { onSeek(act.frame); return; }
-          if (tool === 'cut') {
+          if (tool === 'cut' || tool === 'split') {
             const x = e.nativeEvent.offsetX;
             const inst = hitCueUnder(x, y);
             const clip = inst ? null : hitClipUnder(x, y);
@@ -1206,7 +1262,11 @@ export default function Timeline({
             if (id) {
               if (lockedLane(inst?.track ?? clip?.track)) return;
               const f = Math.max(0, Math.round(fOf(x)));
-              if (f > startF && f < startF + durF) onCutAfter?.(id, f);
+              if (f > startF && f < startF + durF) {
+                setCutHint(null);
+                if (tool === 'split') onSplit?.(id, f);
+                else onCutAfter?.(id, f);
+              }
               return;
             }
           }
@@ -1308,6 +1368,7 @@ export default function Timeline({
             (e.target as HTMLElement).setPointerCapture(e.pointerId);
           }
         }}
+        onPointerLeave={() => setCutHint(null)}
         onPointerMove={(e) => {
           if (envelopeDragCleanup.current) return;
           // The marquee owns the gesture once it started.
@@ -1339,6 +1400,10 @@ export default function Timeline({
           // Hover feedback: the operator must see move vs trim before pressing.
           if (e.buttons === 0) {
             const x = e.nativeEvent.offsetX, y = e.nativeEvent.offsetY;
+            const hovered = x >= HEADER_W ? hitCueUnder(x, y) : null;
+            const target = hovered && cueById.get(hovered.cue_id);
+            const title = target ? [...new Set([target.name, target.osc_address].filter(Boolean))].join('\n') : '';
+            if (e.currentTarget.title !== title) e.currentTarget.title = title;
             if (x < HEADER_W) { setCursor('default'); setCutHint(null); return; }
             // A locked lane refuses every edit: no trim cursor, no razor preview.
             // The playhead head is exempt because scrubbing is not an edit.
@@ -1354,7 +1419,7 @@ export default function Timeline({
             // DOM nodes per block, so the edge is found geometrically — the same
             // `trimEdgeAt` rule `onPointerDown` uses, so the cursor and the gesture
             // can never disagree. Only the strip INSIDE the block is a handle.
-            if (tool === 'cut') {
+            if (tool === 'cut' || tool === 'split') {
               setCursor('text');
               const inst = hitCueUnder(x, y);
               const clip = inst ? null : hitClipUnder(x, y);
@@ -1364,7 +1429,7 @@ export default function Timeline({
               if (!id) { setCutHint(null); return; }
               const f = Math.max(0, Math.round(fOf(x)));
               if (f <= startF || f >= startF + durF) { setCutHint(null); return; }
-              setCutHint({ id, x, w: (startF + durF - f) * pxPerFrame });
+              setCutHint({ id, x: xOf(f), w: (startF + durF - f) * pxPerFrame });
               return;
             }
             setCutHint(null);
@@ -1387,7 +1452,7 @@ export default function Timeline({
           const gd = groupDrag.current;
           if (gd) {
             const dx = e.nativeEvent.offsetX - gd.startX;
-            const df = Math.round(dx * ITEM_DRAG_SENSITIVITY / v.pxPerFrame);
+            const df = Math.round(dx * CUE_DRAG_SENSITIVITY / v.pxPerFrame);
             const laneOrder = tracks.filter((t2) => t2.kind !== 'audio').map((t2) => t2.id);
             const laneUnder = laneOfY(e.nativeEvent.offsetY);
             let dl = 0;
@@ -1397,7 +1462,7 @@ export default function Timeline({
             // Clamp the whole group inside the cue lanes, so a group at the top
             // cannot be pushed off the timeline.
             dl = clusterLaneDelta(gd.baseLane, gd.baseLane + dl, gd.items.map((i) => i.lane), laneOrder.length);
-            if (!gd.moved && df === 0 && dl === 0) return;
+            if (gd.dFrames === df && gd.dLanes === dl) return;
             gd.moved = true;
             gd.dFrames = df;
             gd.dLanes = dl;
@@ -1426,11 +1491,11 @@ export default function Timeline({
           }
           const d = drag.current;
           if (!d) return;
+          if (d.kind === 'cue') {
+            previewCueMove(e.nativeEvent.offsetX, e.nativeEvent.offsetY);
+            return;
+          }
           const rawDelta = e.nativeEvent.offsetX - d.startX;
-          // Every existing item follows 30% of the pointer travel. The frame is
-          // always derived from the press position: accumulating on the previous
-          // move made the item accelerate and overshoot (each event re-added the
-          // total pointer delta).
           const f = twDragFrame(d.originFrame, rawDelta * ITEM_DRAG_SENSITIVITY, v);
           const lane = laneOfY(e.nativeEvent.offsetY);
           const update = itemDragUpdate(
@@ -1440,8 +1505,7 @@ export default function Timeline({
           d.lastFrame = update.frame;
           d.lastTrack = update.track;
           d.moved = true;
-          if (d.kind === 'audio') onMoveAudio?.(d.id, update.frame, update.track);
-          else onMoveInstance?.(d.id, update.frame, update.track);
+          onMoveAudio?.(d.id, update.frame, update.track);
         }}
         onPointerUp={(e) => {
           if (envelopeDragCleanup.current) return;
@@ -1493,13 +1557,18 @@ export default function Timeline({
             }
           }
           trim.current = null;
-          // Commit the final position once more. The model was updated during the
-          // drag, but a move can be refused (overlap, locked target) and then the
-          // last accepted frame must still be what the document holds.
           const d = drag.current;
-          if (d && d.moved) {
-            if (d.kind === 'audio') onMoveAudio?.(d.id, d.lastFrame, d.lastTrack);
-            else onMoveInstance?.(d.id, d.lastFrame, d.lastTrack);
+          if (d?.moved && d.kind === 'cue') {
+            previewCueMove(e.nativeEvent.offsetX, e.nativeEvent.offsetY);
+            const seq = previewSequence.current;
+            const changed = d.lastFrame !== d.originFrame || d.lastTrack !== d.track;
+            const result = changed ? onMoveInstance?.(d.id, d.lastFrame, d.lastTrack) : undefined;
+            // Keep the preview in place while the project snapshot is refreshed.
+            void Promise.resolve(result).finally(() => {
+              if (previewSequence.current === seq) setPreviewId(null);
+            });
+          } else if (d?.moved) {
+            onMoveAudio?.(d.id, d.lastFrame, d.lastTrack);
           }
           drag.current = null; pan.current = null;
           phDrag.current = false;
@@ -1520,6 +1589,7 @@ export default function Timeline({
           }
           trim.current = null;
           drag.current = null;
+          setPreviewId(null);
           pan.current = null;
           groupDrag.current = null;
           marquee.current = null;
@@ -1529,16 +1599,20 @@ export default function Timeline({
           setCursor('default');
         }}
       />
+      <div className="tl-preview-clip" style={{left:HEADER_W,height:lanesBottom,bottom:"auto"}}>
+        <div ref={cuePreview} hidden={previewId === null} className="tl-cue-preview" data-testid="cue-drag-preview"
+             aria-hidden="true" style={{left:-HEADER_W}} />
+      </div>
       {/* Marquee band. It lives inside the scroll container, so the canvas-local
           coordinates from offsetX/offsetY apply unchanged; it is an overlay rather
           than a canvas draw because resizing the canvas mid-gesture would restart
           the draw and lose the pointer capture. */}
       {/* Ghosts for a cluster drag: dashed outlines where the blocks will land. */}
       {ghosts && ghosts.map((g, i) => {
-        const laneId = tracks.filter((t) => t.kind !== 'audio')[g.lane]?.id;
-        const gy = twLaneTop(g.lane, view);
-        const gh = twHeightOf(g.lane, view);
-        if (!laneId) return null;
+        const index = cueLaneIndices[g.lane];
+        if (index === undefined) return null;
+        const gy = twLaneTop(index, view);
+        const gh = twHeightOf(index, view);
         return (
           <div key={`g${i}`} className="tl-ghost" data-testid="timeline-ghost"
                style={{

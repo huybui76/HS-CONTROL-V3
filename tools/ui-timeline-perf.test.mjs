@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { withBrowser } from './ui-browser.mjs';
 
-function longCueFixture(laneCount = 1, duration = 18000) {
+function longCueFixture(laneCount = 1, duration = 18000, adjacent = false) {
   const cue = {
     id:'long', name:'Hidden cue', mode:'trigger', osc_address:'/hidden', args:[],
     enabled:true, cue_enabled:true, duration_frames:duration, color:'#aa66ee', folder_id:'main',
@@ -19,12 +19,22 @@ function longCueFixture(laneCount = 1, duration = 18000) {
     }],
     instances:[instance], clips:[], cues:[cue],
   };
+  if (adjacent) {
+    Object.assign(instance,{hidden:false,track:"v18"});
+    project.instances.push({...instance,id:"next",start_frame:duration});
+  }
+  window.moves=[];
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener() {}};
   window.__TAURI_INTERNALS__ = {
     metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},
     transformCallback() { return 1; },
-    async invoke(command) {
+    async invoke(command,args) {
       switch (command) {
+        case 'move_instance':
+          window.moves.push(args);
+          instance.start_frame=args.frame;
+          instance.track=args.track;
+          return;
         case 'full_snapshot': return project;
         case 'cues': return {...project, revision:0};
         case 'transport': {
@@ -202,3 +212,68 @@ test('U04 hidden cue hatching only draws strokes that can reach the viewport', (
     console.log('U04 total canvas strokes', count);
     assert.ok(count < 200,`Expected fewer than 200 canvas strokes for 50 visible pixels, saw ${count}`);
   }));
+
+test('cue drag follows both axes locally and writes once on release', () =>
+  withBrowser(async ({js,call,until}) => {
+    await until('document.querySelector(".tlhud span")?.textContent.startsWith("1 lần")');
+    const {x,y,h,z} = await js(`(() => {
+      const r=document.querySelector('[data-testid=timeline-canvas]').getBoundingClientRect();
+      const hud=document.querySelector('.tlhud').dataset;
+      return {x:r.left+74+40,y:r.top+26+18,h:+hud.rowh,z:+hud.zoom};
+    })()`);
+    const mouse=(type,dx,dy)=>call('Input.dispatchMouseEvent',{
+      type,x:x+dx,y:y+dy,button:type==='mouseMoved'?'none':'left',
+      buttons:type==='mouseReleased'?0:1,clickCount:1
+    });
+    await mouse('mousePressed',0,0);
+    for(let n=1;n<=20;n++) await mouse('mouseMoved',5*n,n>10?h:0);
+    const before=await js('window.moves.length');
+    const preview=await js(`(() => {
+      const node=document.querySelector('[data-testid="cue-drag-preview"]');
+      if(!node || node.hidden)return null;
+      const box=node.getBoundingClientRect();
+      return [Math.round(box.x+40-${x}),Math.round(box.y+14-${y})];
+    })()`);
+    await mouse('mouseReleased',100,h);
+    await until('window.moves.length>0');
+    const moves=await js('window.moves');
+    console.log('drag', {before,preview,after:moves.length,final:moves.at(-1)});
+    assert.equal(before,0);
+    assert.deepEqual(preview,[100,h]);
+    assert.deepEqual(moves,[{id:'long-block',frame:Math.round(100/z),track:'v2'}]);
+    await until('document.querySelector("[data-testid=cue-drag-preview]").hidden');
+  },1280,820,`(${longCueFixture})(4,30)`));
+
+test('touching cues have dark edges and scrolled drag can be cancelled', () =>
+  withBrowser(async ({js,call,until}) => {
+    await until('document.querySelector(".tlhud span")?.textContent.startsWith("2 lần")');
+    const {x,y,h,edges} = await js(`(() => {
+      const c=document.querySelector('[data-testid=timeline-canvas]');
+      const h=+document.querySelector('.tlhud').dataset.rowh;
+      const z=+document.querySelector('.tlhud').dataset.zoom;
+      c.closest('.tl-scroll').scrollTop=17*h;
+      const r=c.getBoundingClientRect();
+      const pixels=c.getContext('2d').getImageData(74+30*z-2,26+17*h+9,4,1).data;
+      return {x:r.left+74+40,y:r.top+26+17*h+18,h,edges:[2,6,10,14].map(i=>pixels[i])};
+    })()`);
+    assert.ok(edges[0]>edges[1] && edges[2]<edges[3],JSON.stringify(edges));
+    await call('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',buttons:1,clickCount:1});
+    await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:x+60,y:y+h,buttons:1});
+    const sourcePixel = `document.querySelector('[data-testid=timeline-canvas]').getContext('2d').getImageData(74+18,26+17*${h}+9,1,1).data[2]`;
+    const previewVisible = '!document.querySelector("[data-testid=cue-drag-preview]").hidden';
+    await until(previewVisible);
+    const sourceDuring = await js(sourcePixel);
+    const visible=await js(`(() => {
+      const node=document.querySelector('[data-testid=cue-drag-preview]');
+      const box=node.getBoundingClientRect(), clip=node.parentElement.getBoundingClientRect();
+      return !node.hidden && box.bottom<=clip.bottom && box.top>=clip.top && box.top<innerHeight;
+    })()`);
+    await js(`document.querySelector('[data-testid=timeline-canvas]').dispatchEvent(new PointerEvent('pointercancel',{bubbles:true,pointerId:1}))`);
+    await call('Input.dispatchMouseEvent',{type:'mouseReleased',x:x+60,y:y+h,button:'left',buttons:0});
+    await until('!('+previewVisible+')');
+    assert.equal(visible,true);
+    assert.ok(sourceDuring < 80, 'original cue still visible during drag: '+sourceDuring);
+    assert.ok(await js(sourcePixel)>120, 'cancel restores the original cue');
+    assert.equal(await js('document.querySelector("[data-testid=cue-drag-preview]").hidden'),true);
+    assert.deepEqual(await js('window.moves'),[]);
+  },1280,820,`(${longCueFixture})(24,30,true)`));

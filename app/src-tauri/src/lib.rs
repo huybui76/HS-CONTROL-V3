@@ -2,6 +2,7 @@
 //! intents and reads snapshots back. The core owns time.
 
 mod audio_follow;
+mod bpm;
 mod autosave;
 mod buffered_audio;
 mod convert;
@@ -118,6 +119,9 @@ pub struct Inner {
     /// True when incoming timecode is allowed to drive the transport.
     pub chase_enabled: bool,
     end_music: bool,
+    auto_next: bool,
+    fx_stop: bpm::StopState,
+    advance_count: u64,
     last_ltc_sequence: Option<u64>,
     /// Monotonic document revision; the UI refetches the cue list when it changes.
     pub revision: u64,
@@ -173,6 +177,7 @@ pub struct Inner {
     pub open_presses: std::collections::HashMap<
         showcore::model::MidiControlKey, (String, Vec<String>, f64)>,
     capture_echoes: showcore::midi_record::CaptureEchoes,
+    pending_opacity: std::collections::VecDeque<resolume_capture::PendingOpacity>,
     opacity_takes: std::collections::HashMap<String, resolume_capture::OpacityTake>,
     effect_buttons: showcore::resolume_shortcuts::EffectButtons,
 }
@@ -202,6 +207,7 @@ impl Inner {
         self.mode_learn = None;
         self.mode_learn_status = None;
         self.capture_echoes.clear();
+        self.pending_opacity.clear();
         self.opacity_takes.clear();
     }
 
@@ -255,6 +261,7 @@ impl Inner {
     }
 
     fn finish_midi_faders(&mut self) {
+        if resolume_capture::flush_opacity(self, f64::INFINITY) { self.touch_performance(); }
         self.opacity_takes.clear();
         let song = self.project.active_folder_id.clone();
         let mut touched = false;
@@ -274,6 +281,10 @@ impl AppState {
 }
 
 impl Inner {
+    fn can_auto_next(&self) -> bool {
+        self.end_music && !self.chase_enabled && self.engine.mode() == OutputMode::Live
+    }
+
     fn tick_playback(&mut self, sink: &mut impl Sink) {
         if self.end_music && !self.chase_enabled {
             if let Some(song) = self.engine.playing_song() {
@@ -283,7 +294,19 @@ impl Inner {
                     .map(|clip| clip.end_frame())
                     .max();
                 if let Some(frame) = end.filter(|end| self.engine.clock().frame() >= *end) {
+                    // A paused seek or a late toggle must never advance the set list.
+                    let next = if self.auto_next && self.can_auto_next() && self.engine.clock().state().is_running() {
+                        self.project.folders.windows(2).find(|pair| pair[0].id == song)
+                            .map(|pair| pair[1].id.clone())
+                    } else { None };
                     self.engine.finish_playing_at(frame, sink);
+                    if let Some(target) = next {
+                        // Detach the scheduler before resetting the clock. Only Play
+                        // may arm the next song, including its frame-zero triggers.
+                        self.engine.prepare_next_song(&target);
+                        self.select_viewed_song(&target);
+                        self.advance_count = self.advance_count.wrapping_add(1);
+                    }
                     self.set_audible_now();
                     return;
                 }
@@ -340,6 +363,7 @@ impl Inner {
                 self.engine.set_playhead(&song, frame);
             }
         }
+        if enabled { self.auto_next = false; }
         self.chase_enabled = enabled;
         self.last_ltc_sequence = None;
         self.engine.reset_chase_tracking();
@@ -527,7 +551,6 @@ fn apply_learn_result(g: &mut Inner, result: showcore::learn::LearnResult) -> bo
                 let Some(cue) = g.project.cues.get_mut(&id) else { continue };
                 cue.default_args = args.clone();
                 cue.bind_confidence = Some(confidence.as_str().to_string());
-                cue.rename_after_clip(&address);
                 if let Some(clip) = &clip {
                     cue.clip_name = Some(clip.name.clone());
                     if clip.duration_secs > 0.0 {
@@ -730,10 +753,7 @@ fn spawn_tick_thread(
                             if showcore::model::project::is_command_address(ev.address.trim()) {
                                 let song = g.project.active_folder_id.clone();
                                 let address = ev.address.trim().to_string();
-                                let name = showcore::model::project::command_address_label(&address);
-                                if let Some(id) = g.project.cue_for_inbound_connect(
-                                    &song, &address, name.as_deref())
-                                {
+                                if let Some(id) = resolume_capture::command_cue(&mut g.project, &song, ev) {
                                     // A key press already recorded this take on its own
                                     // cue; Resolume's report of the same press is not a
                                     // second one.
@@ -782,6 +802,7 @@ fn spawn_tick_thread(
                         let evs = g.engine.pump_midi_input(256);
                         let mut touched = false;
                         for ev in &evs {
+                            if g.project.song_locked(&song) { continue; }
                             let received = g.engine.midi_received_at(ev);
                             let at_secs = received.map(|at| at.saturating_duration_since(g.io_epoch).as_secs_f64())
                                 .unwrap_or(now);
@@ -920,6 +941,7 @@ fn spawn_tick_thread(
                         let nominal = g.project.rate.nominal().max(1) as u64;
                         let mut touched = false;
                         for settled_press in settled {
+                            if g.project.cue_locked(&settled_press.cue_id) { continue; }
                             let class = match settled_press.outcome.class {
                                 showcore::press_classify::PressClass::Piano => Some(showcore::CueMode::Hold),
                                 showcore::press_classify::PressClass::Trigger => Some(showcore::CueMode::Trigger),
@@ -991,6 +1013,11 @@ fn spawn_tick_thread(
                     // here keeps one router for every path, and runs even while the
                     // transport is stopped, which is what "send now" means.
                     let _ = g.engine.drain_pending_manual(&mut pending);
+                    // The previous batch has finished delivery. No new FX may
+                    // enter this batch after the stop command disarmed them.
+                    if let Some(tx) = g.fx_stop.pending.take() {
+                        let _ = tx.send(g.engine.take_stopped_clips());
+                    }
                 }
                 if !pending.0.is_empty() {
                     let results: Vec<_> = pending.0.into_iter().map(|emission| {
@@ -1058,6 +1085,7 @@ where
         g.history.begin_edit(&before);
     }
     f(&mut g.project)?;
+
     g.dirty = true;
     g.revision = g.revision.wrapping_add(1);
     let snapshot = g.project.clone();
@@ -1079,15 +1107,23 @@ where
     // An ordinary edit is its own gesture: it must never inherit a snapshot left
     // open by a drag that failed to send its closing command.
     let before = g.project.clone();
+    let result = f(&mut g.project);
+    if result.is_err() || !g.project.preserves_locks(&before) {
+        g.project = before;
+        return result.and(Err("Bài đang khóa. Mở khóa bài để chỉnh sửa.".into()));
+    }
     g.history.begin_new_edit(&before);
-    f(&mut g.project)?;
+    finish_edit(g);
+    Ok(())
+}
+
+fn finish_edit(g: &mut Inner) {
     g.dirty = true;
     g.revision = g.revision.wrapping_add(1);
     let snapshot = g.project.clone();
     g.engine.replace_project(snapshot);
     g.sync_timeline_audio();
     g.history.commit(&g.project);
-    Ok(())
 }
 
 fn snapshot_dto(g: &Inner) -> SnapshotDto {
@@ -1127,7 +1163,7 @@ fn snapshot_dto(g: &Inner) -> SnapshotDto {
 fn cue_dtos(g: &Inner) -> Vec<CueDto> {
     g.project.cues.values().map(|c| CueDto {
         id: c.id.clone(),
-        name: c.name.clone(),
+        name: c.display_name(),
         mode: c.default_mode.as_str(),
         osc_address: c.osc_address.clone(),
         args: serde_json::to_value(&c.default_args).unwrap_or(serde_json::Value::Null),
@@ -1173,6 +1209,7 @@ fn instance_dtos(g: &Inner) -> Vec<InstanceDto> {
         protocol: i.protocol.as_str(),
         hidden: i.hidden,
         color: i.color.clone(),
+        original_envelope: i.original_envelope.iter().map(|p| EnvPointDto { at: p.at, value_milli: p.value_milli }).collect(),
         envelope: i.envelope.iter().map(|p| EnvPointDto { at: p.at, value_milli: p.value_milli }).collect(),
         recorded: i.recorded,
     }).collect();
@@ -1191,6 +1228,7 @@ fn clip_dtos(g: &Inner) -> Vec<ClipDto> {
         start_frame: c.start_frame,
         duration_frames: c.duration_frames,
         source_in_secs: c.source_in_secs,
+        gain_db: c.gain_db,
         source_out_secs: c.source_out_secs,
         name: c.media_id.as_ref()
             .and_then(|m| g.project.media.iter().find(|x| &x.id == m))
@@ -1209,6 +1247,7 @@ fn clip_dtos(g: &Inner) -> Vec<ClipDto> {
 
 fn folder_dtos(g: &Inner) -> Vec<FolderDto> {
     g.project.folders.iter().map(|f| FolderDto {
+        edit_locked: f.edit_locked,
         color: f.color.clone(),
         offset_frames: f.timecode_offset(g.project.offset_frames),
         children: f.children.clone(),
@@ -1328,6 +1367,8 @@ struct InstanceDto {
     /// The block's envelope, in thousandths of `0..=1000`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     envelope: Vec<EnvPointDto>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    original_envelope: Vec<EnvPointDto>,
     /// True for a block a MIDI gesture created. Not covered by undo.
     recorded: bool,
 }
@@ -1464,6 +1505,7 @@ struct ClipDto {
     start_frame: u64,
     duration_frames: u64,
     source_in_secs: f64,
+    gain_db: f32,
     source_out_secs: Option<f64>,
     name: String,
     media_duration_secs: f64,
@@ -1479,6 +1521,7 @@ struct TrackDto {
 
 #[derive(serde::Serialize)]
 struct FolderDto {
+    edit_locked: bool,
     id: String,
     name: String,
     /// Colour swatch for the folder card.
@@ -1518,6 +1561,11 @@ fn transport(st: State<AppState>) -> serde_json::Value {
         "timecode": tc,
         "rate": format!("{}", g.project.rate),
         "end_music": g.end_music,
+        "auto_next": g.auto_next,
+        "auto_fx": g.engine.auto_fx_active(),
+        "advance_count": g.advance_count,
+        "chase_enabled": g.chase_enabled,
+        "active_folder": g.project.active_folder_id,
         "forwarded": snap.forwarded,
         "dropped_safe": snap.dropped_safe,
         "held": g.engine.active_holds(),
@@ -1574,7 +1622,15 @@ fn transport_play(st: State<AppState>) {
 
 #[tauri::command]
 fn set_end_music(st: State<AppState>, enabled: bool) {
-    st.lock().end_music = enabled;
+    let mut g = st.lock();
+    g.end_music = enabled;
+    if !enabled { g.auto_next = false; }
+}
+
+#[tauri::command]
+fn set_auto_next(st: State<AppState>, enabled: bool) {
+    let mut g = st.lock();
+    g.auto_next = enabled && g.can_auto_next();
 }
 
 /// Pause whatever is actually playing, even if another song is selected.
@@ -1632,6 +1688,8 @@ fn transport_nudge(st: State<AppState>, seconds: f64) {
 fn set_output_mode(st: State<AppState>, mode: String) {
     let mut g = st.lock();
     let m = if mode == "live" { OutputMode::Live } else { OutputMode::Safe };
+    if m == OutputMode::Safe { g.auto_next = false; g.fx_stop.cancel(); }
+    if m == OutputMode::Live { bpm::cancel_bpm(); }
     g.engine.set_mode(m);
     // LIVE must arm *every* enabled destination, not just the first. Arming only
     // `osc_outputs.first()` meant a second configured machine stayed silent while
@@ -1862,7 +1920,7 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                 apply_cue_field(p, &cue_id, &field, value)?;
             }
             // private to this appearance
-            "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "hidden" | "protocol" | "color" | "envelope" => {
+            "start_frame" | "duration_frames" | "track" | "args" | "mode" | "enabled" | "hidden" | "protocol" | "color" | "envelope" | "simplify_envelope" | "restore_envelope" => {
                 let inst = p.instances.get_mut(&id).ok_or_else(|| format!("no instance {id}"))?;
                 match field.as_str() {
                     "start_frame" => inst.start_frame = value.as_u64().unwrap_or(0),
@@ -1876,7 +1934,21 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                     "protocol" => inst.protocol = parse_protocol(value.as_str().unwrap_or("osc")),
                     // An empty value clears the override, so the block follows the
                     // cue's colour again.
-                    "envelope" => {
+                    "restore_envelope" => {
+                        if inst.original_envelope.is_empty() { return Err("Không có bản gốc".into()); }
+                        inst.envelope = std::mem::take(&mut inst.original_envelope);
+                    }
+                    "envelope" | "simplify_envelope" => {
+                        let simplify = field == "simplify_envelope";
+                        let edited = simplify && value["edited"].as_bool() == Some(true);
+                        let value = if simplify {
+                            let expected: Vec<showcore::model::EnvPoint> = serde_json::from_value(value["expected"].clone())
+                                .map_err(|e| e.to_string())?;
+                            if expected != inst.envelope {
+                                return Err("Đường cong đã thay đổi. Hãy xem trước lại.".into());
+                            }
+                            value["points"].clone()
+                        } else { value };
                         let pts: Vec<showcore::model::EnvPoint> = serde_json::from_value(value)
                             .map_err(|e| format!("bad envelope: {e}"))?;
                         // Sorted on write so the scheduler's bracketing scan and the
@@ -1885,6 +1957,17 @@ fn set_instance_field(st: State<AppState>, id: String, field: String, value: ser
                             .map(|p| showcore::model::EnvPoint::clamped(p.at, p.value_milli))
                             .collect();
                         next.sort_by_key(|p| p.at);
+                        if simplify {
+                            let source = if inst.original_envelope.is_empty() { &inst.envelope } else { &inst.original_envelope };
+                            // Pure simplification preserves endpoints. In an edited preview
+                            // the user may also move, insert or remove those endpoints.
+                            if next.is_empty() || source.is_empty()
+                                || next.windows(2).any(|pair| pair[0].at >= pair[1].at)
+                                || (!edited && (next.len() < 2 || next.first() != source.first() || next.last() != source.last())) {
+                                return Err("Đường cong không hợp lệ".into());
+                            }
+                            if inst.original_envelope.is_empty() { inst.original_envelope = inst.envelope.clone(); }
+                        }
                         inst.envelope = next;
                     }
                     "color" => {
@@ -2047,6 +2130,7 @@ fn select_folder(st: State<AppState>, id: String) {
 #[tauri::command]
 fn remove_folder(st: State<AppState>, id: String) -> Result<(), String> {
     let mut g = st.lock();
+    if g.project.song_locked(&id) { return Err("Bài đang khóa".into()); }
     if g.project.folders.len() <= 1 {
         return Err("a show must keep at least one Bài".into());
     }
@@ -2129,6 +2213,19 @@ fn add_lane(st: State<AppState>, kind: String) -> Result<String, String> {
         Ok(())
     })?;
     Ok(out)
+}
+
+#[tauri::command]
+fn empty_lanes(st: State<AppState>, song: String) -> Result<Vec<(String,String)>, String> {
+    let g = st.lock();
+    if song != g.project.active_folder_id { return Err("Bài đang xem đã thay đổi.".into()); }
+    Ok(g.project.empty_lanes(&song))
+}
+
+#[tauri::command]
+fn clean_empty_lanes(st: State<AppState>, song: String, confirmed: Vec<(String,String)>) -> Result<(), String> {
+    let mut g = st.lock();
+    edit(&mut g, |p| p.clean_empty_lanes(&song, &confirmed))
 }
 
 /// Delete a lane with everything on it. Cue definitions and the music library stay.
@@ -2295,6 +2392,7 @@ fn move_cue_to(st: State<AppState>, id: String, index: usize) {
 #[tauri::command]
 fn move_folder_to(st: State<AppState>, id: String, index: usize) {
     let mut g = st.lock();
+    if g.project.song_locked(&id) { return; }
     let _ = edit(&mut g, |p| { p.move_folder_to(&id, index); Ok(()) });
 }
 
@@ -2733,7 +2831,23 @@ fn set_audio_field(
 fn set_audio_field_in_project(p: &mut Project, id: &str, field: &str, value: f64, fps: f64) -> Result<(), String> {
     if !value.is_finite() { return Err("giá trị không hợp lệ".into()); }
     let mut c = p.clips.get(id).ok_or_else(|| format!("no clip {id}"))?.clone();
+    if !c.is_audio() { return Err("Chọn một clip nhạc.".into()); }
     match field {
+        "start_frame" => {
+            if value.fract() != 0.0 || value < 0.0 || value > (u64::MAX - c.duration_frames) as f64 {
+                return Err("Thời điểm kích hoạt không hợp lệ.".into());
+            }
+            return p.move_audio(id, value as u64).map_err(|e| e.to_string());
+        }
+        "gain_db" => {
+            if !(-60.0..=12.0).contains(&value) {
+                return Err("Âm lượng phải từ −60 đến +12 dB.".into());
+            }
+            c.gain_db = value as f32;
+            p.clips.insert(id.into(), c);
+            p.revision += 1;
+            return Ok(());
+        }
         "source_in_secs" => {
             let out = c.source_out_secs
                 .unwrap_or(c.source_in_secs + c.duration_frames as f64 / fps);
@@ -2767,6 +2881,20 @@ fn commit_audio_trim(p: &mut Project, clip: showcore::model::timeline::Clip) -> 
     }
     p.clips.insert(clip.id.clone(), clip);
     Ok(())
+}
+
+#[tauri::command]
+fn split_block(st: State<AppState>, id: String, frame: u64) -> Result<String, String> {
+    let mut g = st.lock();
+    let before = g.project.clone();
+    let right = showcore::edit::split_block(&mut g.project, &id, frame)?;
+    if before.instances.contains_key(&id) {
+        g.history.begin_split(&before, &id, &right);
+    } else {
+        g.history.begin_new_edit(&before);
+    }
+    finish_edit(&mut g);
+    Ok(right)
 }
 
 /// Cut a block at `frame`, keeping only what comes BEFORE it.
@@ -2916,7 +3044,10 @@ fn delete_timeline_items(project: &mut Project, ids: &[String]) -> Result<(), St
         if let Some(clip) = project.clips.get(id) {
             let song = clip.folder_id.as_deref().unwrap_or(&project.active_folder_id);
             check_unlocked(project, song, &clip.track)?;
-            cue_ids.extend(clip.cue_id.iter().cloned());
+            // An audio deletion never implies deletion of a timecode cue.
+            if !clip.is_audio() {
+                cue_ids.extend(clip.cue_id.iter().cloned());
+            }
         } else if let Some(instance) = project.instances.get(id) {
             check_unlocked(project, &instance.folder_id, &instance.track)?;
         } else if project.cues.contains_key(id) {
@@ -2933,8 +3064,11 @@ fn delete_timeline_items(project: &mut Project, ids: &[String]) -> Result<(), St
         check_unlocked(project, song, &clip.track)?;
     }
     for id in ids {
-        if project.instances.contains_key(id) { project.remove_instance(id); }
-        project.clips.remove(id);
+        if project.clips.remove(id).is_some() {
+            project.revision += 1;
+        } else if project.instances.contains_key(id) {
+            project.remove_instance(id);
+        }
     }
     for cue_id in cue_ids { project.remove_cue(&cue_id); }
     Ok(())
@@ -2942,8 +3076,12 @@ fn delete_timeline_items(project: &mut Project, ids: &[String]) -> Result<(), St
 
 /// Delete clips, cue appearances, or explicitly selected cue definitions.
 #[tauri::command]
-fn clips_delete(st: State<AppState>, ids: Vec<String>) -> Result<(), String> {
-    remove_timeline_items(&mut st.lock(), &ids)
+fn clips_delete(st: State<AppState>, ids: Vec<String>, audio_only: Option<bool>) -> Result<(), String> {
+    let mut g = st.lock();
+    if audio_only == Some(true) && ids.iter().any(|id| !g.project.clips.get(id).is_some_and(|c| c.is_audio())) {
+        return Err("Danh sách nhạc đã thay đổi. Hãy chọn lại clip.".into());
+    }
+    remove_timeline_items(&mut g, &ids)
 }
 
 fn remove_timeline_items(g: &mut Inner, ids: &[String]) -> Result<(), String> {
@@ -3385,6 +3523,7 @@ fn finish_recording_for_quit(g: &mut Inner) -> Result<(), String> {
     let mut touched = resolume_capture::flush_connects(g, 0.0, true);
     let mut error = None;
     if g.engine.midi_recording() {
+        touched |= resolume_capture::flush_opacity(g, f64::INFINITY);
         g.opacity_takes.clear();
         let song = g.project.active_folder_id.clone();
         let frame = g.engine.playhead(&song);
@@ -3468,28 +3607,37 @@ fn library(st: State<AppState>) -> Vec<MediaDto> {
 }
 
 #[tauri::command]
-fn remove_media(st: State<AppState>, media_id: String, media_revision: u64) -> Result<(), String> {
+fn remove_media(st: State<AppState>, media_id: String, media_revision: u64, clip_ids: Option<Vec<String>>) -> Result<(), String> {
     let _lifecycle = st.audio_lifecycle.lock().map_err(|error| error.to_string())?;
     let mut g = st.lock();
     if media_revision != g.media_revision {
         return Err("Thư viện đã thay đổi. Hãy chọn lại bài cần gỡ.".into());
     }
-    remove_library_media(&mut g, &media_id)
+    remove_library_media(&mut g, &media_id, &clip_ids.unwrap_or_default())
 }
 
-fn remove_library_media(g: &mut Inner, media_id: &str) -> Result<(), String> {
+fn remove_library_media(g: &mut Inner, media_id: &str, confirmed: &[String]) -> Result<(), String> {
     let index = g.project.media.iter().position(|media| media.id == media_id)
         .ok_or("Không tìm thấy bài trong thư viện nhạc.")?;
-    if g.project.clips.values().any(|clip| clip.media_id.as_deref() == Some(media_id)) {
-        return Err("Bài còn được dùng trên timeline. Gỡ clip khỏi timeline trước khi xoá bài.".into());
+    let mut expected = confirmed.to_vec();
+    expected.sort();
+    let mut actual = Vec::new();
+    for clip in g.project.clips.values().filter(|c| c.media_id.as_deref() == Some(media_id)) {
+        check_unlocked(&g.project, clip.folder_id.as_deref().unwrap_or(&g.project.active_folder_id), &clip.track)?;
+        actual.push(clip.id.clone());
+    }
+    actual.sort();
+    if actual != expected {
+        return Err("Các clip trên timeline đã thay đổi. Hãy chọn lại file nhạc.".into());
     }
     if g.preview_media_id.as_deref() == Some(media_id) {
         g.stop_library_preview();
     }
-    // This edit only drops the manifest entry. Both audio files stay on disk
-    // so undo can restore the reference and its cached waveform.
+    // One undo restores the library reference and its audio clips together.
     edit(g, |project| {
+        for id in actual { project.clips.remove(&id); }
         project.media.remove(index);
+        project.revision += 1;
         Ok(())
     })?;
     g.media_revision = g.media_revision.wrapping_add(1);
@@ -3517,6 +3665,10 @@ fn relink_media_with(
 ) -> Result<MediaDto, String> {
     let (pkg, revision) = {
         let g = state.lock().map_err(|error| error.to_string())?;
+        if g.project.clips.values().any(|c| c.media_id.as_ref() == Some(&media_id)
+            && g.project.song_locked(c.folder_id.as_deref().unwrap_or(&g.project.active_folder_id))) {
+            return Err("Nhạc này đang dùng trong bài đã khóa.".into());
+        }
         (g.package.clone().ok_or("no project package open")?, g.revision)
     };
     let src = std::path::PathBuf::from(&path);
@@ -4372,6 +4524,7 @@ fn midi_arm(st: State<AppState>, ports: Vec<String>, remember: Option<bool>) -> 
 #[tauri::command]
 fn midi_disarm(st: State<AppState>) -> Result<(), String> {
     let mut g = st.lock();
+    if resolume_capture::flush_opacity(&mut g, f64::INFINITY) { g.touch_performance(); }
     // Anything still held down must be closed *before* the port goes away, or the
     // note would stay open in the recorder forever.
     let song = g.project.active_folder_id.clone();
@@ -4423,6 +4576,7 @@ fn resolume_map(st: State<AppState>) -> ResolumeMapDto {
 #[tauri::command]
 fn resolume_apply_clip(st: State<AppState>, cue_id: String) -> Result<(), String> {
     let mut g = st.lock();
+    if g.project.cue_locked(&cue_id) { return Err("Bài đang khóa".into()); }
     let address = g.project.cues.get(&cue_id)
         .map(|c| c.osc_address.clone())
         .ok_or_else(|| format!("no cue {cue_id}"))?;
@@ -4456,6 +4610,7 @@ fn resolume_apply_clip(st: State<AppState>, cue_id: String) -> Result<(), String
 #[tauri::command]
 fn midi_learn_arm(st: State<AppState>, cue_id: String, on: bool, osc_only: Option<bool>) -> Result<(), String> {
     let mut g = st.lock();
+    if g.project.cue_locked(&cue_id) { return Err("Bài đang khóa".into()); }
     g.mode_learn = None;
     g.mode_learn_status = None;
     g.learn.disarm();
@@ -4531,6 +4686,8 @@ fn set_learn_window_ms(st: State<AppState>, ms: u64) -> Result<(), String> {
 #[tauri::command]
 fn midi_record(st: State<AppState>, on: bool) -> Result<(), String> {
     let mut g = st.lock();
+    if on && g.project.song_locked(&g.project.active_folder_id) { return Err("Bài đang khóa".into()); }
+    if resolume_capture::flush_opacity(&mut g, f64::INFINITY) { g.touch_performance(); }
     g.opacity_takes.clear();
     if on {
         let root = g.resolume_map(true).settings_root.clone();
@@ -4695,6 +4852,21 @@ fn send_cue_now(st: State<AppState>, cue_id: String, instance_id: Option<String>
 #[tauri::command]
 fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool) -> Result<(), String> {
     let mut g = st.lock();
+    if field == "edit_locked" {
+        let song = g.project.folders.iter_mut().find(|f| f.id == id).ok_or("Không tìm thấy bài")?;
+        if song.edit_locked == value { return Ok(()); }
+        song.edit_locked = value;
+        g.project.revision += 1;
+        if value && id == g.project.active_folder_id {
+            g.learn.disarm();
+            g.mode_learn = None;
+            g.finish_midi_faders();
+        }
+        touch(&mut g);
+        let snapshot = g.project.clone();
+        g.engine.replace_project(snapshot);
+        return Ok(());
+    }
     edit(&mut g, |p| {
         let f = p.folders.iter_mut().find(|f| f.id == id)
             .ok_or_else(|| format!("no folder {id}"))?;
@@ -4712,7 +4884,7 @@ fn set_folder_switch(st: State<AppState>, id: String, field: String, value: bool
 
 
 fn initial_inner(project: Project, engine: PlaybackEngine) -> Inner {
-    Inner { engine, project, package: None, saved_hash: None, session: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, end_music: false, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, preview_media_id: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, live_styles: Default::default(), mode_learn: None, mode_learn_status: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default(), opacity_takes: Default::default(), effect_buttons: Default::default() }
+    Inner { engine, project, package: None, saved_hash: None, session: None, media_revision: 0, clipboard: showcore::edit::Clipboard::default(), ltc_capture: None, chase_enabled: false, end_music: false, auto_next: false, fx_stop: Default::default(), advance_count: 0, last_ltc_sequence: None, revision: 0, history: showcore::history::History::new(), dirty: false, audio_bridge: None, buffered_audio_enabled: true, audio_worker: None, preview_media_id: None, audio_device: None, mixer_handle: showcore::audio::bridge::SharedMixer::new(showcore::time::Rate::FPS_30), audible_published: None, last_sync_us: 0.0, learn: showcore::learn::OscLearn::new(showcore::model::midi_capture::MidiConfig::default().settings()), learn_epoch: std::time::Instant::now(), resolume: None, shortcuts: None, live_styles: Default::default(), mode_learn: None, mode_learn_status: None, clip_states: showcore::clip_state::ClipStateTable::default(), presses: showcore::press_classify::PressQueue::new(), last_bind_reject: None, io_epoch: std::time::Instant::now(), open_presses: std::collections::HashMap::new(), capture_echoes: Default::default(), pending_opacity: Default::default(), opacity_takes: Default::default(), effect_buttons: Default::default() }
 }
 
 pub fn run() {
@@ -4755,11 +4927,12 @@ pub fn run() {
 
 
         .invoke_handler(tauri::generate_handler![
-            full_snapshot, transport_play, transport_pause, transport_stop, set_end_music,
+            full_snapshot, transport_play, transport_pause, transport_stop, set_end_music, set_auto_next,
             transport_seek, transport_nudge, set_output_mode,
+            bpm::analyze_bpm, bpm::apply_bpm, bpm::bpm_control, bpm::stop_fx, bpm::cancel_bpm,
             add_cue, add_cue_at, add_instance, remove_instance, move_instance, set_instance_field,
             select_folder, remove_folder, set_folder_color, copy_cue_to_folder, rename_folder, set_folder_offset,
-            add_lane, remove_lane, set_lane_locked, move_audio,
+            add_lane, remove_lane, empty_lanes, clean_empty_lanes, set_lane_locked, move_audio,
             remove_cue, set_cue_field, send_cue_now, set_folder_switch,
             move_cue_to, move_folder_to, nudge_instances, set_instances_color,
             add_osc_output, set_osc_output_field, remove_osc_output, ping_osc_output,
@@ -4769,7 +4942,7 @@ pub fn run() {
             monitor_log, clear_monitor,
             cue_lists, save_cue_list, load_cue_list, delete_cue_list, relink_media,
             save_project, cancel_save_as, load_project, delete_project_file, save_and_quit,
-            set_master_db, get_master_db, trim_any, cut_after, set_audio_field, diagnostics,
+            set_master_db, get_master_db, trim_any, cut_after, split_block, set_audio_field, diagnostics,
             transport, cues, main_set_pinned, mini_toggle, mini_set_pinned, monitor_toggle, monitor_set_pinned, quit_now, can_undo, undo, redo, set_rate, available_rates, project_status, new_project, recovery_available, recover_from_autosave,
             library, import_media, remove_media, waveform, place_audio,
             audio_start, audio_stop, audio_level, audio_add_clip, audio_devices, audio_set_device,
@@ -4863,6 +5036,24 @@ mod output_transport_tests {
     use super::*;
 
     #[test]
+    fn locked_song_rejects_changes_without_partial_edits() {
+        let mut p = Project::new("lock");
+        let mut cue = showcore::model::Cue::new("q","cue");
+        cue.folder_id = Some("main".into());
+        p.add_cue_to_folder(cue,"main").unwrap();
+        p.add_folder("other","Other").unwrap();
+        p.folders[0].edit_locked = true;
+        let mut g = initial_inner(p.clone(), PlaybackEngine::new(p.clone(),0));
+        assert!(edit(&mut g, |p| { p.folders[1].name = "changed".into(); p.cues.get_mut("q").unwrap().name = "oops".into(); Ok(()) }).is_err());
+        assert!(edit(&mut g, |p| { p.remove_folder("main"); Ok(()) }).is_err());
+        assert!(update_folder_offset(&mut g, "main", "00:00:01:00").is_err());
+        assert_eq!(g.project,p);
+        assert!(update_folder_offset(&mut g,"other","00:00:01:00").is_ok());
+        assert!(g.project.preserves_locks(&p));
+        assert!(g.project.song_locked("main"));
+    }
+
+    #[test]
     fn end_music_pauses_at_the_final_audio_clip_of_the_playing_song() {
         let mut project = Project::new("END NHẠC");
         project.add_folder("other", "Bài khác").unwrap();
@@ -4929,6 +5120,104 @@ mod output_transport_tests {
         g.engine.set_frame_for_test(600);
         g.tick_playback(&mut pending);
         assert!(g.engine.clock().state().is_running());
+    }
+
+    #[test]
+    fn auto_next_waits_for_play_and_keeps_song_boundaries() {
+        use showcore::TransportState;
+        let mut project = Project::new("AUTO NEXT");
+        project.add_folder("second", "Second").unwrap();
+        project.add_folder("third", "Third").unwrap();
+        for (id, song, start, duration) in [
+            ("intro", "main", 0, 30), ("outro", "main", 60, 30),
+            ("last", "third", 0, 60),
+        ] {
+            let mut clip = showcore::model::Clip::new(id, "a1", start, duration);
+            clip.folder_id = Some(song.into());
+            clip.media_id = Some("media".into());
+            project.clips.insert(id.into(), clip);
+        }
+        project.osc_outputs[0].enabled = true;
+        let port = project.osc_outputs[0].port;
+        for (id, song, frame) in [("end", "main", 90), ("late", "main", 91), ("first", "second", 0)] {
+            let mut cue = Cue::new(id, id);
+            cue.osc_address = format!("/{id}");
+            project.add_cue_to_folder(cue, song).unwrap();
+            let instance = showcore::model::CueInstance::from_cue(id, &project.cues[id], frame, "v1");
+            project.add_instance(instance).unwrap();
+        }
+        for viewed in ["main", "second", "third"] {
+            let mut g = initial_inner(project.clone(), PlaybackEngine::new(project.clone(), 0));
+            assert!(!g.auto_next);
+            g.select_viewed_song(viewed);
+            g.engine.set_mode(OutputMode::Live);
+            g.engine.enable_osc_destination("127.0.0.1", port);
+            g.end_music = true;
+            g.auto_next = true;
+            g.engine.set_playhead("second", 456);
+            g.engine.play_song_now("main");
+            let mut pending = PendingOsc::default();
+            g.engine.set_frame_for_test(45);
+            g.tick_playback(&mut pending);
+            assert_eq!(g.engine.playing_song(), Some("main"));
+            g.engine.set_frame_for_test(93);
+            for _ in 0..5 { g.tick_playback(&mut pending); }
+            assert_eq!(g.advance_count, 1);
+            assert_eq!(g.project.active_folder_id, "second");
+            assert_eq!(g.engine.clock().state(), TransportState::Stopped);
+            assert_eq!(g.engine.clock().frame(), 0);
+            assert_eq!(g.engine.playhead("main"), 90);
+            assert_eq!(g.engine.playhead("second"), 0);
+            assert_eq!(g.engine.playing_song(), None);
+            assert_eq!(g.engine.audible_song(), None);
+            assert_eq!(pending.0.iter().map(|e| e.cue_id.as_str()).collect::<Vec<_>>(), ["end"]);
+            g.engine.play_selected_song();
+            g.engine.set_frame_for_test(1);
+            g.tick_playback(&mut pending);
+            assert_eq!(g.engine.playing_song(), Some("second"));
+            assert_eq!(pending.0.iter().map(|e| e.cue_id.as_str()).collect::<Vec<_>>(), ["end", "first"]);
+            for seek_before_play in [true, false] {
+                g.engine.prepare_next_song("second");
+                if seek_before_play { g.engine.set_playhead("second", 10); }
+                g.engine.play_selected_song();
+                if !seek_before_play { g.engine.seek(10); }
+                g.tick_playback(&mut pending);
+                assert_eq!(pending.0.len(), 2, "seek must not replay the first cue");
+            }
+            g.select_viewed_song("third");
+            g.engine.play_selected_song();
+            g.engine.set_frame_for_test(61);
+            g.tick_playback(&mut pending);
+            assert_eq!(g.engine.clock().state(), TransportState::Paused);
+            assert_eq!(g.engine.playhead("third"), 60);
+            assert_eq!(g.project.active_folder_id, "third");
+            assert_eq!(g.advance_count, 1);
+        }
+    }
+
+    #[test]
+    fn auto_next_requires_live_end_music_and_running_internal_transport() {
+        for disabled in ["safe", "end", "auto", "ltc", "paused"] {
+            let mut project = Project::new("Gates");
+            project.add_folder("second", "Second").unwrap();
+            project.active_folder_id = "main".into();
+            let mut clip = showcore::model::Clip::new("track", "a1", 0, 30);
+            clip.folder_id = Some("main".into());
+            clip.media_id = Some("media".into());
+            project.clips.insert(clip.id.clone(), clip);
+            let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+            if disabled != "safe" { g.engine.set_mode(OutputMode::Live); }
+            g.end_music = disabled != "end";
+            g.auto_next = disabled != "auto";
+            g.set_ltc_drive(disabled == "ltc");
+            g.engine.play_song_now("main");
+            g.engine.set_frame_for_test(31);
+            if disabled == "paused" { g.engine.pause_playing(); }
+            g.tick_playback(&mut PendingOsc::default());
+            assert_eq!(g.advance_count, 0, "{disabled}");
+            assert_eq!(g.project.active_folder_id, "main");
+            assert_eq!(g.engine.clock().state().is_running(), matches!(disabled, "ltc" | "end"));
+        }
     }
 
     #[test]
@@ -5482,6 +5771,15 @@ mod output_transport_tests {
         project.clips.insert(next.id.clone(), next);
         assert!(set_audio_field_in_project(&mut project, "audio", "source_out_secs", 5.0, 30.0).is_err());
         assert_eq!(project.clips["audio"].source_out_secs, Some(3.0));
+        assert!(set_audio_field_in_project(&mut project, "audio", "start_frame", 31.0, 30.0).is_err());
+        assert_eq!(project.clips["audio"].start_frame, 0);
+        set_audio_field_in_project(&mut project, "audio", "start_frame", 30.0, 30.0).unwrap();
+        set_audio_field_in_project(&mut project, "audio", "gain_db", -4.5, 30.0).unwrap();
+        assert_eq!(project.clips["audio"].duration_frames, 90);
+        assert_eq!(project.clips["audio"].start_frame, 30);
+        assert_eq!(project.clips["audio"].gain_db, -4.5);
+        assert_eq!(project.clips["next"].gain_db, 0.0);
+        assert!(set_audio_field_in_project(&mut project, "audio", "gain_db", 13.0, 30.0).is_err());
         project.clips.remove("next");
         set_audio_field_in_project(&mut project, "audio", "source_out_secs", 5.0, 30.0).unwrap();
         assert_eq!(project.clips["audio"].duration_frames, 150);
@@ -5559,19 +5857,32 @@ mod project_replacement_tests {
         let mut project = Project::new("Music");
         project.media.push(imported.media);
         let clip = project.place_audio(&id, "a1", 0, 30.0).unwrap();
+        let mut cue = showcore::Cue::new("timecode", "Keep");
+        cue.smpte_frame = Some(1234);
+        project.add_cue_to_folder(cue, "main").unwrap();
+        project.add_instance(showcore::model::CueInstance::from_cue("event", &project.cues["timecode"], 42, "v1")).unwrap();
         let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
         g.package = Some(package.clone());
-        assert!(remove_library_media(&mut g, &id).unwrap_err().contains("timeline"));
+        assert!(remove_library_media(&mut g, &id, &[]).unwrap_err().contains("timeline"));
         assert_eq!(g.project.media.len(), 1);
         assert!(g.project.clips.contains_key(&clip));
         assert!(!g.dirty);
 
-        g.project.clips.remove(&clip);
-        remove_library_media(&mut g, &id).unwrap();
-        assert!(g.dirty && g.project.media.is_empty());
-        assert!(g.history.undo(&g.project).unwrap().media.iter().any(|item| item.id == id));
+        let mut timeline = g.project.clone();
+        timeline.clips.get_mut(&clip).unwrap().cue_id = Some("timecode".into());
+        delete_timeline_items(&mut timeline, std::slice::from_ref(&clip)).unwrap();
+        assert_eq!(timeline.instances["event"].start_frame, 42);
+        assert_eq!(timeline.cues["timecode"].smpte_frame, Some(1234));
+        remove_library_media(&mut g, &id, std::slice::from_ref(&clip)).unwrap();
+        assert!(g.dirty && g.project.media.is_empty() && g.project.clips.is_empty());
+        let undone = g.history.undo(&g.project).unwrap();
+        assert!(undone.media.iter().any(|item| item.id == id) && undone.clips.contains_key(&clip));
         showcore::save_package(&package, &g.project).unwrap();
-        assert!(showcore::load_package(&package).unwrap().project.media.is_empty());
+        let loaded = showcore::load_package(&package).unwrap().project;
+        assert!(loaded.media.is_empty());
+        assert_eq!(loaded.active_folder_id, "main");
+        assert_eq!(loaded.instances["event"].start_frame, 42);
+        assert_eq!(loaded.cues["timecode"].smpte_frame, Some(1234));
         assert_eq!(std::fs::read(original).unwrap(), bytes);
         assert_eq!(std::fs::read(copy).unwrap(), bytes);
     }

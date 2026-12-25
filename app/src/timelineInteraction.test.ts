@@ -418,21 +418,17 @@ test('the ruler shows a text cursor because it seeks', () => {
 
 // ---- drag sensitivity ------------------------------------------------------
 
-test('cue drags move at 30% of the pointer travel', () => {
-  assert.equal(CUE_DRAG_SENSITIVITY, 0.3);
-  // 100 px of pointer travel at 4 px/frame is 25 frames at 1:1; at 30% it is 7.5.
-  const v = { pxPerFrame: 4, scrollFrames: 0 };
-  const full = dragFrame(100, 100, v);                       // 125
-  const slow = dragFrame(100, 100 * CUE_DRAG_SENSITIVITY, v); // 107
-  assert.equal(full, 125);
-  assert.equal(slow, 108);
-  assert.ok(slow < full, 'the cue must lag the pointer');
+test('cue drags track pointer travel in both directions with frame snapping', () => {
+  assert.equal(CUE_DRAG_SENSITIVITY, 1);
+  for (const zoom of [0.61, 1, 4, 8]) {
+    for (const dx of [-100, -7, 0, 7, 100]) {
+      const frame = dragFrame(300, dx * CUE_DRAG_SENSITIVITY, {pxPerFrame:zoom,scrollFrames:123});
+      assert.ok(Math.abs((frame-300)*zoom-dx) <= zoom/2 + 1e-6);
+    }
+  }
 });
 
-test('audio item drags also move at 30% of the pointer travel', () => {
-  // The operator asked for cue AND audio items to follow 30% of the pointer; a
-  // 1:1 audio move overshot the same way. A fresh DROP still lands under the
-  // pointer, because it is not an existing item being dragged.
+test('audio item drags still move at 30% of the pointer travel', () => {
   assert.equal(ITEM_DRAG_SENSITIVITY, 0.3);
   const v = { pxPerFrame: 4, scrollFrames: 0 };
   const full = dragFrame(0, 100, v);                        // 25 frames at 1:1

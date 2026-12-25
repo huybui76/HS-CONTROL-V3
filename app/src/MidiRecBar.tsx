@@ -1,4 +1,4 @@
-// The MIDI REC bar: record a take, learn an address, load Resolume's clip table.
+// The MIDI REC bar: record a take, advance songs, load Resolume's clip table.
 //
 // It sits above the timeline rather than in the sidebar because every one of these
 // controls is used *while looking at the timeline*: the operator presses a key,
@@ -16,20 +16,16 @@ interface Props {
   recording: boolean;
   follow: boolean;
   audioFollow: ReactNode;
-  /** The cue currently learning, if any. */
-  learning: string | null;
-  /** The cue selected in the list, for `MAP`. */
-  selectedCueId: string | null;
   onRecord: (on: boolean) => void;
   onFollow: () => void;
   onEndMusic: (enabled: boolean) => void;
-  onLearn: (cueId: string | null) => void;
+  onAutoNext: (enabled: boolean) => void;
   onScanResolume: () => void;
 }
 
 export default function MidiRecBar({
-  snap, armedPorts, recording, follow, audioFollow, learning, selectedCueId,
-  onRecord, onFollow, onEndMusic, onLearn, onScanResolume,
+  snap, armedPorts, recording, follow, audioFollow,
+  onRecord, onFollow, onEndMusic, onAutoNext, onScanResolume,
 }: Props) {
   const [map, setMap] = useState<ResolumeMapDto | null>(null);
   const [busy, setBusy] = useState(false);
@@ -43,6 +39,7 @@ export default function MidiRecBar({
     return () => { alive = false; };
   }, []);
 
+  const locked = snap.folders.some(f => f.id === snap.active_folder && f.edit_locked);
   const recordedCues = snap.cues.filter((c) => c.recorded_cue).length;
   const mappedCues = snap.cues.filter((c) => c.recorded_cue && (c.osc_address ?? '').trim()).length;
   const clipCount = map?.clips.length ?? 0;
@@ -54,11 +51,12 @@ export default function MidiRecBar({
       <button
         className={`mr-btn ${recording ? 'rec on' : 'rec'}`}
         data-testid="rec-toggle"
-        title={recording
+        disabled={locked && !recording}
+        title={locked && !recording ? "Mở khóa bài để ghi" : recording
           ? 'dừng ghi'
           : 'Ghi phím MIDI, bấm clip, bấm nút effect và kéo Opacity trong Resolume vào làn R'}
         onClick={() => onRecord(!recording)}
-      >{recording ? '■ DỪNG' : '● REC BẬT'}</button>
+      >{recording ? '■ DỪNG' : locked ? 'REC KHÓA' : '● REC BẬT'}</button>
 
       <span className="mr-chip" title="độ dài mặc định của một lần bấm: 1 giây, không phụ thuộc clip">
         PAD: Tự động
@@ -81,14 +79,15 @@ export default function MidiRecBar({
       >{busy ? '…' : `Resolume${clipCount ? ` (${clipCount})` : ''}`}</button>
 
       <button
-        className={`mr-btn ${learning && learning === selectedCueId ? 'on' : ''}`}
-        data-testid="learn-map"
-        disabled={!selectedCueId}
-        title={selectedCueId
-          ? 'xác nhận mode của clip: giữ và nhả phím MIDI một lần'
-          : 'chọn một cue trước'}
-        onClick={() => onLearn(learning === selectedCueId ? null : selectedCueId)}
-      >{learning && learning === selectedCueId ? '● ĐANG HỌC' : 'MAP'}</button>
+        type="button"
+        className={`mr-btn${snap.auto_next ? ' on' : ''}`}
+        data-testid="auto-next"
+        aria-pressed={!!snap.auto_next}
+        disabled={!snap.end_music || snap.transport_mode !== 'live' || snap.chase_enabled}
+        title="LIVE + END NHẠC, không bám LTC: chuyển đến đầu bài kế tiếp và chờ bấm Play"
+        onKeyDown={(event) => { if (event.code === 'Space') event.stopPropagation(); }}
+        onClick={() => onAutoNext(!snap.auto_next)}
+      >AUTO NEXT</button>
 
       <button
         type="button"

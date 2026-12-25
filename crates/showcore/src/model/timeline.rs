@@ -39,6 +39,8 @@ impl Track {
 /// This mirrors the verified reference model (folders own tracks *and* cue order).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Folder {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edit_locked: bool,
     pub id: FolderId,
     pub name: String,
     #[serde(default)]
@@ -66,6 +68,7 @@ pub struct Folder {
 impl Folder {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
         Folder {
+            edit_locked: false,
             id: id.into(),
             name: name.into(),
             color: String::new(),
@@ -172,6 +175,9 @@ pub struct Clip {
     /// Source in-point, in seconds into the media file.
     #[serde(default, alias = "audio_offset_secs")]
     pub source_in_secs: f64,
+    /// Per-appearance trim. Omit unity to preserve old project and autosave hashes.
+    #[serde(default, skip_serializing_if = "unity_db")]
+    pub gain_db: f32,
     /// Source out-point, in seconds into the media file. `None` means "to the end
     /// of the file", which is what a freshly dropped clip uses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +187,8 @@ pub struct Clip {
     #[serde(default)]
     pub hidden: bool,
 }
+
+fn unity_db(db: &f32) -> bool { *db == 0.0 }
 
 impl Clip {
     pub fn new(id: impl Into<String>, track: impl Into<String>, start_frame: u64, duration_frames: u64) -> Self {
@@ -193,6 +201,7 @@ impl Clip {
             cue_id: None,
             media_id: None,
             source_in_secs: 0.0,
+            gain_db: 0.0,
             source_out_secs: None,
             note: String::new(),
             hidden: false,

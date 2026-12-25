@@ -27,6 +27,7 @@ pub struct VoiceWindow {
     pub duration_frames: u64,
     /// Seconds into the file where the clip begins (left trim).
     pub source_in_secs: f64,
+    pub gain: f32,
     pub fade_start: bool,
     pub fade_end: bool,
 }
@@ -70,6 +71,7 @@ pub fn windows_for(project: &Project) -> Vec<VoiceWindow> {
                 start_frame: c.start_frame,
                 duration_frames: c.duration_frames,
                 source_in_secs: c.source_in_secs.max(0.0),
+                gain: super::mixer::master_gain_of(c.gain_db.clamp(-60.0, 12.0)),
                 fade_start: !continuous(ends.get(&(key.0, key.1, key.2, c.start_frame)), c.source_in_secs),
                 fade_end: !continuous(starts.get(&(key.0, key.1, key.2, end_frame)), source_end),
             })
@@ -106,6 +108,7 @@ pub struct VoiceUpdate {
     pub start_frame: u64,
     pub duration_frames: u64,
     pub source_offset: u64,
+    pub gain: f32,
     pub fade_start: bool,
     pub fade_end: bool,
     pub folder: Option<String>,
@@ -166,6 +169,7 @@ pub fn plan(mixer: &Mixer, windows: &[VoiceWindow]) -> SyncPlan {
             || v.duration_frames != w.duration_frames
             || v.source_offset != offset
             || v.folder != w.folder
+            || v.gain != w.gain
             || v.fade_start != w.fade_start
             || v.fade_end != w.fade_end;
         if !changed { continue; }
@@ -186,6 +190,7 @@ pub fn plan(mixer: &Mixer, windows: &[VoiceWindow]) -> SyncPlan {
             duration_frames: w.duration_frames,
             source_offset: offset,
             folder: w.folder.clone(),
+            gain: w.gain,
             fade_start: w.fade_start,
             fade_end: w.fade_end,
             rendered_shift,
@@ -217,6 +222,7 @@ pub fn apply(
         v.duration_frames = u.duration_frames;
         v.source_offset = u.source_offset;
         v.folder = u.folder.clone();
+        v.gain = u.gain;
         v.fade_start = u.fade_start;
         v.fade_end = u.fade_end;
         if u.reseek {
@@ -241,6 +247,7 @@ pub fn apply(
         v.duration_frames = w.duration_frames;
         v.source_offset = (w.source_in_secs * rate as f64).round() as u64;
         v.folder = w.folder.clone();
+        v.gain = w.gain;
         v.fade_start = w.fade_start;
         v.fade_end = w.fade_end;
         mixer.add_voice(v);
@@ -368,9 +375,32 @@ mod tests {
             start_frame: start,
             duration_frames: dur,
             source_in_secs: in_secs,
+            gain: 1.0,
             fade_start: true,
             fade_end: true,
         }
+    }
+
+    #[test]
+    fn clip_gain_updates_only_its_voice_without_reopening_or_seeking() {
+        let mut p = Project::new("gain");
+        for (id,start) in [("one",0), ("two",90)] {
+            let mut clip = crate::model::timeline::Clip::new(id, "a1", start, 90);
+            clip.media_id = Some("m".into());
+            clip.folder_id = Some(p.active_folder_id.clone());
+            p.clips.insert(id.into(),clip);
+        }
+        p.clips.get_mut("one").unwrap().gain_db = -6.0;
+        let mut m = mixer_with(&windows_for(&p));
+        assert!((m.voices()[0].gain - 0.501187).abs() < 1e-5);
+        p.clips.get_mut("one").unwrap().gain_db = 6.0;
+        let windows = windows_for(&p);
+        let changes = plan(&m, &windows);
+        assert_eq!(changes.updates.len(), 1);
+        assert!(!changes.updates[0].reseek);
+        reconcile(&mut m, &windows, |_| panic!("gain must reuse decoder"));
+        assert!((m.voices()[0].gain - 1.995262).abs() < 1e-5);
+        assert_eq!(m.voices()[1].gain, 1.0);
     }
 
     fn mixer_with(windows: &[VoiceWindow]) -> Mixer {

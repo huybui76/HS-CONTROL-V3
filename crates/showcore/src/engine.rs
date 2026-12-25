@@ -140,11 +140,18 @@ pub struct EngineSnapshot {
 }
 
 pub struct PlaybackEngine {
+    // Runtime permissions never travel with a saved show.
+    auto_fx: std::collections::HashSet<String>,
+    fx_reset: Vec<Emission>,
+    // Last successful Normal/Loop trigger per Arena host and layer.
+    fx_clips: std::collections::BTreeMap<(String,u32),u32>,
+    tempo_request: Option<(String,f32,bool)>,
     clock: ShowClock,
     /// Timecode follower (chase mode).
     chaser: crate::chase::Chaser,
     chase_nudge_frames: i64,
     scheduler: CueScheduler,
+    prepared_song: Option<String>,
     /// Hold releases queued by pause/stop/seek, emitted on the next tick.
     pending_releases: Vec<crate::scheduler::SchedAction>,
     hold_packets: std::collections::HashMap<HoldKey, Vec<Emission>>,
@@ -221,8 +228,13 @@ impl PlaybackEngine {
         PlaybackEngine {
             clock: ShowClock::new(rate),
             scheduler: CueScheduler::new(lookahead_frames),
+            prepared_song: None,
             chaser: crate::chase::Chaser::new(crate::chase::ChaseConfig::default()),
             chase_nudge_frames: 0,
+            auto_fx: Default::default(),
+            fx_reset: Vec::new(),
+            fx_clips: Default::default(),
+            tempo_request: None,
             pending_releases: Vec::new(),
             hold_packets: std::collections::HashMap::new(),
             router: OutputRouter::new(),
@@ -393,6 +405,15 @@ impl PlaybackEngine {
         }
     }
 
+    /// Leave the finished song parked at its end, with no running scheduler.
+    pub fn prepare_next_song(&mut self, song: &str) {
+        // finish_playing_at already remembered the old playhead.
+        self.playing_song = None;
+        self.stop_playing();
+        self.prepared_song = Some(song.to_owned());
+        self.set_playhead(song, 0);
+    }
+
     pub fn play_selected_song(&mut self) {
         let song = match self.project.lock() {
             Ok(project) => project.active_folder_id.clone(),
@@ -408,6 +429,7 @@ impl PlaybackEngine {
     ///  * the song's own remembered playhead is the starting point;
     ///  * resuming the song that is already paused continues from where it was.
     pub fn play_song_now(&mut self, song: &str) {
+        let prepared = self.prepared_song.take();
         if self.playing_song.as_deref() != Some(song) {
             self.stop();
             self.playing_song = Some(song.to_string());
@@ -415,6 +437,9 @@ impl PlaybackEngine {
             let at = self.stored_playhead(song);
             self.clock.seek(at);
             self.scheduler.set_epoch(self.clock.epoch());
+            if at == 0 && prepared.as_deref() == Some(song) {
+                self.scheduler.include_start_on_first_tick();
+            }
         } else if self.clock.state() == TransportState::Playing {
             return;
         }
@@ -601,6 +626,7 @@ impl PlaybackEngine {
 
     /// Send every queued manual cue through the router. Called from the tick loop.
     pub fn drain_pending_manual<S: Sink>(&mut self, sink: &mut S) -> usize {
+        self.drain_fx(sink);
         let mut n = self.drain_hold_releases(sink).len();
         let queued = std::mem::take(&mut self.pending_manual);
         for (cue_id, instance) in queued {
@@ -707,6 +733,16 @@ impl PlaybackEngine {
     /// Swap the project the engine schedules against (after an edit or load).
     /// The clock and transport state are deliberately preserved.
     pub fn replace_project(&mut self, project: Project) {
+        if self.auto_fx_active() {
+            let changed = {
+                let old = self.project.lock().unwrap();
+                self.auto_fx.iter().any(|id| match (old.cues.get(id),project.cues.get(id)) {
+                    (Some(a),Some(b)) => a.osc_address != b.osc_address || a.osc_out_ids != b.osc_out_ids,
+                    _ => true,
+                }) || old.osc_outputs != project.osc_outputs
+            };
+            if changed { self.set_auto_fx(Default::default()); }
+        }
         *self.project.lock().unwrap() = project;
         self.scheduler.invalidate_index();
     }
@@ -714,7 +750,74 @@ impl PlaybackEngine {
     pub fn project_clone(&self) -> Project {
         self.project.lock().unwrap().clone()
     }
-    pub fn set_mode(&mut self, m: OutputMode) { self.router.set_mode(m); }
+    pub fn set_mode(&mut self, m: OutputMode) {
+        if m == OutputMode::Safe {
+            self.set_auto_fx(Default::default());
+            self.fx_reset.clear();
+            self.fx_clips.clear();
+            self.tempo_request = None;
+        }
+        self.router.set_mode(m);
+    }
+
+    pub fn set_auto_fx(&mut self, ids: std::collections::HashSet<String>) {
+        if ids.is_empty() && !self.auto_fx.is_empty() {
+            self.collect_fx_releases();
+        }
+        if !ids.is_empty() { self.fx_clips.clear(); }
+        self.auto_fx = ids;
+    }
+
+    pub fn take_stopped_clips(&mut self) -> Vec<(String,u32,u32)> {
+        if self.mode()!=OutputMode::Live || self.auto_fx_active() { return Vec::new(); }
+        std::mem::take(&mut self.fx_clips).into_iter()
+            .map(|((host,layer),clip)| (host,layer,clip)).collect()
+    }
+
+    pub fn auto_fx_active(&self) -> bool { !self.auto_fx.is_empty() }
+
+    pub fn queue_tempo(&mut self, output: String, bpm: f32, resync: bool) {
+        if self.mode() == OutputMode::Live && (30.0..=400.0).contains(&bpm) {
+            self.tempo_request = Some((output,bpm,resync));
+        }
+    }
+
+    fn drain_fx<S: Sink>(&mut self, sink: &mut S) {
+        if self.mode() != OutputMode::Live { return; }
+        if let Some((id,bpm,resync)) = self.tempo_request.take() {
+            let outputs: Vec<_> = self.project.lock().unwrap().osc_outputs.iter()
+                .filter(|o| o.enabled && o.id == id)
+                .map(|o| (o.id.clone(),o.host.clone(),o.port)).collect();
+            for path in ["tempo","resync"] {
+                if path == "resync" && !resync { break; }
+                self.emit_resolved(Resolved {
+                    hold_instance: None, cue_id: "bpm-sync".into(), kind: EmissionKind::Trigger,
+                    address: format!("/composition/tempocontroller/{path}"),
+                    args: vec![if path == "tempo" {crate::model::cue::OscArg::Float(bpm)}
+                        else {crate::model::cue::OscArg::Int(1)}],
+                    epoch: self.clock.epoch(), routed: Some(vec![id.clone()]), outputs: outputs.clone(),
+                },sink,&mut Vec::new());
+            }
+        }
+        if self.auto_fx_active() { return; }
+        for end in std::mem::take(&mut self.fx_reset) {
+            if sink.deliver(&end) == Some(true) { self.record_delivery(&end); }
+        }
+    }
+    fn collect_fx_releases(&mut self) {
+        for packets in self.hold_packets.values_mut() {
+            packets.retain(|packet| {
+                if !packet.cue_id.starts_with("hsfx-") { return true; }
+                let mut end = packet.clone();
+                end.kind = EmissionKind::HoldEnd;
+                end.args = vec![crate::model::cue::OscArg::Int(0)];
+                self.fx_reset.push(end);
+                false
+            });
+        }
+        self.hold_packets.retain(|_,packets| !packets.is_empty());
+    }
+
     /// Router access for callers that arm destinations themselves (harnesses, tests).
     pub fn router_mut(&mut self) -> &mut crate::router::OutputRouter { &mut self.router }
     pub fn mode(&self) -> OutputMode { self.router.mode() }
@@ -1022,6 +1125,7 @@ impl PlaybackEngine {
     /// per-cue routing (`osc_out_ids == None`) keeps the historical behaviour of
     /// going to every enabled output.
     fn emit_resolved<S: Sink>(&mut self, r: Resolved, sink: &mut S, sent: &mut Vec<Emission>) {
+        if r.cue_id.starts_with("hsfx-") && !self.auto_fx.contains(&r.cue_id) { return; }
         let targets: Vec<(String, String, u16)> = r
             .outputs
             .iter()
@@ -1055,6 +1159,16 @@ impl PlaybackEngine {
                     if let Some(instance) = &e.hold_instance {
                         self.hold_packets.entry(instance.clone()).or_default().push(e.clone());
                     }
+                    if e.cue_id.starts_with("hsfx-") {
+                        if let [crate::model::cue::OscArg::Float(value)] = e.args.as_slice() {
+                            self.fx_reset.retain(|p| p.output_id != e.output_id || p.osc_address != e.osc_address);
+                            if *value != 0.0 {
+                                let mut end = e.clone();
+                                end.args = vec![crate::model::cue::OscArg::Float(0.0)];
+                                self.fx_reset.push(end);
+                            }
+                        }
+                    }
                     sent.push(e);
                 }
                 _ => {
@@ -1075,6 +1189,22 @@ impl PlaybackEngine {
     }
 
     fn record_delivery(&mut self, emission: &Emission) {
+        if self.mode() == OutputMode::Live && emission.kind != EmissionKind::HoldEnd {
+            let addr = &emission.osc_address;
+            if let Some(base) = addr.strip_suffix("/connect") {
+                if let Some((layer,clip)) = crate::clip_state::parse_clip_path(base) {
+                    let key = (emission.host.clone(),layer);
+                    if emission.cue_id.starts_with("hsfx-") && emission.kind == EmissionKind::Trigger {
+                        self.fx_clips.insert(key,clip);
+                    } else {
+                        self.fx_clips.remove(&key);
+                    }
+                }
+            } else if let Some(layer) = addr.strip_prefix("/composition/layers/")
+                .and_then(|s|s.strip_suffix("/clear")).and_then(|s|s.parse::<u32>().ok()) {
+                self.fx_clips.remove(&(emission.host.clone(),layer));
+            }
+        }
         self.note_own_send(&emission.osc_address);
         if self.midi_recording
             && crate::osc_in::ResolumeOpacity::from_address(&emission.osc_address).is_some()
@@ -1234,6 +1364,7 @@ impl PlaybackEngine {
     pub fn send_cue_now<S: Sink>(&mut self, cue_id: &str, instance: Option<&str>, sink: &mut S) -> usize {
         let resolved: Option<Resolved> = {
             let project = self.project.lock().unwrap();
+            if cue_id.starts_with("hsfx-") { return 0; }
             let Some(cue) = project.cues.get(cue_id) else { return 0 };
             // Deliberately *not* `targets_something()`: that also asks whether the
             // cue is switched on, and "Phát ngay" is the operator overriding exactly
@@ -1697,6 +1828,52 @@ mod tests {
             assert_eq!(remote.0.iter().map(|e| &e.osc_address).collect::<Vec<_>>(),
                 button.0.iter().map(|e| &e.osc_address).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn stopping_normal_fx_requests_only_its_last_delivered_clip() {
+        let mut c = Cue::new("hsfx-test", "Shine");
+        c.osc_address = "/composition/layers/12/clips/1/connect".into();
+        let mut e=engine_with(vec![c]);
+        e.set_mode(OutputMode::Live);
+        e.set_auto_fx(["hsfx-test".to_string()].into());
+        let mut sink=CollectSink(Vec::new());
+        e.tick(&mut sink);
+        e.set_auto_fx(Default::default());
+        e.drain_pending_manual(&mut sink);
+        assert_eq!(e.take_stopped_clips(),vec![("127.0.0.1".to_string(),12,1)]);
+        assert!(e.take_stopped_clips().is_empty());
+    }
+
+    #[test]
+    fn auto_fx_defaults_off_and_stop_releases_only_generated_holds() {
+        let held = |id: &str| {
+            let mut c = Cue::new(id, "Hold");
+            c.default_mode = CueMode::Hold;
+            c.default_duration_frames = 300;
+            c
+        };
+        let mut e = engine_with(vec![held("manual"),held("hsfx-1")]);
+        e.set_mode(OutputMode::Live);
+        let mut sink = CollectSink(Vec::new());
+        e.tick(&mut sink);
+        assert_eq!(sink.0.len(),1);
+        assert_eq!(sink.0[0].cue_id,"manual");
+        let mut e = engine_with(vec![held("manual"),held("hsfx-1")]);
+        e.set_mode(OutputMode::Live);
+        e.set_auto_fx(["hsfx-1".to_string()].into());
+        sink.0.clear();
+        e.tick(&mut sink);
+        assert_eq!(sink.0.len(),2);
+        e.set_auto_fx(Default::default());
+        e.drain_pending_manual(&mut sink);
+        assert_eq!(sink.0.len(),3);
+        assert_eq!(sink.0[2].cue_id,"hsfx-1");
+        assert_eq!(sink.0[2].kind, EmissionKind::HoldEnd);
+        e.pause();
+        e.drain_pending_manual(&mut sink);
+        assert_eq!(sink.0.len(),4);
+        assert_eq!(sink.0[3].cue_id,"manual");
     }
 
     #[test]

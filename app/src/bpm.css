@@ -1,0 +1,258 @@
+dialog.bpmBox {
+  --mint: #53f4be;
+  --edge: #364253;
+  --ink: #0b0f18;
+  color: #edf3ff;
+  background: var(--ink);
+  border: 1px solid #55627a;
+  box-shadow: 0 20px 70px #000c;
+  border-radius: 10px;
+  width: min(930px, 96vw);
+  max-height: 94vh;
+  padding: 0;
+  margin: auto;
+  font: 13px system-ui;
+  overflow: auto;
+  color-scheme: dark;
+}
+.bpmBox::backdrop {
+  background: #03060bad;
+}
+.bpmBox header,
+.bpmBox .line,
+.bpmBox nav,
+.bpmBox .beats,
+.bpmBox .metrics,
+.bpmBox label,
+.bpmBox .rule > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.bpmBox header {
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--edge);
+  font-size: 17px;
+}
+.bpmBox main {
+  display: block;
+  padding: 0 20px 12px;
+  overflow: visible;
+}
+.bpmBox .line {
+  flex-wrap: wrap;
+  padding: 13px 0;
+}
+.bpmBox .spacer {
+  flex: 1;
+}
+.bpmBox button,
+.bpmBox input,
+.bpmBox select,
+.bpmBox .beats b {
+  font: inherit;
+  min-width: 0;
+  max-width: 100%;
+  background: #161c28;
+  color: #e6eaf5;
+  border: 1px solid #465265;
+  border-radius: 6px;
+  padding: 7px 11px;
+}
+.bpmBox button,
+.bpmBox .beats b {
+  cursor: pointer;
+  font-weight: 700;
+}
+.bpmBox button:hover {
+  border-color: var(--mint);
+}
+.bpmBox button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.bpmBox button[aria-pressed='true'],
+.bpmBox .beats b.lit {
+  background: var(--mint);
+  color: #031f17;
+  border-color: transparent;
+}
+.bpmBox nav button,
+.bpmBox nav button[aria-pressed='true'] {
+  border: none;
+  background: transparent;
+  color: #adb9cd;
+  border-bottom: 3px solid var(--edge);
+  flex: 1;
+  padding: 12px;
+  border-radius: 0;
+}
+.bpmBox nav button[aria-pressed='true'] {
+  border-color: var(--mint);
+  color: white;
+}
+.bpmBox .metrics,
+.bpmBox footer {
+  padding: 15px 0;
+  border-top: 1px solid var(--edge);
+  justify-content: space-around;
+  flex-wrap: wrap;
+}
+.bpmBox .metrics > div {
+  flex: 1;
+  padding: 0 16px;
+  border-left: 1px solid var(--edge);
+}
+.bpmBox .metrics > div:first-child {
+  border: 0;
+}
+.bpmBox small {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  color: #b6c3d4;
+}
+.bpmBox .metrics strong {
+  display: block;
+  font:
+    700 54px ui-monospace,
+    monospace;
+  color: var(--mint);
+}
+.bpmBox .metrics.compact strong {
+  font-size: 27px;
+}
+.bpmBox .metrics strong.orange,
+.bpmBox .orange {
+  color: #ff9b23;
+}
+.bpmBox .beats {
+  margin-top: 6px;
+}
+.bpmBox .beats b {
+  font-size: 17px;
+  flex: 1;
+  text-align: center;
+}
+.bpmBox svg {
+  width: 100%;
+  height: 190px;
+  background: repeating-linear-gradient(0deg, transparent 0 37px, #293345 37px 38px), #080d15;
+  border: 1px solid var(--edge);
+}
+.bpmBox .bpmActions {
+  justify-content: center;
+  border-bottom: 1px solid var(--edge);
+}
+.bpmBox .bpmActions button {
+  padding: 10px 20px;
+  font-size: 15px;
+}
+.bpmBox button.tap {
+  background: #ff9b23;
+  color: #171006;
+}
+.bpmBox button.stop {
+  background: #391719;
+  color: #ff7772;
+  border-color: #cd4444;
+}
+.bpmBox .rule {
+  display: grid;
+  grid-template-columns: 1fr 2.35fr 1.2fr 1.1fr 1.1fr;
+  gap: 8px;
+  align-items: center;
+  padding: 5px;
+  border-bottom: 1px solid #252d3c;
+}
+.bpmBox .rule > * {
+  min-width: 0;
+}
+.bpmBox .rule input:not([type='checkbox']) {
+  flex: 1;
+  width: 60px;
+}
+.bpmBox input {
+  accent-color: var(--mint);
+}
+.bpmBox input[type='range'] {
+  width: 105px;
+  padding: 0;
+}
+.bpmBox input[type='checkbox'] {
+  appearance: none;
+  flex: none;
+  width: 32px;
+  height: 17px;
+  padding: 0;
+  border-radius: 20px;
+  background: radial-gradient(circle at 8px, #bbc3d1 5px, transparent 6px), #353f4e;
+}
+.bpmBox input[type='checkbox']:checked {
+  background: radial-gradient(circle at 22px, #06241e 5px, transparent 6px), var(--mint);
+}
+.bpmBox section > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 5px;
+  max-height: 110px;
+  overflow: auto;
+  color: var(--mint);
+}
+.bpmBox footer {
+  padding-bottom: 0;
+  color: #ffbf6b;
+}
+@media (max-width: 740px) {
+  .bpmBox .rule {
+    grid-template-columns: 1fr 1fr;
+  }
+  .bpmBox .rule:first-child {
+    display: none;
+  }
+  .bpmBox .rule > div {
+    grid-column: 1/-1;
+  }
+  .bpmBox .metrics strong {
+    font-size: 32px;
+  }
+  .bpmBox main {
+    padding: 0 10px 10px;
+  }
+  .bpmBox .metrics > div {
+    padding: 0 4px;
+  }
+  .bpmBox .line,
+  .bpmBox .beats {
+    gap: 5px;
+  }
+  .bpmBox .bpmActions button {
+    padding: 6px 10px;
+  }
+  .bpmBox header {
+    font-size: 13px;
+  }
+}
+.bpmBox .rules {
+  max-height: 36vh;
+  overflow: auto;
+}
+.bpmBox .rule:first-child {
+  position: sticky;
+  top: 0;
+  background: var(--ink);
+  z-index: 1;
+}
+.bpmBox .stop {
+  position: sticky;
+  bottom: 0;
+}
+.bpmBox .rule input[type='range'] {
+  padding: 0;
+  border: 0;
+}
+.bpmBox .line[role='alert'] {
+  padding: 10px;
+  background: #322412;
+  color: #ffd59b;
+}

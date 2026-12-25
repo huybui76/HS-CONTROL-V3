@@ -49,6 +49,7 @@ function convertMock(finishBeforeReply, scenario) {
   const followRangeRequests = window.followRangeRequests = [];
   const endMusicRequests = window.endMusicRequests = [];
   let endMusic = false;
+  let autoNext = false;
   let followEpoch = 42;
   let followRange = 10;
   if (followSync) window.setMicReading = (offset_ms, synchronized) => {
@@ -88,7 +89,8 @@ function convertMock(finishBeforeReply, scenario) {
   const envelopeDirect = scenario === 'envelope-direct';
   const contextEdit = scenario === 'context-edit';
   const oscArgs = scenario === 'osc-args';
-  const envelope = scenario === 'envelope' || envelopeDirect || smpte || rapidPresses || contextEdit || oscArgs;
+  const oscFloat = scenario === 'osc-float';
+  const envelope = scenario === 'osc-labels' || scenario === 'envelope' || envelopeDirect || smpte || rapidPresses || contextEdit || oscArgs || oscFloat;
   const cues = envelope ? [{id:'float-cue',name:'Fader',mode:'float',osc_address:'/fader',args:[],enabled:true,duration_frames:30,color:'#aa66ee',folder_id:'main'}] : [];
   if (songStatus) cues.push(
     {id:'intro',name:'Intro sân khấu',mode:'trigger',osc_address:'/intro',args:[],enabled:true,duration_frames:1,folder_id:'a'},
@@ -102,6 +104,21 @@ function convertMock(finishBeforeReply, scenario) {
     instances[0].track = 'v2';
     instances.push({ ...instances[0], id:'other-block', start_frame:56 });
   }
+  if (scenario === 'osc-labels') {
+    Object.assign(cues[0],{name:'Layer 2 · Opacity',osc_address:'/composition/layers/2/video/opacity'});
+    instances[0].duration_frames = 45;
+    for (const n of [1,2]) {
+      const id = 'clip'+n;
+      cues.push({...cues[0],id,name:'Layer 12 · Clip '+n,mode:'trigger',osc_address:'/composition/layers/12/clips/'+n+'/connect'});
+      instances.push({...instances[0],id,cue_id:id,mode:'trigger',start_frame:48+n*16,duration_frames:10,envelope:[]});
+    }
+    window.painted=[];
+    const paint=CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText=function(text,...args){
+      if(window.painted.length<5000) window.painted.push([text,this.fillStyle]);
+      return paint.call(this,text,...args);
+    };
+  }
   if (envelopeDirect) instances[0].envelope.push({at:29,value_milli:820});
   if (rapidPresses) {
     instances[0].mode = 'trigger';
@@ -113,6 +130,7 @@ function convertMock(finishBeforeReply, scenario) {
   const envelopeCommits = window.envelopeCommits = [];
   const smpteCommits = window.smpteCommits = [];
   if (oscArgs) instances[0].args = [{type:'int',value:2}];
+  if (oscFloat) instances[0].args = [{type:'float',value:Math.fround(0.37)}];
   const oscArgWrites = window.oscArgWrites = [];
   const files = ['one', 'two'].map(id => ({
     id, path: '/fixtures/' + id + '.mp3', relative_path: '', format:'mp3',
@@ -128,6 +146,7 @@ function convertMock(finishBeforeReply, scenario) {
       if(entry.event===event) handlers.get(entry.handler)?.({ event, payload });
     }
   };
+  window.sendNativeDrag = (type, payload = {}) => send(`tauri://drag-${type}`, payload);
   window.requestNativeQuit = () => send(quitDirty ? 'close-requested-dirty' : 'document-batch-quit-requested', null);
   localStorage.setItem('hs.convert.settings',JSON.stringify({out_dir:'/fixtures/output',format:staleOgg?'ogg':'wav'}));
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(_, id) { listeners.delete(id); } };
@@ -162,9 +181,11 @@ function convertMock(finishBeforeReply, scenario) {
           followRangeRequests.push(args.seconds);
           followRange = args.seconds;
           return;
+        case 'set_auto_next': autoNext = args.enabled; return;
         case 'set_end_music':
           endMusicRequests.push(args.enabled);
           endMusic = args.enabled;
+          if (!endMusic) autoNext = false;
           return;
         case 'main_set_pinned': (window.mainPinCalls ??= []).push(args.pinned); return;
         case 'plugin:event|listen': { const id=next++; listeners.set(id,args); return id; }
@@ -227,6 +248,14 @@ function convertMock(finishBeforeReply, scenario) {
           send('convert://finished',finished);
           return;
         }
+        case 'set_folder_switch':
+          songFolders.find(song=>song.id===args.id)[args.field]=args.value;
+          songRevision++;
+          return;
+        case 'set_folder_color':
+          songFolders.find((song) => song.id === args.id).color = args.color;
+          songRevision++;
+          return;
         case 'set_folder_offset': {
           const fields = args.timecode.split(':').map(Number);
           const offset_frames = ((fields[0] * 60 + fields[1]) * 60 + fields[2]) * 30 + fields[3];
@@ -263,13 +292,17 @@ function convertMock(finishBeforeReply, scenario) {
           ? {frame:900,state:'playing',rate:'30',revision:0,active_folder:'b',playing_song:'a',playhead:87}
           : pasteSingle ? {frame:135,state:'playing',rate:'30',revision:0,active_folder:'main',playing_song:'main',playhead:41}
           : followSync ? {frame:300,state:'playing',epoch:followEpoch,rate:'30',active_folder:'main',playing_song:'main',timecode:'00:00:10:00',revision:0}
-          : {frame:0,state:'stopped',rate:smpte ? '29.97' : '30',timecode:smpte ? '00:00:00;00' : '00:00:00:00',revision:0,end_music:endMusic};
+          : {frame:0,state:'stopped',rate:smpte ? '29.97' : '30',timecode:smpte ? '00:00:00;00' : '00:00:00:00',revision:0,end_music:endMusic,auto_next:autoNext,transport_mode:window.testMode ?? 'safe',chase_enabled:!!window.testChase,advance_count:window.advanceCount ?? 0};
         case 'cues': if (songStatus) return {revision:songRevision,cues,instances:[],clips:[],folders:songFolders,active_folder:viewedSong,playing_song:playingSong};
           return {revision:envelopeCommits.length+smpteCommits.length+oscArgWrites.length,cues,instances:structuredClone(instances),clips:audioFollow ? [followClip] : []};
         case 'set_instance_field':
           if (oscArgs && args.field === 'args') {
             oscArgWrites.push(args.id);
             instances[0].args = args.value;
+          }
+          if (oscFloat && args.field === 'args') {
+            oscArgWrites.push(args.value[0].value);
+            instances[0].args = [{type:'float',value:Math.fround(args.value[0].value)}];
           }
           if (args.field === 'smpte_frame') {
             smpteCommits.push(args.value);
@@ -325,7 +358,59 @@ async function openConvert(browser) {
 const enabled = id => `!document.querySelector('[data-testid=${id}]').disabled`;
 const paused = 'document.querySelector("[data-testid=cv-pause]").title==="Tiếp tục"';
 
-test('music rows show the current preview, clear the old output error and remove only library items', () =>
+test('Music imports all paths dropped on its Finder target in the Retina webview', () =>
+  withBrowser(async browser => {
+    const {js,until,call} = browser;
+    await call('Emulation.setDeviceMetricsOverride', {width:900,height:650,deviceScaleFactor:2,mobile:false});
+    await click(browser, '[data-testid="tab-nhac"]');
+    const paths = ['/fixtures/Nhạc thử.wav', '/fixtures/Thử nhiều file.mp3'];
+    const drop = outside => js(`(() => {
+      const box = document.querySelector('[data-testid="import-media"]').getBoundingClientRect();
+      window.sendNativeDrag('drop', {
+        position:{x:Math.floor(${outside ? 'box.right + 100' : 'box.left + box.width / 2'}),y:Math.floor(box.top + box.height / 2)},
+        paths:${JSON.stringify(paths)},
+      });
+    })()`);
+    await drop(true);
+    assert.deepEqual(await js('window.musicDropImports'), []);
+    await drop(false);
+    await until('document.querySelector("[data-testid=media-msg]")?.textContent.includes("Đã nhập 2/2 file")');
+    assert.deepEqual(await js('window.musicDropImports'), paths);
+    const names = () => js('Array.from(document.querySelectorAll("[data-testid=media-item] .lc-sname"), el => el.textContent)');
+    assert.deepEqual(await names(), ['Thử nhiều file.mp3', 'Nhạc thử.wav']);
+    await click(browser, '[data-testid="media-sort"]');
+    assert.deepEqual(await names(), ['Nhạc thử.wav', 'Thử nhiều file.mp3']);
+    await click(browser, '[data-testid="tab-bai"]');
+    await click(browser, '[data-testid="tab-nhac"]');
+    await until('document.querySelectorAll("[data-testid=media-item]").length === 2');
+    assert.deepEqual(await names(), ['Thử nhiều file.mp3', 'Nhạc thử.wav']);
+    await click(browser, '[data-testid="tab-bai"]');
+    await js(`window.sendNativeDrag('drop',{position:{x:40,y:120},paths:${JSON.stringify(paths)}})`);
+    assert.deepEqual(await js('window.musicDropImports'), paths);
+  }, 900,650,`(${convertMock})(false); (${function () {
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel' });
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const items = [];
+    window.musicDropImports = [];
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'library') return structuredClone(items);
+      if (command === 'import_media') {
+        window.musicDropImports.push(args.path);
+        const item = {id:args.path,name:args.path.split('/').at(-1),sample_rate:48000,duration_secs:1};
+        items.push(item);
+        return item;
+      }
+      return invoke(command, args);
+    };
+  }})();`));
+
+async function songMenu(browser,id) {
+  await browser.js(`document.querySelector('[data-testid="folder-name-${id}"]').dispatchEvent(
+    new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:130,clientY:310}))`);
+  await browser.until('!!document.querySelector("[data-testid=song-menu]")');
+}
+
+test('music preview resets output errors and music removal preserves timecode', () =>
   withBrowser(async browser => {
     const {js,until} = browser;
     const row = name => `document.querySelector('[data-testid="preview-${name}"]').closest('li')`;
@@ -368,8 +453,18 @@ test('music rows show the current preview, clear the old output error and remove
     assert.deepEqual(await js('window.musicRemovals'), ['baira']);
     await click(browser, '[data-testid="remove-Zoshy-Nguoi-Toi-Yeu-beatback-master-fix-extended-stage-mix.wav"]');
     await until('document.querySelector("dialog[open]")?.textContent.includes("timeline")');
-    assert.equal(await js('!!document.querySelector("[data-testid=media-remove-confirm]")'), false);
+    assert.match(await js('document.querySelector("dialog[open]").textContent'), /Giữ nguyên bài timecode/);
     assert.ok(await js(dialogHasInset));
+    await click(browser, '[data-testid="media-remove-confirm"]');
+    await until('window.musicRemovals.length === 2');
+    assert.deepEqual(await js('window.removalClips'), ['audio']);
+    await click(browser, '[data-testid="tab-bai"]');
+    await songMenu(browser,"main");
+    await click(browser, '[data-testid="folder-del-main"]');
+    await until('!!document.querySelector("[data-testid=song-remove-music]")');
+    await click(browser, '[data-testid="song-remove-music"]');
+    await until('!!window.removedAudio');
+    assert.deepEqual(await js('window.removedAudio'), {ids:['audio'], audioOnly:true});
   }, 900,650,`(${convertMock})(false); (${function () {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     const items = [
@@ -396,7 +491,9 @@ test('music rows show the current preview, clear the old output error and remove
       if (command === 'preview_stop') { window.musicPreview = null; return; }
       if (command === 'audio_level') return {peak:0, device:window.musicOutput, preview_media_id:window.musicPreview};
       if (command === 'library') return structuredClone(items);
+      if (command === 'clips_delete') { window.removedAudio = args; return; }
       if (command === 'remove_media') {
+        window.removalClips = args.clipIds;
         window.musicRemovals.push(args.mediaId);
         items.splice(items.findIndex(item => item.id === args.mediaId), 1);
         return;
@@ -458,6 +555,42 @@ test('F04 adds audio at the viewed song playhead while another song plays', () =
     assert.deepEqual(await js('window.audioPlacement'), {mediaId:'media', track:'a1', startFrame:87, song:'b'});
   },1280,720,`(${convertMock})(false,"audio")`));
 
+test('responsive clocks keep both timecodes visible while switching labels between rows and columns', () =>
+  withBrowser(async ({js,until}) => {
+    await until(`!!document.querySelector('[data-testid="folder-playing-a"]') && !!document.querySelector('[data-testid="folder-viewing-b"]')`);
+    for (const width of [646, 864, 920, 1000, 1066, 1440, 863, 585, 584, 466, 326, 646]) {
+      const clocks = await js(`(() => {
+        const row = document.querySelector('.readouts');
+        row.style.width = '${width}px';
+        return [...row.children].map(card => {
+          const val = card.querySelector('.val');
+          const caption = card.querySelector('.lbl,.name');
+          const label = caption.getBoundingClientRect();
+          const v = val.getBoundingClientRect(), box = card.getBoundingClientRect();
+          return {text:caption.innerText.trim(),inset:label.left-box.left-card.clientLeft,gap:v.left-label.right,
+            labelSize:getComputedStyle(caption).fontSize,weight:getComputedStyle(caption).fontWeight,
+            size:parseFloat(getComputedStyle(val).fontSize), above:label.bottom <= v.top + 0.1,
+            left:label.right < v.left, fits:label.left >= box.left && v.left >= box.left && v.right <= box.right
+              && v.bottom <= box.bottom && val.scrollWidth <= val.clientWidth + 1};
+        });
+      })()`);
+      assert.equal(clocks[0].text,'NOW');
+      assert.equal(clocks[2].text,'LEFT');
+      for (const clock of clocks) assert.ok(clock.fits, JSON.stringify({width,clocks}));
+      for (const clock of [clocks[0],clocks[2]]) {
+        if (width >= 864) {
+          assert.equal(clock.inset,12);
+          assert.ok(clock.gap >= 12,JSON.stringify({width,clock}));
+        }
+        assert.equal(clock.labelSize,'9.6px');
+        assert.equal(clock.weight,'800');
+        if (width >= 585) assert.equal(clock.size,width >= 864 ? 36.4 : 24);
+        assert.ok(width >= 864 ? clock.left : clock.above,JSON.stringify({width,clocks}));
+      }
+      if (width >= 585) assert.equal(clocks[1].size,20);
+    }
+  }, 1500, 760, `(${convertMock})(false,"song-status")`));
+
 test('song sidebar distinguishes viewing, live playback and pause at minimum width', () =>
   withBrowser(async browser => {
     const {js,until}=browser;
@@ -465,29 +598,63 @@ test('song sidebar distinguishes viewing, live playback and pause at minimum wid
     const label = (kind,id) => `document.querySelector('[data-testid="folder-${kind}-${id}"]')`;
     const appearance = id => js(`(() => {
       const card = ${card(id)};
-      const head = card.querySelector('header');
-      return [getComputedStyle(card).borderTopColor, getComputedStyle(head).backgroundColor,
-        getComputedStyle(card.querySelector('.lc-offset')).backgroundColor,
-        getComputedStyle(card.querySelector('.lc-song-swatch')).backgroundColor];
+      const css = getComputedStyle(card);
+      return [css.animationName,css.backgroundColor,css.getPropertyValue('--song-color').trim(),
+        css.outlineWidth,css.outlineColor];
     })()`);
     await until(`!!${card('a')} && !!${card('b')} && document.querySelector('.tb2.play').classList.contains('on')`);
     assert.match(await js(`${card('a')}.textContent`), /Đang phát/);
     assert.match(await js(`${card('b')}.textContent`), /Đang xem/);
-    assert.deepEqual(await appearance('a'), ['rgb(67, 217, 120)', 'rgba(62, 226, 109, 0.15)', 'rgba(0, 0, 0, 0)', 'rgb(189, 149, 250)']);
-    assert.deepEqual(await appearance('b'), ['rgb(228, 167, 83)', 'rgba(255, 167, 65, 0.16)', 'rgba(0, 0, 0, 0)', 'rgb(117, 214, 192)']);
-    assert.match(await js(`getComputedStyle(${card('a')}.querySelector('header')).boxShadow`), /rgb\(93, 245, 138\).*inset/);
-    for (const control of ['color', 'del']) {
-      assert.equal(await js(`(() => {
-        const card = ${card('b')};
-        const control = card.querySelector('[data-testid="folder-${control}-b"]');
-        return !!control && control.getBoundingClientRect().right <= card.getBoundingClientRect().right;
-      })()`), true);
+    const [,purple] = await appearance('a');
+    const [,teal] = await appearance('b');
+    assert.notEqual(purple,teal);
+    assert.deepEqual((await appearance('a')).slice(0,4), ['song-playing-pulse',purple,'#bd95fa','4px']);
+    assert.deepEqual(await appearance('b'), ['none',teal,'#75d6c0','4px','rgb(255, 177, 62)']);
+    const phases = await js(`(() => {
+      const card = ${card('a')};
+      const pulse = card.getAnimations()[0];
+      const phases = [0,1000,2000].map(time => {
+        pulse.currentTime = time;
+        const css = getComputedStyle(card);
+        return [css.outlineColor,css.opacity,css.backgroundColor,card.offsetWidth,card.offsetHeight];
+      });
+      return [pulse.effect.getTiming().duration, ...phases];
+    })()`);
+    assert.equal(phases[0],2000);
+    assert.equal(phases[1][0],'rgb(71, 241, 140)');
+    assert.equal(phases[2][0],'rgba(71, 241, 140, 0.52)');
+    assert.deepEqual(phases[1].slice(1),phases[2].slice(1));
+    assert.deepEqual(phases[1],phases[3]);
+    assert.equal(await js(`document.querySelectorAll('.lc-song-swatch,.lc-olbl').length`),0);
+    assert.equal(await js(`[...document.querySelectorAll('.lc-folder')].every(card => {
+      const items = [...card.querySelectorAll('.lc-oval,.lc-pill,.lc-ico')];
+      const input = items[0];
+      return items.length === 3 && input.scrollWidth <= input.clientWidth + 1
+        && input.getBoundingClientRect().top >= card.querySelector('.lc-fname').getBoundingClientRect().bottom
+        && items.every((item,i) => !i || item.getBoundingClientRect().left >= items[i-1].getBoundingClientRect().right);
+    })`),true);
+    assert.equal(await js(`document.querySelectorAll('[data-testid^="folder-color-"],[data-testid^="folder-del-"]').length`),0);
+    assert.equal(await js(`(()=>{const t=${card('b')}.querySelector('.lc-fname');
+      return Math.round(t.getBoundingClientRect().height / parseFloat(getComputedStyle(t).lineHeight));})()`),2);
+    await songMenu(browser,'b');
+    for (const control of ['color','del']) {
+      assert.equal(await js(`document.querySelector('[data-testid="folder-${control}-b"]').getBoundingClientRect().right<=innerWidth`),true);
     }
+    assert.ok(await js(`document.querySelector(".lc-songmenu").getBoundingClientRect().left >= ${card('b')}.getBoundingClientRect().right`));
+    await click(browser,'[data-testid="song-menu-lock"]');
+    await until(`${card('b')}.classList.contains("song-locked") && ${card('b')}.querySelector(".lc-oval").disabled`);
+    assert.ok(await js('!!document.querySelector(".cueinsp[inert]")'));
+    assert.match(await js(`${card('a')}.textContent`),/Đang phát/);
+    await songMenu(browser,'b');
+    assert.equal(await js('document.querySelectorAll(".lc-songmenu button:disabled").length'),2);
+    assert.ok(await js(`document.querySelector(".lc-songmenu").getBoundingClientRect().left >= ${card('b')}.getBoundingClientRect().right`));
+    await click(browser,'[data-testid="song-menu-lock"]');
+    await until(`!${card('b')}.querySelector(".lc-oval").disabled`);
 
     await click(browser,'[data-testid="folder-name-a"]');
     await until(`!!${label('viewing','a')} && !${label('viewing','b')}`);
     assert.match(await js(`${card('a')}.textContent`), /Đang phát.*Đang xem/);
-    assert.deepEqual((await appearance('a')).slice(0,2), ['rgb(228, 167, 83)', 'rgba(62, 226, 109, 0.15)']);
+    assert.deepEqual((await appearance('a')).slice(0,2), ['song-playing-pulse', purple]);
     for (const kind of ['playing', 'viewing']) {
       assert.equal(await js(`${label(kind,'a')}.getBoundingClientRect().right <= ${card('a')}.getBoundingClientRect().right`), true);
     }
@@ -496,19 +663,32 @@ test('song sidebar distinguishes viewing, live playback and pause at minimum wid
     await until(`!!${label('paused','a')}`);
     assert.doesNotMatch(await js(`${card('a')}.textContent`), /Đang phát/);
     assert.match(await js(`${card('a')}.textContent`), /Tạm dừng.*Đang xem/);
-    assert.deepEqual((await appearance('a')).slice(0,2), ['rgb(228, 167, 83)', 'rgba(62, 226, 109, 0.15)']);
+    assert.deepEqual(await appearance('a'), ['none',purple,'#bd95fa','4px','rgb(255, 218, 85)']);
     assert.equal(await js(`getComputedStyle(${label('paused','a')}).color`), 'rgb(255, 218, 119)');
 
     await click(browser,'[data-testid="folder-name-b"]');
     await until(`!!${label('viewing','b')} && !${label('viewing','a')}`);
-    assert.deepEqual((await appearance('a')).slice(0,2), ['rgb(67, 217, 120)', 'rgba(62, 226, 109, 0.15)']);
-    assert.deepEqual((await appearance('b')).slice(0,2), ['rgb(228, 167, 83)', 'rgba(255, 167, 65, 0.16)']);
+    assert.deepEqual(await appearance('a'), ['none',purple,'#bd95fa','4px','rgb(255, 218, 85)']);
+    assert.deepEqual(await appearance('b'), ['none',teal,'#75d6c0','4px','rgb(255, 177, 62)']);
     assert.match(await js(`${card('a')}.textContent`), /Tạm dừng/);
 
     await click(browser,'.tb2.stop');
     await until(`!${label('paused','a')}`);
     assert.doesNotMatch(await js(`${card('a')}.textContent`), /Đang phát|Tạm dừng/);
-    assert.equal((await appearance('a'))[0], 'rgb(42, 41, 48)');
+    const [idleAnimation,idleBackground] = await appearance('a');
+    assert.equal(idleAnimation,'none');
+    // A browser may report the default medium width even with no visible outline.
+    assert.deepEqual(await js(`(() => {
+      const css = getComputedStyle(${card('a')});
+      return [css.outlineStyle,css.borderTopWidth,css.borderTopStyle];
+    })()`),['none','1px','solid']);
+    assert.equal(idleBackground,purple);
+    await songMenu(browser,"a");
+    await click(browser,'[data-testid="folder-color-a"]');
+    await click(browser,'[data-testid="palette-a"] i:first-child');
+    await until(`getComputedStyle(${card('a')}).getPropertyValue('--song-color').trim() === '#4aa3e0'`);
+    assert.notEqual((await appearance('a'))[1],purple);
+    assert.equal((await appearance('b'))[1],teal);
     assert.match(await js(`${card('b')}.textContent`), /Đang xem/);
   },1280,720,`(${convertMock})(false,"song-status")`));
 
@@ -523,6 +703,7 @@ test('timeline Follow scrolls during playback of the viewed song only', () =>
       await until(`document.querySelector('[data-testid=tc-big]').textContent === '${timecode}'`);
     };
 
+    await until('!!document.querySelector("[data-testid=folder-name-a]")');
     assert.equal(await js(pressed), 'false');
     await click(browser, '[data-testid="folder-name-a"]');
     await until('!!document.querySelector("[data-testid=folder-viewing-a]")');
@@ -738,6 +919,23 @@ test('song reorder tracks the visible insertion line when the playing card shrin
   },1280,720,`(${convertMock})(false,"song-status")`));
 
 
+test('OSC labels show blue opacity above the curve, compact clip positions and full hover text', () =>
+  withBrowser(async ({js,call,until}) => {
+    await until('window.painted.some(x=>x[0]==="L12:2")');
+    assert.equal(await js('window.painted.some(x=>x[0]==="Opacity" && x[1]==="#99d5ff")'),true);
+    assert.equal(await js('window.painted.some(x=>x[0]==="Layer 2 · ")'),true);
+    assert.equal(await js('window.painted.some(x=>x[0]==="L12:1")'),true);
+    const pos = await js(`(() => {
+      const r=document.querySelector('[data-testid=timeline-canvas]').getBoundingClientRect();
+      return {x:r.left+74+68*Number(document.querySelector('.tlhud').dataset.zoom),y:r.top+40};
+    })()`);
+    await call('Input.dispatchMouseEvent',{type:'mouseMoved',...pos});
+    await until('document.querySelector("[data-testid=timeline-canvas]").title.includes("/composition/layers/12/clips/1/connect")');
+    for(const type of ['mousePressed','mouseReleased']) await call('Input.dispatchMouseEvent',{type,button:'left',clickCount:1,...pos});
+    await until('document.querySelector("[data-testid=cue-name]")?.value==="Layer 12 · Clip 1"');
+    assert.deepEqual(await js('Array.from(document.querySelectorAll(".cueinsp-chips i"),e=>e.innerText)'),['Layer 12','Clip 1']);
+  }, 1280,840,`(${convertMock})(false,"osc-labels")`));
+
 test('Float cue edits a keyframe on the timeline and opens a larger Inspector graph', () =>
   withBrowser(async ({js,call,until}) => {
     const mouse = (type,x,y,buttons) => call('Input.dispatchMouseEvent',{
@@ -889,6 +1087,9 @@ test('the simplified menu can select audio and cues in the viewed song together'
     await chooseEdit('Sao chép clip');
     await until('window.contextCalls.length === 1');
     assert.deepEqual(await js('window.contextCalls'), [['clips_copy', {ids:['env-block', 'audio-main']}]]);
+    await js("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }))");
+    await until('window.contextCalls.length === 2');
+    assert.deepEqual(await js('window.contextCalls[1]'), ['clips_delete', {ids:['audio-main'], audioOnly:true}]);
   }, 1280, 800, `(() => {
     (${convertMock})(false, "envelope");
     const invoke = window.__TAURI_INTERNALS__.invoke;
@@ -970,7 +1171,10 @@ test('LINE nudges by signed seconds without toggling playback', () =>
   withBrowser(async browser => {
     const {js,call,until} = browser;
     await until('!!document.querySelector("[data-testid=folder-playing-a]")');
-    for (const [i, id, seconds] of [[1,'minus-1',-1],[2,'minus-half',-0.5],[3,'plus-half',0.5],[4,'plus-1',1]]) {
+    for (const [i, id, seconds] of [
+      [1,'minus-1',-1], [2,'minus-0-6',-0.6], [3,'minus-0-4',-0.4], [4,'minus-0-2',-0.2],
+      [5,'plus-0-2',0.2], [6,'plus-0-4',0.4], [7,'plus-0-6',0.6], [8,'plus-1',1],
+    ]) {
       const {x,y} = await js(`(() => {
         const el = document.querySelector('[data-testid=lane-toolbar] [data-testid=playhead-nudge-${id}]');
         const r = el.getBoundingClientRect();
@@ -981,16 +1185,16 @@ test('LINE nudges by signed seconds without toggling playback', () =>
       await until(`window.nudges?.length === ${i}`);
       assert.equal(await js(`window.nudges[${i - 1}]`), seconds);
     }
-    await js('document.querySelector("[data-testid=playhead-nudge-plus-half]").focus()');
+    await js('document.querySelector("[data-testid=playhead-nudge-plus-0-6]").focus()');
     await call('Input.dispatchKeyEvent',{type:'keyDown',key:' ',code:'Space',windowsVirtualKeyCode:32});
     await call('Input.dispatchKeyEvent',{type:'keyUp',key:' ',code:'Space',windowsVirtualKeyCode:32});
-    await until('window.nudges?.length === 5');
+    await until('window.nudges?.length === 9');
     assert.equal(await js('!!document.querySelector("[data-testid=folder-playing-a]")'), true);
     await click(browser,'.tb2.stop');
     await until('!document.querySelector("[data-testid=folder-playing-a]")');
-    await click(browser,'[data-testid=playhead-nudge-plus-half]');
-    await until('window.nudges?.length === 6');
-    assert.equal(await js('window.nudges[5]'), 0.5);
+    await click(browser,'[data-testid=playhead-nudge-plus-0-6]');
+    await until('window.nudges?.length === 10');
+    assert.equal(await js('window.nudges[9]'), 0.6);
     assert.equal(await js('!!document.querySelector("[data-testid=folder-playing-a]")'), false);
   },900,560,`(${convertMock})(false,"song-status")`));
 
@@ -1147,6 +1351,29 @@ test('MIDI REC and LINE controls remain within the center at minimum window widt
     assert.deepEqual(clipped, []);
   },900,560,`localStorage.setItem('hs.sidebarWidth', JSON.stringify({left:280,right:280}));`));
 
+test('AUTO NEXT replaces MAP, requires LIVE + END and returns the viewport to zero', () =>
+  withBrowser(async ({ js, until }) => {
+    const next = 'document.querySelector("[data-testid=auto-next]")';
+    const end = 'document.querySelector("[data-testid=end-music]")';
+    await until(`${next}?.disabled && ${next}.nextElementSibling === ${end}`);
+    assert.equal(await js('document.querySelector("[data-testid=learn-map]") === null'), true);
+    await js(`${end}.click()`);
+    await until(`${end}.getAttribute('aria-pressed') === 'true' && ${next}.disabled`);
+    await js("window.testMode='live'");
+    await until(`!${next}.disabled`);
+    await js(`${next}.click()`);
+    await until(`${next}.getAttribute('aria-pressed') === 'true'`);
+    await js(`${end}.click()`);
+    await until(`${next}.disabled && ${next}.getAttribute('aria-pressed') === 'false'`);
+    await js(`window.testChase=true; ${end}.click()`);
+    await until(`${end}.getAttribute('aria-pressed') === 'true' && ${next}.disabled`);
+    const timeline = 'document.querySelector("[data-scroll][data-zoom]")';
+    await js(`document.querySelector('.timeline canvas').dispatchEvent(new WheelEvent('wheel',{deltaX:300,bubbles:true}))`);
+    await until(`Number(${timeline}.dataset.scroll) > 0`);
+    await js('window.advanceCount=1');
+    await until(`Number(${timeline}.dataset.scroll) === 0`);
+  }, 900, 560, `(${convertMock})(false,"audio-follow")`));
+
 test('END NHẠC replaces the OSC-only button and starts off', () =>
   withBrowser(async ({ js, until }) => {
     const control = 'document.querySelector("[data-testid=end-music]")';
@@ -1176,19 +1403,23 @@ test('only the four transport buttons are 30 percent larger', () =>
   }));
 
 
+async function selectOscArgsBlock({js,until}) {
+  await until('document.querySelector(".tlhud")?.textContent.startsWith("1 lần · 1 cue")');
+  const spot = await js(`(() => {
+    const canvas = document.querySelector('[data-testid=timeline-canvas]');
+    const rect = canvas.getBoundingClientRect();
+    const zoom = Number(document.querySelector('.tlhud').dataset.zoom);
+    return {x:rect.left+74+22*zoom,y:rect.top+40};
+  })()`);
+  await js(`document.querySelector('[data-testid=timeline-canvas]').dispatchEvent(new PointerEvent('pointerdown',
+    {bubbles:true,clientX:${spot.x},clientY:${spot.y},button:0,pointerId:1}))`);
+  await until('!!document.querySelector("[data-testid=cue-address]")');
+}
+
 test('Inspector edits OSC arguments beside the address and keeps them in view at narrow widths', () =>
   withBrowser(async browser => {
     const {js,until,call} = browser;
-    await until('document.querySelector(".tlhud")?.textContent.startsWith("1 lần · 1 cue")');
-    const spot = await js(`(() => {
-      const canvas = document.querySelector('[data-testid=timeline-canvas]');
-      const rect = canvas.getBoundingClientRect();
-      const zoom = Number(document.querySelector('.tlhud').dataset.zoom);
-      return {x:rect.left+74+22*zoom,y:rect.top+40};
-    })()`);
-    await js(`document.querySelector('[data-testid=timeline-canvas]').dispatchEvent(new PointerEvent('pointerdown',
-      {bubbles:true,clientX:${spot.x},clientY:${spot.y},button:0,pointerId:1}))`);
-    await until('!!document.querySelector("[data-testid=cue-address]")');
+    await selectOscArgsBlock(browser);
     assert.equal(await js('document.querySelector("[data-testid=arg-value-0]")?.value'), '2');
     const geometry = `(() => {
       const rect = id => document.querySelector('[data-testid="'+id+'"]').getBoundingClientRect();
@@ -1216,6 +1447,22 @@ test('Inspector edits OSC arguments beside the address and keeps them in view at
     await until('document.querySelector("[data-testid=cue-args-toggle]").getAttribute("aria-expanded") === "true"');
     assert.equal(await js('document.querySelector("[data-testid=arg-value-4]").value'), '1');
   },1280,720,`(${convertMock})(false,"osc-args")`));
+
+test('Inspector displays OSC floats compactly and sends the typed number to the core', () =>
+  withBrowser(async browser => {
+    const {js,until,call} = browser;
+    await selectOscArgsBlock(browser);
+    const arg = 'document.querySelector("[data-testid=arg-value-0]")';
+    assert.equal(await js(`${arg}.value`), '0.37');
+    assert.deepEqual(await js('window.oscArgWrites'), []);
+    for (const value of ['-0.12345678', '1e-9', '0.37']) {
+      await js(`${arg}.focus(); ${arg}.select()`);
+      await call('Input.insertText',{text:value});
+      await until(`window.oscArgWrites.at(-1) === ${Number(value)}`);
+      await js(`${arg}.blur()`);
+      await until(`${arg}.value === ${JSON.stringify(value)}`);
+    }
+  },1280,720,`(${convertMock})(false,"osc-float")`));
 
 test('F07 Inspector commits SMPTE using the core drop-frame vectors', () =>
   withBrowser(async ({js,until,call}) => {
@@ -1603,16 +1850,18 @@ test('Mini keeps non-playing timeline still, plays viewed song after stop, and h
     await js('document.querySelector("[data-testid=mini-seek-reset]")?.click()');
     await js('document.querySelector("[data-testid=mini-home]").click()');
     await until('document.querySelector("[data-testid=mini-view-tc]").textContent === "00:00:00:00"');
+    assert.deepEqual(await js(`Array.from(document.querySelectorAll('.m2-nudge button'), b => b.textContent)`),
+      ['−1', '−0.6', '−0.4', '−0.2', '+0.2', '+0.4', '+0.6', '+1']);
     await js('document.querySelector("[data-testid=mini-nudge-plus-1]").click()');
     await until('document.querySelector("[data-testid=mini-view-tc]").textContent === "00:00:01:00"');
-    await js('document.querySelector("[data-testid=mini-nudge-minus-half]").click()');
-    await until('document.querySelector("[data-testid=mini-view-tc]").textContent === "00:00:00:15"');
+    await js('document.querySelector("[data-testid=mini-nudge-minus-0-6]").click()');
+    await until('document.querySelector("[data-testid=mini-view-tc]").textContent === "00:00:00:12"');
 
     // Click on ruler track jumps playhead to target position
     const rt = await js('(() => { const r = document.querySelector("[data-testid=mini-ruler-track]").getBoundingClientRect(); return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 }; })()');
     await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: rt.x, y: rt.y, button: 'left', clickCount: 1 });
     await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rt.x, y: rt.y, button: 'left', clickCount: 1 });
-    await until('document.querySelector("[data-testid=mini-view-tc]").textContent !== "00:00:00:15"');
+    await until('document.querySelector("[data-testid=mini-view-tc]").textContent !== "00:00:00:12"');
     const afterRuler = await js('window.miniMockState().frame');
     assert.equal(afterRuler > 400 && afterRuler < 500, true, `expected ~450 frames at mid-ruler, got ${afterRuler}`);
 
@@ -1629,3 +1878,150 @@ test('Mini keeps non-playing timeline still, plays viewed song after stop, and h
     assert.equal(afterDrag > afterRuler + 30, true, `expected playhead drag right from ${afterRuler} to >${afterRuler + 30}, got ${afterDrag}`);
   }, 1000, 620, `(${miniMock})()`);
 });
+
+test('split tool targets cue and audio at pointer, scissors still trim', () =>
+  withBrowser(async ({js,until,call}) => {
+    await until('document.querySelector(".tlhud")?.dataset.audio === "1"');
+    const press = async (frame, lane) => {
+      const pt = await js(`(() => {
+        const hud = document.querySelector('.tlhud').dataset;
+        const r = document.querySelector('[data-testid=timeline-canvas]').getBoundingClientRect();
+        return {x:r.left+74+(${frame}-Number(hud.scroll))*Number(hud.zoom), y:r.top+36+${lane}*Number(hud.rowh)};
+      })()`);
+      await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...pt});
+      for (const type of ['mousePressed','mouseReleased']) {
+        await call('Input.dispatchMouseEvent', {type, ...pt, button:'left', clickCount:1});
+      }
+    };
+    await js('document.querySelector("[data-testid=tool-split]").click()');
+    await press(22,0);
+    await press(63,1);
+    await js('document.querySelector("[data-testid=tool-cut]").click()');
+    await press(22,0);
+    await until('window.edits.length === 3');
+    const edits = await js('window.edits');
+    assert.deepEqual(edits.map(([cmd,args]) => [cmd,args.id]), [
+      ['split_block','env-block'], ['split_block','audio-main'], ['cut_after','env-block'],
+    ]);
+    assert.ok(Math.abs(edits[0][1].frame-22)<=1 && Math.abs(edits[1][1].frame-63)<=1);
+  }, 1280, 800, `(() => {
+    (${convertMock})(false, "envelope");
+    window.edits = [];
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+      if (cmd === 'split_block' || cmd === 'cut_after') {
+        window.edits.push([cmd,args]);
+        return 'split-1';
+      }
+      const result = await invoke(cmd,args);
+      if (cmd === 'full_snapshot' || cmd === 'cues') {
+        if (result.folders) result.folders[0].tracks.push({id:'a1',name:'A1',kind:'audio'});
+        result.clips = [{id:'audio-main', folder_id:'main', media_id:'song', track:'a1',
+          start_frame:30, duration_frames:90, source_in_secs:0, name:'Nhạc thử'}];
+      }
+      return result;
+    };
+  })()`));
+
+test('music inspector edits start and gain on the selected clip', () =>
+  withBrowser(async ({js,until,call}) => {
+    await until('document.querySelector(".tlhud")?.dataset.audio === "1"');
+    const pt = await js(`(() => {
+      const r = document.querySelector('[data-testid=timeline-canvas]').getBoundingClientRect();
+      const hud = document.querySelector('.tlhud').dataset;
+      return {x:r.left+74+48*Number(hud.zoom),y:r.top+40};
+    })()`);
+    for (const type of ['mousePressed','mouseReleased']) {
+      await call('Input.dispatchMouseEvent', {type,...pt,button:'left',clickCount:1});
+    }
+    await until('!!document.querySelector("[data-testid=audio-start]")');
+    const enter = async (id,text,key='Enter') => {
+      await js(`document.querySelector('[data-testid=${id}]').focus()`);
+      await call('Input.insertText',{text});
+      for (const type of ['keyDown','keyUp']) await call('Input.dispatchKeyEvent',{type,key,code:key});
+    };
+    await enter('audio-start','00:00:03:05');
+    await until('document.querySelector("[data-testid=audio-start]").value === "00:00:03:05"');
+    await enter('audio-start','00:00:04:30');
+    await until('!!document.querySelector(".cueinsp-err")');
+    await enter('audio-start','00:00:08:00','Escape');
+    await enter('audio-gain','-4,5');
+    await until('document.querySelector("[data-testid=audio-gain-slider]").value === "-4.5"');
+    await js('document.querySelector("[data-testid=audio-gain-reset]").click()');
+    await until('document.querySelector("[data-testid=audio-gain-slider]").value === "0"');
+    const pos = await js(`(() => {
+      const r = document.querySelector('[data-testid=audio-gain-slider]').getBoundingClientRect();
+      return {x:r.left+r.width/2,y:r.top+r.height/2};
+    })()`);
+    for (const type of ['mousePressed','mouseReleased']) {
+      await call('Input.dispatchMouseEvent', {type,...pos,button:'left',clickCount:1});
+    }
+    await until('window.musicWrites.length >= 4');
+    const edits = await js('window.musicWrites');
+    assert.deepEqual(edits.slice(0,3),[
+      {id:'music',field:'start_frame',value:95},
+      {id:'music',field:'gain_db',value:-4.5},
+      {id:'music',field:'gain_db',value:0},
+    ]);
+    assert.ok(Math.abs(edits[3].value+24)<1);
+    assert.equal(edits.length,4);
+  },1280,800,`(() => {
+    (${convertMock})(false, "envelope");
+    window.musicWrites = [];
+    const clip = {id:'music',folder_id:'main',media_id:'song',track:'a1',
+      start_frame:30,duration_frames:90,source_in_secs:0,name:'Track',gain_db:0};
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (cmd,args) => {
+      if (cmd === 'set_audio_field') {
+        window.musicWrites.push(args);
+        clip[args.field] = args.value;
+        return;
+      }
+      const result = await invoke(cmd,args);
+      if (cmd === 'full_snapshot' || cmd === 'cues') {
+        if (result.folders) result.folders[0].tracks = [{id:'a1',name:'A1',kind:'audio'}];
+        result.instances = [];
+        result.clips = [{...clip}];
+      }
+      return result;
+    };
+  })()`));
+
+test('Float presets allow editing independently without writing until Apply', () =>
+  withBrowser(async ({js,call,until}) => {
+    const mouse = (type,x,y,buttons) => call('Input.dispatchMouseEvent',{
+      type,x,y,buttons,button:type==='mouseMoved'?'none':'left',clickCount:1
+    });
+    await until('document.querySelector(".tlhud span")?.textContent.startsWith("1 lần")');
+    const pos = await js(`(()=>{
+      const r=document.querySelector('[data-testid=timeline-canvas]').getBoundingClientRect();
+      return [r.left+74+22*Number(document.querySelector('.tlhud').dataset.zoom),r.top+36];
+    })()`);
+    await mouse('mousePressed',...pos,1);
+    await mouse('mouseReleased',...pos,0);
+    await until('!!document.querySelector(".envhead button")');
+    await js('document.querySelector(".envhead button").click()');
+    await until('!!document.querySelector("dialog .envlevels")');
+    const select = i=>js('document.querySelectorAll(".envlevels button")['+i+'].click()');
+    const first = ()=>js(`(()=>{
+      const r=document.querySelector('.envsvg circle').getBoundingClientRect();
+      return [r.left+r.width/2,r.top+r.height/2];
+    })()`);
+    const [,start]=await first();
+    for(const i of [1,2,3]) {
+      await select(i);
+      const [x,y]=await first();
+      assert.ok(Math.abs(y-start)<1);
+      await mouse('mousePressed',x,y,1);
+      await mouse('mouseMoved',x,y-i*20,1);
+      await mouse('mouseReleased',x,y-i*20,0);
+      await until('!document.querySelector(".envapply").disabled');
+      assert.ok(Math.abs((await first())[1]-start+i*20)<2);
+      assert.equal(await js('document.querySelector(".envvalue input").disabled'),false);
+    }
+    await select(1);
+    assert.ok(Math.abs((await first())[1]-start+20)<2);
+    await js('document.querySelector(".envcommit button").click()');
+    assert.ok(Math.abs((await first())[1]-start)<1);
+    assert.deepEqual(await js('window.envelopeCommits'),[]);
+  },1280,840,`(${convertMock})(false,"envelope-direct")`));

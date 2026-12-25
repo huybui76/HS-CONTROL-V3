@@ -277,21 +277,64 @@ impl Cue {
         }
     }
 
-    /// Rename a recorded cue after the clip it targets.
-    ///
-    /// A key's cue is born before its address is known, so it is born named after
-    /// the control ("MIDI E0 (16) · ch1"). Once the address is learned the cue is
-    /// about a clip, and the operator reads clips by position — the same label the
-    /// Inspector shows under "TÊN (TỪ MAPPING RESOLUME)". A name the operator typed
-    /// by hand is never replaced, so this only renames when the current name is
-    /// still the one the recorder generated.
+    // Existing shows can still contain the old redundant Column label.
+    fn has_legacy_clip_name(&self) -> bool {
+        if !self.name.contains(" · Column ") { return false; }
+        let Some(pos) = crate::model::project::clip_position_label(&self.osc_address) else { return false; };
+        let Some((layer, clip)) = pos.split_once(" · Clip ") else { return false; };
+        self.name == format!("{layer} · Column {clip} · Clip {clip}")
+    }
+
+    fn osc_label(address: &str) -> String {
+        use crate::model::project::{clip_position_label, command_address_label};
+        let a = address.trim();
+        if let Some(target) = crate::osc_in::ResolumeOpacity::from_address(a) {
+            return target.label();
+        }
+        if let Some(control) = crate::resolume_shortcuts::EffectControl::from_address(a) {
+            return control.label();
+        }
+        if let Some(label) = command_address_label(a) { return label; }
+        if a.ends_with("/connect") || a.ends_with("/disconnect") {
+            if let Some(label) = clip_position_label(a) { return label; }
+        }
+        if let Some(rest) = a.strip_prefix("/composition/") {
+            if rest == "master" { return "Composition · Master".into(); }
+            if let Some((scope, tail)) = rest.split_once('/') {
+                if matches!(scope, "layers" | "groups") {
+                    let kind = if scope == "layers" { "Layer" } else { "Group" };
+                    if let Some((n, param)) = tail.split_once('/') {
+                        if let Ok(index) = n.parse::<u32>() {
+                            if param == "master" { return format!("{kind} {index} · Master"); }
+                            if let Some(fx) = param.strip_prefix("video/effects/").and_then(|s| s.strip_suffix("/opacity")) {
+                                return format!("{kind} {index} · {fx} · Opacity");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        a.to_owned()
+    }
+
+    /// Display automatic labels for old recordings without editing the saved show.
+    pub fn display_name(&self) -> String {
+        if !self.osc_address.trim().is_empty() && (self.has_legacy_clip_name()
+            || self.midi_key.as_ref().is_some_and(|k| k.cue_name() == self.name)) {
+            return Self::osc_label(&self.osc_address);
+        }
+        self.name.clone()
+    }
+
+    /// Called before replacing an address. Preserve manually edited names.
     pub fn rename_after_clip(&mut self, address: &str) -> bool {
-        let generated = self.midi_key.as_ref()
-            .map(|k| k.cue_name())
-            .map(|n| n == self.name)
-            .unwrap_or(false);
-        if !generated { return false; }
-        let Some(label) = crate::model::project::clip_position_label(address) else { return false; };
+        let Some(key) = &self.midi_key else { return false; };
+        let midi = key.cue_name();
+        if self.name != midi && !self.has_legacy_clip_name()
+            && (self.osc_address.is_empty() || self.name != Self::osc_label(&self.osc_address)) {
+            return false;
+        }
+        let label = if address.trim().is_empty() { midi } else { Self::osc_label(address) };
         if self.name == label { return false; }
         self.name = label;
         true
@@ -355,7 +398,7 @@ mod tests {
         let mut c = Cue::new("c1", "MIDI E0 (16) · ch1");
         c.midi_key = Some(MidiControlKey::new("K", 1, MidiControlKind::Note, 16));
         assert!(c.rename_after_clip("/composition/layers/1/clips/4/connect"));
-        assert_eq!(c.name, "Layer 1 · Column 4 · Clip 4");
+        assert_eq!(c.name, "Layer 1 · Clip 4");
         assert!(!c.rename_after_clip("/composition/layers/1/clips/4/connect"),
                 "an unchanged name is not a change");
     }
@@ -369,11 +412,31 @@ mod tests {
     }
 
     #[test]
-    fn a_non_clip_address_never_renames_a_cue() {
-        let mut c = Cue::new("c1", "MIDI E0 (16) · ch1");
-        c.midi_key = Some(MidiControlKey::new("K", 1, MidiControlKind::Note, 16));
-        assert!(!c.rename_after_clip("/composition/layers/1/video/opacity"));
-        assert_eq!(c.name, "MIDI E0 (16) · ch1");
+    fn recorded_fader_uses_bound_target_and_restores_midi_when_unbound() {
+        let key = MidiControlKey::new("K", 1, MidiControlKind::ControlChange, 7);
+        let mut c = Cue::new("c1", key.cue_name());
+        c.midi_key = Some(key.clone());
+        c.osc_address = "/composition/layers/2/video/opacity".into();
+        assert_eq!(c.display_name(), "Layer 2 · Opacity");
+        assert_eq!(c.name, key.cue_name());
+        assert!(c.rename_after_clip("/composition/layers/14/clips/1/video/opacity"));
+        c.osc_address = "/composition/layers/14/clips/1/video/opacity".into();
+        assert_eq!(c.name, "Layer 14 · Clip 1 · Opacity");
+        assert!(c.rename_after_clip(""));
+        assert_eq!(c.name, key.cue_name());
+        c.osc_address = "/composition/groups/2/video/effects/blur/opacity".into();
+        assert_eq!(c.display_name(), "Group 2 · blur · Opacity");
+        c.osc_address = "/desk/dimmer".into();
+        assert_eq!(c.display_name(), "/desk/dimmer");
+    }
+
+    #[test]
+    fn legacy_names_are_displayed_without_column_but_custom_names_survive() {
+        let mut c = Cue::new("c", "Layer 16 · Column 1 · Clip 1");
+        c.osc_address = "/composition/layers/16/clips/1/connect".into();
+        assert_eq!(c.display_name(), "Layer 16 · Clip 1");
+        c.name = "Camera 1".into();
+        assert_eq!(c.display_name(), "Camera 1");
     }
 
     #[test]

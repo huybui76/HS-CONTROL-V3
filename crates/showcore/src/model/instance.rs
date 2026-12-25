@@ -86,6 +86,9 @@ pub struct CueInstance {
     /// Float block uses it; empty means "send the args once", the old behaviour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub envelope: Vec<EnvPoint>,
+    /// First pre-simplification curve, private to this occurrence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub original_envelope: Vec<EnvPoint>,
     /// True when a MIDI gesture created this block. Recorded blocks are not part
     /// of undo snapshots, so Ctrl+Z can neither delete nor resurrect them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -113,6 +116,7 @@ impl CueInstance {
             hidden: false,
             color: None,
             envelope: Vec::new(),
+            original_envelope: Vec::new(),
             recorded: false,
         }
     }

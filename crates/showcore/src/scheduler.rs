@@ -131,6 +131,7 @@ type OccurrenceKey = String;
 pub struct CueScheduler {
     /// Total frames we have already processed, so late passes cannot double-fire.
     last_frame: Option<u64>,
+    include_start: bool,
     /// Fired set for the current epoch, keyed by instance id.
     fired: HashSet<OccurrenceKey>,
     /// Holds currently asserted, with the frame at which they must release.
@@ -171,6 +172,7 @@ impl CueScheduler {
     pub fn new(lookahead_frames: u64) -> Self {
         CueScheduler {
             last_frame: None,
+            include_start: false,
             fired: HashSet::new(),
             holds: Vec::new(),
             epoch: 0,
@@ -194,6 +196,7 @@ impl CueScheduler {
             self.fired.clear();
             self.smpte_fired.clear();
             self.last_frame = None;
+            self.include_start = false;
         }
     }
 
@@ -252,6 +255,10 @@ impl CueScheduler {
         releases
     }
 
+    pub(crate) fn include_start_on_first_tick(&mut self) {
+        self.include_start = true;
+    }
+
     pub fn lookahead_frames(&self) -> u64 { self.lookahead_frames }
 
     pub fn set_lookahead_frames(&mut self, n: u64) { self.lookahead_frames = n; }
@@ -275,6 +282,7 @@ impl CueScheduler {
             self.song = song;
             self.fired.clear();
             self.last_frame = None;
+            self.include_start = false;
             self.index_stamp = None;
         }
     }
@@ -295,11 +303,14 @@ impl CueScheduler {
     /// Advance to `frame` and emit the actions that must happen now.
     pub fn advance(&mut self, project: &Project, frame: u64) -> Vec<SchedAction> {
         let mut actions = Vec::new();
-        // First pass starts AT the current frame (a seek must not replay history).
+        // Only a freshly prepared song starts at zero even on a late first tick.
+        // Epoch changes (including seeks) discard this override.
+        let initial = if std::mem::take(&mut self.include_start) { 0 } else { frame };
+        // A normal first pass starts at the current frame to avoid replaying history.
         // Subsequent passes start one frame after the last processed frame so a
         // late pass catches up over the whole gap instead of skipping it.
         let first_pass = self.last_frame.is_none();
-        let from = self.last_frame.map(|f| f.saturating_add(1)).unwrap_or(frame);
+        let from = self.last_frame.map(|f| f.saturating_add(1)).unwrap_or(initial);
         let to = frame + self.lookahead_frames;
         self.last_frame = Some(frame);
 
@@ -543,6 +554,7 @@ impl CueScheduler {
         self.floats.clear();
         self.envelopes.clear();
         self.last_frame = None;
+        self.include_start = false;
         self.index_stamp = None;
     }
 }

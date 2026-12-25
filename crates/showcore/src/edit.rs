@@ -213,6 +213,73 @@ pub fn limit_audio_duration(p: &Project, clip: &Clip, requested: u64, fps: f64) 
     })
 }
 
+/// Split at the first frame of the right block. Both halves retain their cue
+/// or media reference. Nothing is written until the cut is known to be valid.
+pub fn split_block(p: &mut Project, id: &str, frame: u64) -> Result<String, String> {
+    use crate::model::instance::EnvPoint;
+    use crate::scheduler::envelope_value;
+    let new_id = (1u64..).map(|n| format!("split-{n}"))
+        .find(|key| !p.instances.contains_key(key) && !p.clips.contains_key(key)).unwrap();
+    let inside = |start, end| {
+        if frame <= start || frame >= end {
+            Err("Chọn điểm cắt bên trong khối.".to_string())
+        } else {
+            Ok(frame - start)
+        }
+    };
+    if let Some(original) = p.instances.get(id) {
+        if !p.can_edit_instance(id) { return Err("Làn đang khóa.".into()); }
+        let offset = inside(original.start_frame, original.end_frame())?;
+        let mut left = original.clone();
+        let mut right = original.clone();
+        left.duration_frames = offset;
+        right.id = new_id.clone();
+        right.start_frame = frame;
+        right.duration_frames -= offset;
+        for (points, first, second) in [
+            (&original.envelope, &mut left.envelope, &mut right.envelope),
+            (&original.original_envelope, &mut left.original_envelope, &mut right.original_envelope),
+        ] {
+            if points.is_empty() { continue; }
+            first.retain(|pt| pt.at < offset);
+            second.retain(|pt| pt.at >= offset);
+            for pt in second.iter_mut() { pt.at -= offset; }
+            // Anchor the final emitted frame and the first frame of the new cue.
+            if !first.iter().any(|pt| pt.at == offset - 1) {
+                first.push(EnvPoint::clamped(offset - 1, envelope_value(points, offset - 1)));
+            }
+            if !second.iter().any(|pt| pt.at == 0) {
+                second.insert(0, EnvPoint::clamped(0, envelope_value(points, offset)));
+            }
+        }
+        p.add_instance(right).map_err(|e| e.to_string())?;
+        p.instances.insert(left.id.clone(), left);
+    } else {
+        let original = p.clips.get(id).ok_or("Không tìm thấy khối.")?;
+        if !p.can_edit_clip(id) { return Err("Làn đang khóa.".into()); }
+        let offset = inside(original.start_frame, original.end_frame())?;
+        let mut left = original.clone();
+        let mut right = original.clone();
+        left.duration_frames = offset;
+        right.id = new_id.clone();
+        right.start_frame = frame;
+        right.duration_frames -= offset;
+        if original.is_audio() {
+            let boundary = original.source_in_secs + offset as f64 / p.rate.as_f64();
+            if original.source_out_secs.is_some_and(|end| boundary >= end)
+                || media_secs(p, original).is_some_and(|end| boundary >= end) {
+                return Err("Điểm cắt vượt quá thời lượng nhạc.".into());
+            }
+            left.source_out_secs = Some(boundary);
+            right.source_in_secs = boundary;
+        }
+        p.clips.insert(left.id.clone(), left);
+        p.clips.insert(new_id.clone(), right);
+        p.revision += 1;
+    }
+    Ok(new_id)
+}
+
 /// Move a clip, keeping its duration and source-in.
 pub fn move_clip(p: &Project, clip_id: &str, new_start: u64, track: Option<&str>)
     -> Result<Clip, EditError>
@@ -276,6 +343,53 @@ mod tests {
         let mut c = Clip::new(id, "v1", start, 0);
         c.cue_id = Some("c1".into());
         c
+    }
+
+    #[test]
+    fn split_preserves_independent_original_fader_curves() {
+        use crate::model::{Cue, CueInstance, EnvPoint};
+        let mut p = proj();
+        let mut c = Cue::new("curve", "Opacity");
+        c.folder_id = Some(p.active_folder_id.clone());
+        p.add_cue_to_folder(c.clone(), &p.active_folder_id.clone()).unwrap();
+        let mut i = CueInstance::from_cue("testing", &c, 0, "v1");
+        i.duration_frames = 11;
+        i.envelope = vec![EnvPoint::clamped(0, 0), EnvPoint::clamped(10, 1000)];
+        i.original_envelope = i.envelope.clone();
+        i.original_envelope.insert(1, EnvPoint::clamped(5, 520));
+        p.add_instance(i).unwrap();
+        let right = split_block(&mut p, "testing", 5).unwrap();
+        assert_eq!(p.instances["testing"].original_envelope.last().unwrap().at, 4);
+        assert_eq!(p.instances[&right].original_envelope[0], EnvPoint::clamped(0, 520));
+        assert_eq!(p.instances[&right].envelope[0], EnvPoint::clamped(0, 500));
+    }
+
+    #[test]
+    fn split_audio_preserves_trim_and_undo() {
+        let mut p = proj();
+        let mut c = audio_clip("x", 100, 120);
+        c.source_in_secs = 2.5;
+        c.source_out_secs = Some(6.5);
+        p.clips.insert(c.id.clone(), c.clone());
+        for frame in [99, 100, 220, 221] {
+            assert!(split_block(&mut p, "x", frame).is_err());
+        }
+        p.set_lane_locked("a1", true);
+        assert!(split_block(&mut p, "x", 145).is_err());
+        p.set_lane_locked("a1", false);
+        let mut history = crate::history::History::new();
+        history.begin_new_edit(&p);
+        let id = split_block(&mut p, "x", 145).unwrap();
+        assert!(history.commit(&p));
+        let (l,r) = (&p.clips["x"], &p.clips[&id]);
+        assert_eq!((l.start_frame, l.duration_frames, r.start_frame, r.duration_frames), (100,45,145,75));
+        assert_eq!(l.source_range(10.0), (2.5,4.0));
+        assert_eq!(r.source_range(10.0), (4.0,6.5));
+        assert_eq!(r.media_id, c.media_id);
+        let back = history.undo(&p).unwrap();
+        assert_eq!(back.clips.len(),1);
+        assert_eq!(back.clips["x"], c);
+        assert_eq!(history.redo(&back).unwrap().clips, p.clips);
     }
 
     #[test]

@@ -24,6 +24,8 @@ showcore = { path = "../../crates/showcore" }
 # Moving a project to the Trash, so "delete file" stays reversible.
 trash = "5"
 rosc = "0.10"
+reqwest = { version = "0.13", default-features = false }
+tokio = { version = "1", features = ["sync", "time"] }
 
 # Raw CoreAudio, for listing and activating output devices on macOS. cpal hides
 # devices that macOS is not currently routing to (see src/audio_mac.rs).

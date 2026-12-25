@@ -135,18 +135,9 @@ export function viewedFrame(
   return Math.max(0, selectedPlayhead ?? (playingSong ? 0 : clockFrame));
 }
 
-/**
- * Horizontal drag gain for items that already live on a lane.
- *
- * A bar dragged 1:1 across the canvas moved far too fast to place accurately, so
- * both cue instances and audio clips follow 30% of the pointer travel. Drops from
- * the library, trims, seeks and the playhead are unaffected: only an existing
- * item being dragged horizontally is scaled.
- */
+/** Audio retains its fine adjustment. Existing cues follow the pointer. */
 export const ITEM_DRAG_SENSITIVITY = 0.3;
-
-/** Old name kept for callers and tests that speak in terms of cue drags. */
-export const CUE_DRAG_SENSITIVITY = ITEM_DRAG_SENSITIVITY;
+export const CUE_DRAG_SENSITIVITY = 1;
 
 /**
  * Which peak bin to draw for a point inside an audio block.

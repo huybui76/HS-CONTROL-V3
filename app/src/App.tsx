@@ -2,8 +2,8 @@ import { ipcListeners } from './ipcListeners';
 import Modal, { modalIsOpen } from './Modal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, makeMock, type AudioDiag, type Cue, type CueInstance, type LtcStatus, type MidiModeLearnStatus, type Snapshot } from './api';
-import { formatTimecode, applyNudge } from './timecode';
-import { selectedCueId, viewedFrame } from './uiFormat';
+import { formatTimecode, applyNudge, PLAYHEAD_STEPS } from './timecode';
+import { viewedFrame } from './uiFormat';
 import { shouldSuppressSelection } from './dragPayload';
 import Timeline from './Timeline';
 import SidePanel, { type SideTab } from './SidePanel';
@@ -13,6 +13,7 @@ import Inspector from './Inspector';
 import ConvertPanel from './ConvertPanel';
 import DocumentImagesPanel from './DocumentImagesPanel';
 import CueListDrawer from './CueListDrawer';
+import BpmPanel from './BpmPanel';
 import MenuBar, { type ToolPanel } from './MenuBar';
 import MidiRecBar from './MidiRecBar';
 import AudioFollowControls from './AudioFollowControls';
@@ -160,7 +161,7 @@ export default function App() {
   const [masterPct, setMasterPct] = useState(100);
   const masterRaf = useRef<number | null>(null);
   /** Armed timeline tool, shared by the toolbar and the timeline itself. */
-  const [tool, setTool] = useState<'select' | 'cut'>('select');
+  const [tool, setTool] = useState<'select' | 'cut' | 'split'>('select');
   const { widths: sidebar, beginResize, reset: resetSidebar } = useSidebarWidths();
   /**
    * Which right-side tab is showing, and whether the sidebar is hidden.
@@ -178,9 +179,8 @@ export default function App() {
   const [midiLive, setMidiLive] = useState<{
     ports: string[];
     recording: boolean;
-    learning: string | null;
     modeLearn: MidiModeLearnStatus | null;
-  }>({ ports: [], recording: false, learning: null, modeLearn: null });
+  }>({ ports: [], recording: false, modeLearn: null });
   const fps = useMemo(() => {
     const n = Number(snap.rate);
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_FPS;
@@ -189,13 +189,12 @@ export default function App() {
     if (!api.isTauri) return;
     let alive = true;
     const tick = () => {
-      void Promise.all([api.midiStatus(), api.midiLearnStatus()])
-        .then(([st, learning]) => {
+      void api.midiStatus()
+        .then((st) => {
           if (!alive) return;
           setMidiLive({
             ports: st?.ports ?? [],
             recording: !!st?.recording,
-            learning: learning ?? null,
             modeLearn: st?.mode_learn ?? null,
           });
         })
@@ -232,6 +231,8 @@ export default function App() {
   const clips = snap.clips ?? [];
   const playingSong = snap.playing_song ?? null;
   const activeSong = snap.active_folder;
+  const songLocked = !!snap.folders.find(f => f.id === activeSong)?.edit_locked;
+  useEffect(() => { setSelected(new Set()); }, [snap.advance_count]);
 
   // Poll the core. Deliberately NOT the clock: the core owns time, this only reads it.
   useEffect(() => {
@@ -320,7 +321,7 @@ export default function App() {
   /** Lanes of the song being edited, in display order. */
   const activeLanes = useMemo(() => {
     const f = snap.folders.find((x) => x.id === activeSong);
-    return f?.tracks ?? [];
+    return f?.edit_locked ? (f.tracks ?? []).map(l => ({...l, locked:true})) : f?.tracks ?? [];
   }, [snap.folders, activeSong]);
 
   const songClips = useMemo(
@@ -404,7 +405,7 @@ export default function App() {
 
   const setMode = () => act(async () => {
     const next = snap.transport_mode === 'safe' ? 'live' : 'safe';
-    if (!api.isTauri) { setSnap((s) => ({ ...s, transport_mode: next })); return; }
+    if (!api.isTauri) { setSnap((s) => ({ ...s, transport_mode: next, auto_next: next === 'live' && s.auto_next })); return; }
     await api.setMode(next);
   }, `mode ${snap.transport_mode === 'safe' ? 'live' : 'safe'}`);
 
@@ -507,11 +508,19 @@ export default function App() {
       await refreshCues();
     } catch (e) { setStatus(`Nhân bản thất bại · ${e}`); }
   };
-  const deleteSelection = async (ids = [...selected]) => {
+  const deleteSelection = async (ids = [...selected], musicOnly = false) => {
     if (!api.isTauri || ids.length === 0) return;
     try {
-      await api.clipsDelete(ids);
-      setStatus(`Đã xóa ${ids.length}`);
+      const audioIds = new Set(snapRef.current.clips.filter(c => c.media_id).map(c => c.id));
+      const music = ids.filter(id => audioIds.has(id));
+      if (musicOnly && music.length !== ids.length) throw new Error('Danh sách nhạc đã thay đổi.');
+      if (music.length) {
+        await api.clipsDelete(music, true);
+        setStatus(`Đã gỡ ${music.length} clip nhạc, giữ nguyên timecode`);
+      } else {
+        await api.clipsDelete(ids);
+        setStatus(`Đã xóa ${ids.length}`);
+      }
       setSelected(new Set());
       await refreshCues();
     } catch (e) { setStatus(`Xóa thất bại · ${e}`); }
@@ -564,7 +573,18 @@ export default function App() {
    * never happen on a stray click. The shared music library is not listed as lost
    * because it survives. Undo can bring the whole thing back.
    */
+  const [musicRemoval, setMusicRemoval] = useState<{ id: string; name: string; ids: string[] } | null>(null);
   const deleteSong = (id: string) => {
+    const current = snapRef.current;
+    const ids = current.clips.filter(c => c.media_id && (c.folder_id ?? current.active_folder) === id).map(c => c.id);
+    if (ids.length) {
+      setMusicRemoval({ id, name: current.folders.find(f => f.id === id)?.name ?? id, ids });
+      return;
+    }
+    deleteWholeSong(id);
+  };
+
+  const deleteWholeSong = (id: string) => {
     if (!api.isTauri) return;
     const folders = snapRef.current.folders;
     if (folders.length <= 1) { setStatus('phải giữ ít nhất một bài'); return; }
@@ -612,6 +632,31 @@ export default function App() {
     if (!api.isTauri) return;
     await api.addLane(kind);
   }, `thêm line ${kind}`);
+
+  const [cleanup,setCleanup] = useState<{
+    song:string; name:string; lanes:[string,string][]; error?:string;
+  } | null>(null);
+  const [cleaning,setCleaning] = useState(false);
+  const previewCleanup = async () => {
+    setCleaning(true);
+    const name = snap.folders.find(f=>f.id===activeSong)?.name ?? activeSong;
+    try {
+      const lanes = await api.emptyLanes(activeSong);
+      setCleanup({ song:activeSong, name, lanes });
+    } catch (e) { setStatus(String(e)); }
+    finally { setCleaning(false); }
+  };
+  const confirmCleanup = async () => {
+    if (!cleanup || cleaning || cleanup.song !== activeSong || !cleanup.lanes.length) return;
+    setCleaning(true);
+    try {
+      await api.cleanEmptyLanes(cleanup.song,cleanup.lanes);
+      setCleanup(null);
+      await refreshCues();
+      setStatus(`Đã xóa ${cleanup.lanes.length} lane trống`);
+    } catch (e) { setCleanup({...cleanup,error:String(e)}); }
+    finally { setCleaning(false); }
+  };
 
   const removeLane = (id: string) => act(async () => {
     if (!api.isTauri) return;
@@ -869,7 +914,7 @@ export default function App() {
         void deleteSelection();
       }
     };
-    // V / C arm the timeline tool. Ignored while typing, so a cue name containing
+    // V / C / B arm the timeline tool. Ignored while typing, so a cue name containing
   // "v" does not silently switch the pointer to select mode.
   const onToolKey = (e: KeyboardEvent) => {
     if (modalIsOpen()) return;
@@ -879,6 +924,7 @@ export default function App() {
     const k = e.key.toLowerCase();
     if (k === 'v') { e.preventDefault(); setTool('select'); }
     else if (k === 'c') { e.preventDefault(); setTool('cut'); }
+    else if (k === 'b') { e.preventDefault(); setTool('split'); }
   };
   window.addEventListener('keydown', onToolKey);
   window.addEventListener('keydown', onKey);
@@ -956,6 +1002,50 @@ export default function App() {
 
   return (
     <div className="app">
+      {cleanup && (
+        <Modal className="modal-backdrop" aria-labelledby="clean-lanes-title"
+               onDismiss={() => { if (!cleaning) setCleanup(null); }}>
+          <section className="modal clean-lanes-dialog">
+            <h3 id="clean-lanes-title">{cleanup.lanes.length
+              ? `Xóa ${cleanup.lanes.length} lane trống?` : 'Không có lane trống để dọn'}</h3>
+            <p>Bài <b>{cleanup.name}</b></p>
+            {cleanup.lanes.length > 0 && <ul>{cleanup.lanes.map(([id,name]) =>
+              <li key={id}>{name && name.toLowerCase() !== id.toLowerCase()
+                ? `${id.toUpperCase()} · ${name}` : id.toUpperCase()}</li>)}</ul>}
+            <p>Giữ nguyên V1, V2, V3, A1, R1 và các lane đang khóa.</p>
+            {(cleanup.error || cleanup.song !== activeSong) &&
+              <p role="alert">{cleanup.error || 'Bài đang xem đã thay đổi. Hãy mở lại Dọn lane.'}</p>}
+            <div className="actions">
+              <button data-modal-focus disabled={cleaning} onClick={() => setCleanup(null)}>
+                {cleanup.lanes.length ? 'Hủy' : 'Đóng'}</button>
+              {!!cleanup.lanes.length && <button className="danger" data-testid="confirm-clean-lanes"
+                disabled={cleaning || !!cleanup.error || cleanup.song !== activeSong}
+                onClick={confirmCleanup}>Xóa</button>}
+            </div>
+          </section>
+        </Modal>
+      )}
+      {musicRemoval && (
+        <Modal className="modal-backdrop" aria-labelledby="song-music-title" onDismiss={() => setMusicRemoval(null)}>
+          <section className="modal media-remove-dialog">
+            <h3 id="song-music-title">Gỡ nhạc khỏi “{musicRemoval.name}”?</h3>
+            <p>Chỉ gỡ {musicRemoval.ids.length} clip nhạc của bài này. Giữ nguyên bài timecode, toàn bộ cue, mốc thời gian và nhạc trong thư viện.</p>
+            <div className="actions">
+              {snap.folders.length > 1 && (
+                <button className="danger" onClick={() => {
+                  setMusicRemoval(null);
+                  deleteWholeSong(musicRemoval.id);
+                }}>Xóa cả bài timecode…</button>
+              )}
+              <button data-modal-focus onClick={() => setMusicRemoval(null)}>Huỷ</button>
+              <button data-testid="song-remove-music" onClick={() => {
+                setMusicRemoval(null);
+                void deleteSelection(musicRemoval.ids, true);
+              }}>Chỉ gỡ nhạc</button>
+            </div>
+          </section>
+        </Modal>
+      )}
       {quitPrompt && (
         <Modal className="modal-backdrop" aria-labelledby="quit-title" onDismiss={cancelQuit}>
           <div className="modal">
@@ -1030,6 +1120,7 @@ export default function App() {
         <DocumentImagesPanel onClose={() => setToolPanel(null)} onStatus={setStatus} quitGuard={documentQuitGuard} />
       )}
 
+      {toolPanel === 'bpm' && <BpmPanel key={activeSong} snap={snap} fps={fps} close={()=>setToolPanel(null)} refresh={refreshCues} />}
       {toolPanel === 'conv' && (
         <ConvertPanel onClose={() => setToolPanel(null)} onStatus={setStatus} />
       )}
@@ -1055,6 +1146,8 @@ export default function App() {
           audioOutput={audioOutput}
           onSelectSong={selectSong}
           onSetSongColor={setSongColor}
+          onLockSong={(id,locked) => void act(() => api.setFolderSwitch(id, 'edit_locked', locked),
+            locked ? 'Đã khóa bài' : 'Đã mở khóa bài')}
           onSetSongOffset={setSongOffset}
           onDeleteSong={deleteSong}
           onRenameSong={renameSong}
@@ -1088,7 +1181,7 @@ export default function App() {
         <section className="center">
           <div className="readouts">
             <div className="readout now">
-              <div className="lbl">HIỆN TẠI {playingSong && playingSong !== activeSong ? '· bài đang phát' : ''}</div>
+              <div className="lbl">NOW</div>
               <div className="val" data-testid="tc-big">{snap.timecode}</div>
             </div>
             <div className={`readout cue${nextCue ? '' : ' none'}`}>
@@ -1100,7 +1193,7 @@ export default function App() {
               </div>
             </div>
             <div className="readout left">
-              <div className="lbl">CÒN LẠI</div>
+              <div className="lbl">LEFT</div>
               <div className="val" data-testid="remaining">{formatTimecode(remaining, fps)}</div>
             </div>
           </div>
@@ -1130,50 +1223,37 @@ export default function App() {
             onFollow={() => setFollowTimeline((on) => !on)}
             onEndMusic={(enabled) => {
               if (!api.isTauri) {
-                setSnap((prev) => ({ ...prev, end_music: enabled }));
+                setSnap((prev) => ({ ...prev, end_music: enabled, auto_next: enabled && prev.auto_next }));
                 return;
               }
               void api.setEndMusic(enabled)
                 .catch((error) => setStatus(`END NHẠC: ${error}`));
             }}
-            learning={midiLive.learning}
-            selectedCueId={selectedCueId(selected, snap.cues, instances)}
             onRecord={(on) => {
               void api.setMidiRecord(on)
                 .then(() => setMidiLive((m) => ({ ...m, recording: on })))
                 .catch((e) => setStatus(`không ghi được: ${e}`));
             }}
-            onLearn={(cueId) => {
-              // `null` is the toggle going off: the armed cue must be cleared, or
-              // the button would look on while the window had long closed.
-              if (!cueId) {
-                const was = midiLive.learning;
-                void api.midiLearnArm(was ?? '', false)
-                  .then(() => setMidiLive((m) => ({ ...m, learning: null })))
-                  .catch((e) => setStatus(`không bỏ học được: ${e}`));
+            onAutoNext={(enabled) => {
+              if (!api.isTauri) {
+                setSnap((prev) => ({ ...prev, auto_next: enabled }));
                 return;
               }
-              void api.midiLearnArm(cueId, true)
-                .then(() => setMidiLive((m) => ({ ...m, learning: cueId })))
-                .catch((e) => setStatus(`không học được: ${e}`));
+              void api.setAutoNext(enabled).catch((error) => setStatus(`AUTO NEXT: ${error}`));
             }}
             onScanResolume={() => { /* the bar re-reads the map itself */ }}
           />
 
           {/* Lane toolbar: create lanes, and show which song they belong to. */}
           <div className="lanebar" data-testid="lane-toolbar">
-            <span className="lanebar-label">LINE</span>
-            <button data-testid="add-lane-v" title="thêm line video" onClick={() => addLane('video')}>+V</button>
-            <button data-testid="add-lane-a" title="thêm line audio" onClick={() => addLane('audio')}>+A</button>
-            <button data-testid="add-lane-r" title="thêm line record" onClick={() => addLane('record')}>+R</button>
+            {songLocked ? <span className="song-lock-notice">🔒 Bài đã khóa</span> :
+            <span className="lanebar-label">LINE</span>}
+            <button disabled={songLocked} data-testid="add-lane-v" title="thêm line video" onClick={() => addLane('video')}>+V</button>
+            <button disabled={songLocked} data-testid="add-lane-a" title="thêm line audio" onClick={() => addLane('audio')}>+A</button>
+            <button disabled={songLocked} data-testid="add-lane-r" title="thêm line record" onClick={() => addLane('record')}>+R</button>
             <div className="lane-nudge" role="group" aria-label="Dịch playhead">
               <span className="lanebar-label">DỊCH</span>
-              {([
-                ['minus-1', '−1', -1, 'Lùi 1 giây'],
-                ['minus-half', '−0.5', -0.5, 'Lùi 0,5 giây'],
-                ['plus-half', '+0.5', 0.5, 'Tiến 0,5 giây'],
-                ['plus-1', '+1', 1, 'Tiến 1 giây'],
-              ] as const).map(([id, label, seconds, description]) => (
+              {PLAYHEAD_STEPS.map(({ id, label, seconds, description }) => (
                 <button key={id} type="button" data-testid={`playhead-nudge-${id}`}
                         title={description} aria-label={description}
                         onKeyDown={(e) => { if (e.code === 'Space') e.stopPropagation(); }}
@@ -1181,13 +1261,15 @@ export default function App() {
               ))}
               {correction}
             </div>
-            <span className="lanebar-hint lanebar-tip">khoá/xoá ngay trong cột line</span>
+            <button className="clean-lanes" data-testid="clean-lanes" disabled={cleaning || songLocked}
+              title="Dọn các lane trống của bài đang xem" onClick={previewCleanup}>Dọn lane</button>
           </div>
           </>}
           </AudioFollowControls>
 
           <div className="tlwrap">
             <Timeline
+              advanceCount={snap.advance_count}
               cues={songCues}
               instances={songInstances}
               clips={songClips}
@@ -1226,6 +1308,15 @@ export default function App() {
                 } catch (e2) { setStatus(`trim failed: ${e2}`); }
               }}
               tool={tool}
+              onSplit={async (id, frame) => {
+                if (!api.isTauri) return;
+                try {
+                  const right = await api.splitBlock(id, frame);
+                  await refreshCues();
+                  setSelected(new Set([right]));
+                  setStatus('Đã cắt đôi');
+                } catch (err) { setStatus(`Không thể cắt đôi: ${err}`); }
+              }}
               onCutAfter={async (id, frame) => {
                 if (!api.isTauri) return;
                 try {
@@ -1250,7 +1341,8 @@ export default function App() {
               onDropAudio={(mediaId, frame, track) => void dropAudioOnTimeline(mediaId, frame, track)}
               onMoveInstance={(id, f, track) => {
                 if (!api.isTauri) return;
-                void api.moveInstance(id, f, track).then(refreshCues);
+                return api.moveInstance(id, f, track).then(refreshCues)
+                  .catch((error) => setStatus(`Không di chuyển được cue: ${error}`));
               }}
               onNudgeGroup={nudgeGroup}
               onMoveAudio={(id, f, lane) => {
@@ -1260,22 +1352,21 @@ export default function App() {
                   .catch((e2) => setStatus(`không di chuyển được: ${e2}`));
               }}
               lanes={activeLanes}
-              onRemoveLane={(id) => removeLane(id)}
-              onToggleLaneLock={(id, locked) => toggleLaneLock(id, locked)}
+              onRemoveLane={songLocked ? undefined : removeLane}
+              onToggleLaneLock={songLocked ? undefined : toggleLaneLock}
             />
           </div>
 
           {/* Inspector lives under the timeline, per the specification. */}
           <Inspector
+            songLocked={songLocked}
             midiModeLearn={midiLive.modeLearn}
             cue={inspected.kind === 'cue' || inspected.kind === 'instance'
               ? inspected.cue ?? null : null}
             audio={inspected.kind === 'audio' ? inspected.clip : null}
             onAudioField={(id, field, value) => {
               if (!api.isTauri) return;
-              void api.setAudioField(id, field, Number(value))
-                .then(() => refreshCues())
-                .catch((e) => setStatus(`không sửa được: ${e}`));
+              return api.setAudioField(id, field, Number(value)).then(() => refreshCues());
             }}
             instance={inspected.kind === 'instance' ? inspected.instance : null}
             instanceLocked={inspected.kind === 'instance'

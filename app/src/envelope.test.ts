@@ -76,3 +76,39 @@ test('linear legacy ramps and pre-roll remain visible when trimmed', () => {
   assert.equal(Math.round(curve.segments[0].end.value_milli), 483);
   assert.equal(envelopeCurve([{ at: 34, value_milli: 750 }], 20)?.first.value_milli, 750);
 });
+
+import { simplifyEnvelope } from './envelope.ts';
+
+test('simplification preserves extrema and bounds playback error on every frame', () => {
+  const input = Array.from({length:250},(_,i)=>({
+    at: i*2+Math.floor(i/5), value_milli: Math.round(480+420*Math.sin(i*.12)+20*Math.sin(i*.8)),
+  }));
+  const before = structuredClone(input);
+  const sample = (points: typeof input) => {
+    const values = [points[0].value_milli];
+    let a = points[0];
+    for (const {control1:c,control2:d,end:b} of envelopeCurve(points,points.at(-1)!.at)!.segments) {
+      for(let f=a.at+1; f<=b.at; f++) {
+        const t=(f-a.at)/(b.at-a.at), u=1-t;
+        values.push(Math.round(u**3*a.value_milli+3*t*u*u*c.value_milli+3*u*t*t*d.value_milli+t**3*b.value_milli));
+      }
+      a=b;
+    }
+    return values;
+  };
+  const original=sample(input);
+  for (const tolerance of [10,30,50]) {
+    const output=simplifyEnvelope(input,tolerance);
+    assert.ok(output.length<input.length);
+    const values=sample(output);
+    assert.equal(values.length,original.length);
+    assert.ok(values.every((v,i)=>Math.abs(v-original[i])<=tolerance));
+    input.forEach((p,i)=>{
+      if (!i || i===input.length-1 ||
+        (p.value_milli-input[i-1].value_milli)*(p.value_milli-input[i+1].value_milli)>0)
+        assert.ok(output.includes(p));
+    });
+  }
+  assert.deepEqual(input,before);
+  assert.deepEqual(simplifyEnvelope(input,0),before);
+});

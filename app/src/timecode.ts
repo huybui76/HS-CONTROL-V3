@@ -7,6 +7,17 @@
 // IMPORTANT: this is the UI's *optimistic* display only. The core is
 // authoritative and applies the exact rational rate plus drop-frame rules.
 
+export const PLAYHEAD_STEPS = [-1, -0.6, -0.4, -0.2, 0.2, 0.4, 0.6, 1].map(seconds => {
+  const amount = String(Math.abs(seconds));
+  const forward = seconds > 0;
+  return {
+    seconds,
+    id: `${forward ? 'plus' : 'minus'}-${amount.replace('.', '-')}`,
+    label: `${forward ? '+' : '−'}${amount}`,
+    description: `${forward ? 'Tiến' : 'Lùi'} ${amount.replace('.', ',')} giây`,
+  };
+});
+
 /** Nominal integer frame rate for a reported rate string ("29.970" -> 30). */
 export function nominalFps(rate: string | number): number {
   const n = typeof rate === 'number' ? rate : Number(rate);

@@ -15,40 +15,87 @@ pub(super) struct OpacityTake {
     last_at: f64,
 }
 
-pub(super) fn record_opacity_events(g: &mut Inner, events: &[OscEvent], now: f64) -> bool {
-    if !g.engine.midi_recording() { return false; }
+// MIDI and Arena feedback are drained independently. Give an early OSC
+// packet a short chance to meet its MIDI stroke, retaining its original frame.
+const MIDI_LEAD_WAIT: f64 = 0.040;
+
+pub(super) struct PendingOpacity {
+    song: String,
+    address: String,
+    frame: u64,
+    value: u16,
+    epoch: u64,
+    at: f64,
+}
+
+fn midi_owns_opacity(g: &Inner, address: &str) -> bool {
+    let song = &g.project.active_folder_id;
+    g.project.cues.values().any(|cue| {
+        cue.folder_id.as_ref() == Some(song) && cue.osc_address.trim() == address
+            && cue.midi_key.as_ref().is_some_and(|key| g.engine.recorder().fader_value(key).is_some())
+    })
+}
+
+pub(super) fn flush_opacity(g: &mut Inner, now: f64) -> bool {
     let mut changed = false;
+    while g.pending_opacity.front().is_some_and(|p| p.at + MIDI_LEAD_WAIT <= now) {
+        let p = g.pending_opacity.pop_front().unwrap();
+        if p.song == g.project.active_folder_id && !midi_owns_opacity(g, &p.address) {
+            changed |= write_opacity(g, &p.address, p.frame, p.value, p.epoch, p.at);
+        }
+    }
+    changed
+}
+
+pub(super) fn record_opacity_events(g: &mut Inner, events: &[OscEvent], now: f64) -> bool {
+    if g.project.song_locked(&g.project.active_folder_id) { return false; }
+    if !g.engine.midi_recording() { return false; }
+    let mut changed = flush_opacity(g, now);
     for event in events {
-        changed |= record_opacity(g, event, now);
+        let address = event.address.trim();
+        let Some(target) = ResolumeOpacity::from_address(address) else { continue };
+        // Arena broadcasts every frame of a clip's opacity timeline on connect.
+        // These are not fader gestures, even when the connect came from Arena.
+        if let ResolumeOpacity::Clip { layer, clip } = target {
+            if g.resolume.as_ref().is_some_and(|(_, map)| map.clips.iter().any(|c|
+                c.timeline_opacity && u32::from(c.layer) + 1 == layer && u32::from(c.column) + 1 == clip
+            )) { continue; }
+        }
+        let value = match event.args.first() {
+            Some(OscArgValue::Float(value)) => opacity_milli(*value),
+            Some(OscArgValue::Int(value @ (0 | 1))) => Some(*value as u16 * 1000),
+            _ => None,
+        };
+        let Some(value) = value else { continue };
+        if g.engine.is_own_opacity_echo(address, value) { continue; }
+
+        // A fast CC sweep can advance several samples before Arena echoes it.
+        // The entire open stroke owns its address, even with multiple cue aliases.
+        if midi_owns_opacity(g, address) {
+            g.opacity_takes.remove(address);
+            continue;
+        }
+        let received = g.engine.osc_received_at(event);
+        let frame = super::midi_capture_frame(&g.engine, &g.project.active_folder_id, received);
+        let epoch = g.engine.clock().epoch();
+        if g.project.cues.values().any(|cue| cue.osc_address.trim() == address
+            && cue.midi_key.as_ref().is_some_and(super::keys_is_continuous))
+        {
+            g.pending_opacity.push_back(PendingOpacity {
+                song: g.project.active_folder_id.clone(), address: address.into(), frame, value, epoch, at: now,
+            });
+        } else {
+            changed |= write_opacity(g, address, frame, value, epoch, now);
+        }
     }
     if changed { g.touch_performance(); }
     changed
 }
 
-fn record_opacity(g: &mut Inner, event: &OscEvent, now: f64) -> bool {
-    let address = event.address.trim();
-    if ResolumeOpacity::from_address(address).is_none() { return false; }
-    let value = match event.args.first() {
-        Some(OscArgValue::Float(value)) => opacity_milli(*value),
-        Some(OscArgValue::Int(value @ (0 | 1))) => Some(*value as u16 * 1000),
-        _ => None,
-    };
-    let Some(value) = value else { return false };
-    if g.engine.is_own_opacity_echo(address, value) { return false; }
-
+fn write_opacity(g: &mut Inner, address: &str, frame: u64, value: u16, epoch: u64, now: f64) -> bool {
+    if g.project.song_locked(&g.project.active_folder_id) { return false; }
     let song = &g.project.active_folder_id;
-    let existing = g.project.cue_for_address_in(song, address);
-    // A controller routed to both apps already captured the same movement via MIDI.
-    let midi_value = existing.and_then(|cue| cue.midi_key.as_ref())
-        .and_then(|key| g.engine.recorder().fader_value(key));
-    if midi_value.is_some_and(|sample| (u32::from(value) * 127 + 500) / 1000 == u32::from(sample)) {
-        return false;
-    }
-
-    let received = g.engine.osc_received_at(event);
-    let frame = super::midi_capture_frame(&g.engine, song, received);
-    let epoch = g.engine.clock().epoch();
-    let cue_id = existing.map(|cue| cue.id.clone());
+    let cue_id = g.project.cue_for_address_in(song, address).map(|cue| cue.id.clone());
     g.opacity_takes.retain(|_, take| now - take.last_at < OPACITY_IDLE_SECS);
     if let Some(take) = g.opacity_takes.get_mut(address) {
         if let Some(block) = g.project.instances.get_mut(&take.block).filter(|block| {
@@ -76,6 +123,7 @@ fn record_opacity(g: &mut Inner, event: &OscEvent, now: f64) -> bool {
 }
 
 pub(super) fn record_effect_buttons(g: &mut Inner, events: &[OscEvent], now: f64) -> bool {
+    if g.project.song_locked(&g.project.active_folder_id) { return false; }
     if !g.engine.midi_recording() { return false; }
     let mut changed = false;
     for event in events {
@@ -155,6 +203,7 @@ fn set_mode(cue: &mut Cue, mode: CueMode, source: ModeSource) -> bool {
 }
 
 fn assign_key(project: &mut Project, cue_id: &str, address: &str, key: MidiControlKey) -> bool {
+    if project.cue_locked(cue_id) { return false; }
     let Some(cue) = project.cues.get(cue_id) else {
         return false;
     };
@@ -179,6 +228,7 @@ fn assign_key(project: &mut Project, cue_id: &str, address: &str, key: MidiContr
 }
 
 pub(super) fn fill_saved_clip(g: &mut Inner, cue_id: &str, address: &str) -> bool {
+    if g.project.cue_locked(cue_id) { return false; }
     if clip_base(address).is_none() {
         return false;
     }
@@ -322,6 +372,7 @@ pub(super) fn settle_mode_learn(g: &mut Inner, now: f64) -> bool {
     let learn = g.mode_learn.take().unwrap();
     let press = learn.press.unwrap();
     let id = &learn.cue_id;
+    if g.project.cue_locked(id) { return false; }
     let Some(cue) = g.project.cues.get(id) else {
         return false;
     };
@@ -541,6 +592,7 @@ pub(super) fn receive_style(g: &mut Inner, event: &showcore::osc_in::OscEvent) -
 
     let mut changed = false;
     for cue in g.project.cues.values_mut() {
+        if g.project.folders.iter().any(|f| f.edit_locked && cue.folder_id.as_ref() == Some(&f.id)) { continue; }
         let Some(cue_base) = clip_base(&cue.osc_address) else {
             continue;
         };
@@ -580,6 +632,15 @@ pub(super) fn poll_learn_clip(g: &mut Inner, socket: &std::net::UdpSocket, now: 
         g.live_styles.request(&g.project, socket, base, now);
     }
     learn.polled = true;
+}
+
+pub(super) fn command_cue(project: &mut Project, song: &str, ev: &OscEvent) -> Option<String> {
+    if showcore::model::project::group_or_column_label(&ev.address).is_some()
+        && !showcore::learn::is_event_press(ev)
+    {
+        return None;
+    }
+    project.cue_for_inbound_connect(song, &ev.address, None)
 }
 
 pub(super) fn queue_connect(
@@ -639,6 +700,48 @@ mod tests {
 
     const ADDRESS: &str = "/composition/layers/3/clips/2/connect";
     const CONNECTED: &str = "/composition/layers/3/clips/2/connected";
+
+    #[test]
+    fn record_and_replay_group_and_column_commands() {
+        use crate::OscSink;
+        use std::net::UdpSocket;
+        use std::sync::{Arc, Mutex};
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let mut project = Project::new("Group test");
+        project.osc_outputs[0].port = port;
+        project.osc_outputs[0].enabled = true;
+        let song = project.active_folder_id.clone();
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        g.engine.set_midi_recording(true);
+        g.engine.enable_osc_destination("127.0.0.1", port);
+        g.engine.set_mode(showcore::router::OutputMode::Live);
+        let mut sink = OscSink::new(Arc::new(Mutex::new(Vec::new())));
+        for (path, args, label) in [
+            ("/composition/groups/2/disconnectlayers", vec![], "Group 2 · Ngắt group"),
+            ("/composition/columns/2/connect", vec![OscArgValue::Int(1)], "Column 2"),
+            ("/composition/groups/1/columns/3/connect", vec![OscArgValue::Float(1.0)], "Group 1 · Column 3"),
+        ] {
+            let mut ev = OscEvent { address: path.into(), args, at_secs: 1.0, from: None };
+            let id = command_cue(&mut g.project, &song, &ev).unwrap();
+            assert_eq!(g.project.cues[&id].name, label);
+            ev.args = vec![OscArgValue::Int(0)];
+            assert!(command_cue(&mut g.project, &song, &ev).is_none());
+            queue_connect(&mut g, &sink.sock, id.clone(), path.into(), 27, 1.0);
+            assert!(flush_connects(&mut g, 1.0, false));
+            g.touch_performance();
+            let blocks = g.project.instances_of_cue(&id);
+            assert_eq!(blocks.len(), 1);
+            assert!(blocks[0].recorded && blocks[0].mode == CueMode::Trigger);
+            assert_eq!(blocks[0].start_frame, 27);
+            assert_eq!(g.engine.send_cue_now(&id, Some(&blocks[0].id), &mut sink), 1);
+            let mut buf = [0; 256];
+            let n = receiver.recv(&mut buf).unwrap();
+            assert_eq!(showcore::osc_in::decode(&buf[..n]).unwrap(), (path.into(), vec![OscArgValue::Int(1)]));
+            assert!(g.engine.is_own_echo(path));
+        }
+    }
 
     #[test]
     fn effect_buttons_record_and_replay_the_original_osc_arguments() {
@@ -754,6 +857,54 @@ mod tests {
     }
 
     #[test]
+    fn one_cc_sweep_records_once_despite_early_and_lagging_arena_feedback() {
+        use showcore::midi_in::MidiInEvent;
+        let address = "/composition/layers/2/video/opacity";
+        let mut project = Project::new("CC7");
+        let song = project.active_folder_id.clone();
+        let mut cc = MidiInEvent {
+            port: "APC40 mkII".into(), channel: 1, kind: MidiControlKind::ControlChange,
+            number: 7, value: 2, on: true, at_secs: 0.0,
+        };
+        let id = project.cue_for_inbound_opacity(&song, address, 0).unwrap();
+        project.cues.get_mut(&id).unwrap().midi_key = Some(cc.key());
+        project.set_cue_osc_address(&id, address).unwrap();
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        g.engine.set_midi_default_frames(30);
+        g.engine.set_midi_recording(true);
+        let packet = |value| OscEvent {
+            address: address.into(), args: vec![OscArgValue::Float(value)], at_secs: 0.0, from: None,
+        };
+        assert!(!record_opacity_events(&mut g, &[packet(0.008)], 0.0));
+        for (index, sample) in [2, 6, 8, 11, 16, 19, 22, 25, 29, 34, 37, 40].into_iter().enumerate() {
+            let frame = 413 + index as u64;
+            cc.value = sample;
+            g.engine.set_playhead(&song, frame);
+            for gesture in g.engine.record_midi_event(&cc, frame) {
+                showcore::midi_record::apply(&mut g.project, &song, &gesture).unwrap();
+            }
+            let echo = packet(f32::from(sample - 2) / 127.0);
+            assert!(!record_opacity_events(&mut g, &[echo], 0.01 + index as f64 / 30.0));
+        }
+        assert_eq!(g.project.instances.len(), 1);
+        let block = g.project.instances.values().next().unwrap();
+        assert_eq!(block.envelope.len(), 12);
+        assert_eq!(block.envelope.last().unwrap().value_milli, 314);
+        let mut other = packet(0.5);
+        other.address = "/composition/layers/3/video/opacity".into();
+        assert!(record_opacity_events(&mut g, &[other], 0.5));
+        for gesture in g.engine.tick_midi_recorder(460) {
+            showcore::midi_record::apply(&mut g.project, &song, &gesture).unwrap();
+        }
+        g.engine.set_playhead(&song, 470);
+        assert!(!record_opacity_events(&mut g, &[packet(0.72)], 2.0));
+        g.engine.set_playhead(&song, 472);
+        assert!(record_opacity_events(&mut g, &[], 2.05));
+        assert_eq!(g.project.instances_of_cue(&id).len(), 2);
+        assert_eq!(g.project.instances_of_cue(&id)[1].start_frame, 470);
+    }
+
+    #[test]
     fn osc_opacity_datagrams_record_float_keyframes_only_during_rec() {
         use showcore::model::instance::EnvPoint;
         use showcore::osc_in::{encode, OscArgValue};
@@ -817,6 +968,38 @@ mod tests {
         let values = g.engine.tick(&mut showcore::engine::NullSink);
         assert!(values.iter().any(|emission| emission.osc_address == opacity
             && emission.args == [showcore::model::cue::OscArg::Float(0.417)]));
+    }
+
+    #[test]
+    fn intro_replay_skips_clip_timeline_but_keeps_manual_opacity() {
+        let mut project = Project::new("Intro");
+        project.folders[0].osc_in_enabled = true;
+        project.folders[0].auto_trigger = true;
+        let mut g = initial_inner(project.clone(), PlaybackEngine::new(project, 0));
+        let mut map = showcore::resolume_map::CompositionMap::default();
+        map.clips = showcore::resolume_map::parse_avc(r#"<Composition><Deck>
+            <Clip layerIndex="13" columnIndex="0"><VideoTrack><Params>
+                <ParamRange name="Opacity"><PhaseSourceTimeline/></ParamRange>
+            </Params></VideoTrack></Clip>
+            <Clip layerIndex="13" columnIndex="1"><VideoTrack><Params>
+                <ParamRange name="Opacity"><PhaseSourceStatic/></ParamRange>
+                <ParamRange name="Speed"><PhaseSourceTimeline/></ParamRange>
+            </Params></VideoTrack></Clip>
+        </Deck></Composition>"#).unwrap();
+        g.resolume = Some((std::time::Instant::now(), map));
+        g.engine.set_midi_recording(true);
+        let packet = |scope: &str, value| OscEvent {
+            address: format!("/composition/layers/{scope}/video/opacity"),
+            args: vec![OscArgValue::Float(value)], at_secs: 0.0, from: None,
+        };
+        for i in 0..180 {
+            let event = packet("14/clips/1", i as f32 / 180.0);
+            assert!(!record_opacity_events(&mut g, &[event], i as f64 / 30.0));
+        }
+        assert!(g.project.instances.is_empty());
+        assert!(record_opacity_events(&mut g, &[packet("14/clips/2", 0.4)], 6.0));
+        assert!(record_opacity_events(&mut g, &[packet("14", 0.7)], 6.1));
+        assert_eq!(g.project.instances.len(), 2);
     }
 
     #[test]

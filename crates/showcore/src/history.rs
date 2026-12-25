@@ -17,6 +17,40 @@ pub const COALESCE_MS: u64 = 900;
 #[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
     project: Project,
+    split: Option<[String; 2]>,
+}
+
+impl Snapshot {
+    fn capture(p: &Project, split: Option<[String; 2]>) -> Self {
+        let mut project = p.performance_view();
+        // An explicit split is undoable even on the recording layer. Only
+        // capture its two IDs, so later unrelated recordings always survive.
+        if let Some(ids) = &split {
+            for id in ids {
+                if let Some(block) = p.instances.get(id) {
+                    project.instances.insert(id.clone(), block.clone());
+                }
+            }
+        }
+        Self { project, split }
+    }
+
+    fn restore(mut self, current: &Project) -> Project {
+        let saved = self.split.map(|ids| ids.map(|id| {
+            let block = self.project.instances.remove(&id);
+            (id, block)
+        }));
+        self.project.absorb_performance(current);
+        if let Some(blocks) = saved {
+            for (id, block) in blocks {
+                self.project.instances.remove(&id);
+                if let Some(block) = block.filter(|b| self.project.cues.contains_key(&b.cue_id)) {
+                    self.project.instances.insert(id, block);
+                }
+            }
+        }
+        self.project
+    }
 }
 
 pub struct History {
@@ -68,7 +102,7 @@ impl History {
             .map(|t| now.duration_since(t) < self.coalesce)
             .unwrap_or(false);
         if self.pending.is_none() {
-            self.pending = Some(Snapshot { project: before.performance_view() });
+            self.pending = Some(Snapshot::capture(before, None));
         } else if within {
             self.coalesced += 1;
         }
@@ -83,8 +117,12 @@ impl History {
     /// one undo step. Ordinary edits therefore start fresh; only the frames of a
     /// drag reuse the snapshot already pending.
     pub fn begin_new_edit(&mut self, before: &Project) {
-        self.pending = Some(Snapshot { project: before.performance_view() });
+        self.pending = Some(Snapshot::capture(before, None));
         self.last_edit = Some(Instant::now());
+    }
+
+    pub fn begin_split(&mut self, before: &Project, left: &str, right: &str) {
+        self.pending = Some(Snapshot::capture(before, Some([left.into(), right.into()])));
     }
 
     /// Commit the gesture if the project actually changed.
@@ -93,7 +131,7 @@ impl History {
     pub fn commit(&mut self, after: &Project) -> bool {
         self.last_edit = Some(Instant::now());
         let Some(before) = self.pending.take() else { return false };
-        if before.project == after.performance_view() {
+        if before.project == Snapshot::capture(after, before.split.clone()).project {
             // a no-op edit must not consume an undo slot
             return false;
         }
@@ -115,25 +153,33 @@ impl History {
     /// `current` is pushed onto the redo stack so the operation is reversible.
     /// The caller supplies its current project and receives the one to adopt.
     pub fn undo(&mut self, current: &Project) -> Option<Project> {
+        // A lock is an operator setting, never an undoable edit. Leave a
+        // blocked entry on its stack so unlocking makes it available again.
+        let snapshot = self.undo.last()?;
+        let mut restored = snapshot.clone().restore(current);
+        for folder in &mut restored.folders { folder.edit_locked = current.song_locked(&folder.id); }
+        if !restored.preserves_locks(current) { return None; }
         let prev = self.undo.pop()?;
         // The redo entry must describe the *live* document, performance layer
         // included: redo restores structure and then merges recordings back, so a
         // snapshot without them would silently lose a take.
-        self.redo.push(Snapshot { project: current.performance_view() });
+        self.redo.push(Snapshot::capture(current, prev.split.clone()));
         self.pending = None;
         self.last_edit = None;
-        let mut restored = prev.project;
-        restored.absorb_performance(current);
         Some(restored)
     }
 
     pub fn redo(&mut self, current: &Project) -> Option<Project> {
+        // A lock is an operator setting, never an undoable edit. Leave a
+        // blocked entry on its stack so unlocking makes it available again.
+        let snapshot = self.redo.last()?;
+        let mut restored = snapshot.clone().restore(current);
+        for folder in &mut restored.folders { folder.edit_locked = current.song_locked(&folder.id); }
+        if !restored.preserves_locks(current) { return None; }
         let next = self.redo.pop()?;
-        self.undo.push(Snapshot { project: current.performance_view() });
+        self.undo.push(Snapshot::capture(current, next.split.clone()));
         self.pending = None;
         self.last_edit = None;
-        let mut restored = next.project;
-        restored.absorb_performance(current);
         Some(restored)
     }
 
@@ -160,6 +206,40 @@ mod tests {
         let mut p = Project::new("t");
         p.add_cue(Cue::new(id, id)).unwrap();
         p
+    }
+
+    #[test]
+    fn split_recorded_cue_keeps_envelope_and_undo_preserves_new_recordings() {
+        use crate::model::instance::EnvPoint;
+        let mut p = Project::new("split");
+        let mut cue = Cue::new("q", "Opacity");
+        cue.folder_id = Some(p.active_folder_id.clone());
+        cue.auto_created = true;
+        p.add_cue(cue.clone()).unwrap();
+        let mut i = CueInstance::from_cue("a", &cue, 40, "v1");
+        i.mode = crate::model::cue::CueMode::Float;
+        i.duration_frames = 11;
+        i.envelope = vec![EnvPoint::clamped(0,0), EnvPoint::clamped(10,1000)];
+        i.recorded = true;
+        p.add_instance(i.clone()).unwrap();
+        let before = p.clone();
+        let right = crate::edit::split_block(&mut p, "a", 44).unwrap();
+        let mut h = History::new();
+        h.begin_split(&before, "a", &right);
+        assert!(h.commit(&p));
+        assert_eq!(p.instances["a"].duration_frames, 4);
+        assert_eq!(p.instances["a"].envelope[1], EnvPoint::clamped(3,300));
+        assert_eq!(p.instances[&right].envelope, [EnvPoint::clamped(0,400),EnvPoint::clamped(6,1000)]);
+        assert_eq!(p.instances[&right].duration_frames, 7);
+        let mut later = i.clone();
+        later.id = "later".into();
+        later.start_frame = 100;
+        p.add_instance(later.clone()).unwrap();
+        let back = h.undo(&p).unwrap();
+        assert_eq!(back.instances["a"], i);
+        assert_eq!(back.instances["later"], later);
+        assert!(!back.instances.contains_key(&right));
+        assert_eq!(h.redo(&back).unwrap().instances, p.instances);
     }
 
     #[test]
@@ -241,6 +321,23 @@ mod tests {
         p2.add_cue(Cue::new("z", "z")).unwrap();
         h.commit(&p2);
         assert!(!h.can_redo(), "a divergent edit must drop the redo stack");
+    }
+
+    #[test]
+    fn undo_cannot_unlock_or_change_a_protected_song() {
+        let mut p = Project::new("lock");
+        let mut h = History::new();
+        h.begin_new_edit(&p);
+        p.folders[0].name = "Live".into();
+        h.commit(&p);
+        p.folders[0].edit_locked = true;
+        assert!(h.undo(&p).is_none());
+        assert!(h.can_undo());
+        p.folders[0].edit_locked = false;
+        let mut original = h.undo(&p).unwrap();
+        original.folders[0].edit_locked = true;
+        assert!(h.redo(&original).is_none());
+        assert!(h.can_redo());
     }
 
     #[test]

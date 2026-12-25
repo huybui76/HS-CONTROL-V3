@@ -15,7 +15,7 @@ import {
 } from './viewScale';
 import type { LeftView } from './LeftColumn';
 
-export type ToolPanel = 'conv' | 'document-images' | 'ltc' | null;
+export type ToolPanel = 'bpm' | 'conv' | 'document-images' | 'ltc' | null;
 
 interface Props {
   snap: Snapshot;
@@ -28,8 +28,8 @@ interface Props {
   masterPct: number;
   onMasterPct: (pct: number) => void;
   /** Armed timeline tool. */
-  tool: 'select' | 'cut';
-  onTool: (t: 'select' | 'cut') => void;
+  tool: 'select' | 'cut' | 'split';
+  onTool: (t: 'select' | 'cut' | 'split') => void;
   onAddCue: () => void;
   onCopy: () => void;
   onCut: () => void;
@@ -220,7 +220,7 @@ export default function MenuBar(p: Props) {
 
           <div className="mwrap">
             <button className={`mtop tool${open === 'tool' ? ' open' : ''}`} onClick={() => toggle('tool')}>
-              Công cụ<span className="cnt">4</span>
+              Công cụ<span className="cnt">5</span>
             </button>
             <div className={`drop${open === 'tool' ? ' show' : ''}`} data-testid="tool-menu">
               <div className="mhead">Mở</div>
@@ -228,10 +228,12 @@ export default function MenuBar(p: Props) {
               {rowItem('Convert nhạc', 'chuyển định dạng audio', () => pick(() => p.onOpenPanel('conv')), 't-conv')}
               {rowItem('Tài liệu thành ảnh', 'PDF, Word, PowerPoint → ảnh dùng trong Resolume', () => pick(() => p.onOpenPanel('document-images')), 't-document-images')}
               {rowItem('Cài đặt LTC', 'chọn ngõ vào timecode', () => pick(() => p.onOpenPanel('ltc')), 't-ltc')}
+              {rowItem('BPM & Auto Effect', 'nhịp và dựng cue offline', () => pick(() => p.onOpenPanel('bpm')), 't-bpm')}
             </div>
           </div>
         </div>
 
+        {p.snap.auto_fx && <button style={{color:'#ff6969'}} onClick={()=>void api.bpmControl('stop').catch(e=>p.onStatus(String(e)))}>■ DỪNG FX</button>}
         <span className="grow" />
 
         <div className="row1r">
@@ -310,14 +312,24 @@ export default function MenuBar(p: Props) {
           <LtcWave samples={inputActive ? p.ltc?.waveform : undefined} />
           <span>LTC · {inputActive ? `${inputLevel}%` : '—'}</span>
         </div>
-        {/* The two tools, driven from here as well as from the timeline itself.
-            V and C are the shortcuts; the buttons show which one is armed. */}
+        {/* Timeline tools, driven from here as well as from the timeline itself.
+            V, C and B are the shortcuts; the buttons show which one is armed. */}
         <button className={`tb2 ${p.tool === 'select' ? 'blue' : 'dark'}`}
                 data-testid="tool-select" title="chọn / kéo (V)"
                 onClick={() => p.onTool('select')}>➤</button>
         <button className={`tb2 ${p.tool === 'cut' ? 'cut' : 'dark'}`}
                 data-testid="tool-cut" title="cắt: bấm vào block để bỏ phần sau (C)"
                 onClick={() => p.onTool('cut')}>✂</button>
+        <button className={`tb2 ${p.tool === 'split' ? 'blue' : 'dark'}`}
+                data-testid="tool-split" title="Cắt đôi cue hoặc nhạc tại vị trí bấm (B)"
+                aria-label="Cắt đôi" aria-pressed={p.tool === 'split'}
+                onClick={() => p.onTool('split')}>
+          <svg width="22" height="18" viewBox="0 0 22 18" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
+            <rect x="1" y="4" width="7" height="10" rx="1" />
+            <rect x="14" y="4" width="7" height="10" rx="1" />
+            <path d="M11 0v18" strokeDasharray="3 2" />
+          </svg>
+        </button>
         <span className="field3" title="offset của bài đang sửa">
           OFFSET <b>{formatSmpte(songOffset, p.fps, doc.df)}</b>
         </span>

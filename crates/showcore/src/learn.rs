@@ -201,7 +201,7 @@ impl OscLearn {
                 LearnResult::Idle
             }
             LearnInput::Osc { event, at_secs } => {
-                if let Some(value) = clip_connect_argument(event) {
+                if let Some(value) = trigger_argument(event) {
                     if value == 1 {
                         self.remember_echo(at_secs, Candidate {
                             address: event.address.trim().to_string(),
@@ -218,7 +218,7 @@ impl OscLearn {
                             let Some(opened) = armed.opened else {
                                 // "Bấm = bản OSC": the arm itself is the window, so
                                 // the click may come as late as the operator likes.
-                                if !is_clip_connect(event) { return LearnResult::Idle; }
+                                if trigger_argument(event) != Some(1) { return LearnResult::Idle; }
                                 self.open_collection(at_secs);
                                 self.push_candidate(event);
                                 return LearnResult::Idle;
@@ -296,7 +296,7 @@ impl OscLearn {
     }
 
     fn push_candidate(&mut self, event: &OscEvent) {
-        let Some(value) = clip_connect_argument(event) else { return };
+        let Some(value) = trigger_argument(event) else { return };
         if value != 1 { return; }
         let address = event.address.trim().to_string();
         let Some(c) = self.collecting.as_mut() else { return };
@@ -364,13 +364,18 @@ fn decide(c: &Collecting, settings: &MidiRecSettings, states: &ClipStateTable) -
     }
 }
 
-/// A `connect` on a clip address, with its value. Columns, selected-layer and any
-/// other `/composition/` address are not candidates: only `layers/L/clips/M`.
-fn clip_connect_argument(ev: &OscEvent) -> Option<i32> {
-    let a = ev.address.trim();
-    if !is_clip_connect(ev) { return None; }
-    let base = a.strip_suffix("/connect")?;
-    crate::clip_state::parse_clip_path(base)?;
+/// Arena events may carry no argument. Never learn a release or state update.
+pub fn is_event_press(ev: &OscEvent) -> bool {
+    ev.args.is_empty() || button_argument(ev) == Some(1)
+}
+
+fn trigger_argument(ev: &OscEvent) -> Option<i32> {
+    if is_clip_connect(ev) { return button_argument(ev); }
+    (crate::model::project::group_or_column_label(&ev.address).is_some()
+        && is_event_press(ev)).then_some(1)
+}
+
+fn button_argument(ev: &OscEvent) -> Option<i32> {
     match ev.args.first()? {
         OscArgValue::Int(v) => Some(*v),
         OscArgValue::Float(v) if (*v - 1.0).abs() < 0.005 => Some(1),
@@ -522,13 +527,29 @@ mod tests {
     }
 
     #[test]
-    fn columns_selected_layer_and_value_two_are_never_candidates() {
+    fn learn_group_and_column_triggers() {
+        for address in ["/composition/columns/2/connect", "/composition/groups/1/columns/3/connect",
+                        "/composition/groups/2/disconnectlayers"] {
+            let mut l = OscLearn::new(settings());
+            l.arm("c1", None, LearnKind::OscOnly);
+            let event = osc(address, OscArgValue::Int(1), 20.0);
+            let states = ClipStateTable::default();
+            l.feed(LearnInput::Osc { event: &event, at_secs: 20.0 }, &states);
+            assert!(matches!(l.tick(20.21, &states), LearnResult::Bound {address: a, ..} if a == address));
+        }
+    }
+
+    #[test]
+    fn status_release_selected_layer_and_value_two_are_never_candidates() {
         let mut l = OscLearn::new(settings());
         let k = key(60);
         l.arm("c1", Some(k.clone()), LearnKind::Note);
         press(&mut l, &k, 10.0);
         for (addr, arg) in [
-            ("/composition/columns/2/connect", OscArgValue::Int(1)),
+            ("/composition/columns/2/connect", OscArgValue::Int(0)),
+            ("/composition/columns/2/connected", OscArgValue::Int(1)),
+            ("/composition/groups/2/disconnectlayers", OscArgValue::Bool(false)),
+            ("/composition/groups/2/columns/0/connect", OscArgValue::Int(1)),
             ("/composition/selectedlayer/clips/1/connect", OscArgValue::Int(1)),
             ("/composition/layers/1/clips/2/connect", OscArgValue::Int(2)),
         ] {
